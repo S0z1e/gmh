@@ -308,7 +308,7 @@ func (j *Job) persist() {
 	execRef := j.exec
 	j.mu.Unlock()
 	if execRef != nil {
-		execRef.retryPendingDeletes()
+		execRef.retryPendingDeletesIfIdle()
 	}
 	if !shouldPersist || jobsDir == "" || snap.ID == "" {
 		return
@@ -347,7 +347,7 @@ func (j *Job) removePersisted() {
 	jobsDir, id, started, execRef, sessID, invID, callID, auditFn := j.jobsDir, j.ID, j.Started, j.exec, j.sessionID, j.InvocationID, j.ToolCallID, j.audit
 	j.mu.Unlock()
 	if execRef != nil {
-		execRef.retryPendingDeletes()
+		execRef.retryPendingDeletesIfIdle()
 	}
 	if jobsDir != "" && id != "" {
 		if err := removePersistedJob(jobsDir, id, started, hadFile); err != nil && hadFile {
@@ -1777,7 +1777,7 @@ func (e *Executor) backgroundMaxLifetime() time.Duration {
 // SwitchSession retains each session's jobs without exposing them to another.
 // Session switches happen between turns; job goroutines capture their owner.
 func (e *Executor) SwitchSession(id string) {
-	e.retryPendingDeletes()
+	e.retryPendingDeletesIfIdle()
 	e.editMu.Lock()
 	e.snapshots = nil
 	e.editMu.Unlock()

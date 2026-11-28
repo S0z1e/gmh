@@ -3656,9 +3656,9 @@ func TestPersistDeleteRetriesDirSyncAfterUnlinkAndCloseJobsHonorsDeadline(t *tes
 
 	// Next retry while sync still fails must STILL attempt sync even though the file is absent.
 	beforeCalls := syncCalls.Load()
-	exec1.retryPendingDeletes()
+	exec1.retryPendingDeletesIfIdle()
 	if syncCalls.Load() <= beforeCalls {
-		t.Fatal("expected retryPendingDeletes to retry directory sync when unlinked file is already absent")
+		t.Fatal("expected retryPendingDeletesIfIdle to retry directory sync when unlinked file is already absent")
 	}
 
 	// If retryPendingDeletes's audit callback blocks during CloseJobs, CloseJobs must honor ctx deadline.
@@ -3779,6 +3779,151 @@ func TestPersistSavePublishedBeforeSyncFailureStillRetriesDeletion(t *testing.T)
 	exec1.deleteMu.Lock()
 	remaining := len(exec1.pendingDeletes)
 	exec1.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
+func TestPersistDeleteRetryNoticeCallingSwitchSessionDoesNotDeadlock(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-delete-notice-switch"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync error")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var exec1 *Executor
+	var switched atomic.Bool
+	exec1 = &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			if strings.Contains(n.Message, "remove") && switched.CompareAndSwap(false, true) {
+				exec1.SwitchSession("sess-other")
+			}
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo switch-test"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	failSync.Store(true)
+	exec1.ForgetJob(fgJob)
+
+	// Clear switched so OnNotice calls SwitchSession during CloseJobs's retry pass.
+	switched.Store(false)
+	done := make(chan error, 1)
+	go func() {
+		done <- exec1.CloseJobs(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CloseJobs failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: CloseJobs blocked when delete-retry OnNotice called SwitchSession")
+	}
+}
+
+func TestPersistForgettingUnchangedRecoveredDiskRecordRetainsDeletionRetry(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-forget-recovered"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "bg-1",
+		Started:   time.Now().Add(-time.Minute),
+		Command:   "echo done",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec2 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec2.SwitchSession(outID)
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverSessionJobs = %+v, err=%v", recovered, err)
+	}
+
+	// Unchanged completed record was not rewritten during recovery, yet
+	// forgetting it while sync fails must report the error and queue retry.
+	failSync.Store(true)
+	exec2.ForgetJob(exec2.Jobs()[0])
+
+	exec2.deleteMu.Lock()
+	pending := len(exec2.pendingDeletes)
+	exec2.deleteMu.Unlock()
+	if pending != 1 {
+		t.Fatalf("expected 1 pending delete for forgotten recovered disk record, got %d", pending)
+	}
+	noticeMu.Lock()
+	sawRemove := false
+	for _, n := range notices {
+		if strings.Contains(n.Message, "remove") {
+			sawRemove = true
+			break
+		}
+	}
+	noticeMu.Unlock()
+	if !sawRemove {
+		t.Fatalf("expected remove notice for forgotten recovered disk record, got %+v", notices)
+	}
+
+	failSync.Store(false)
+	if err := exec2.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+	exec2.deleteMu.Lock()
+	remaining := len(exec2.pendingDeletes)
+	exec2.deleteMu.Unlock()
 	if remaining != 0 {
 		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
 	}

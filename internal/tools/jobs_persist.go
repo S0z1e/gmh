@@ -1327,7 +1327,7 @@ func (e *Executor) RecoverSessionJobs(
 		break
 	}
 
-	e.retryPendingDeletes()
+	e.retryPendingDeletesIfIdle()
 	audit := e.auditSnapshot()
 	jobsDir := e.JobsDirPath()
 	diskRecords, loadIssues, loadErr := loadPersistedJobsWithIssues(jobsDir, true)
@@ -1336,6 +1336,12 @@ func (e *Executor) RecoverSessionJobs(
 	}
 	for _, issue := range loadIssues {
 		e.reportRecoveryWarning(sessionID, "", issue, nil, audit)
+	}
+	onDisk := make(map[JobIdentityKey]bool, len(diskRecords))
+	for _, rec := range diskRecords {
+		if rec.ID != "" {
+			onDisk[MakeJobIdentityKey(rec.ID, rec.Started)] = true
+		}
 	}
 
 	records := collectMergedRecoveryRecords(diskRecords, cpJobs, transcriptHints)
@@ -1366,6 +1372,11 @@ func (e *Executor) RecoverSessionJobs(
 			continue
 		}
 		job, mon := e.resolveRecoveredJob(sessionID, rec, deliveries[key], jobsDir)
+		if job != nil && onDisk[key] {
+			job.mu.Lock()
+			job.persistedOnDisk = true
+			job.mu.Unlock()
+		}
 		recoveredJobs = append(recoveredJobs, job)
 		summaries = append(summaries, summaryFromRecoveredJob(job))
 		if mon != nil {

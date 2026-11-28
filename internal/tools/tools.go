@@ -237,7 +237,16 @@ func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
 	e.pendingDeletes = kept
 }
 
-func (e *Executor) retryPendingDeletes() {
+func (e *Executor) retryPendingDeletesIfIdle() {
+	if e == nil {
+		return
+	}
+	e.deleteMu.Lock()
+	if e.deleteRetry != nil || len(e.pendingDeletes) == 0 {
+		e.deleteMu.Unlock()
+		return
+	}
+	e.deleteMu.Unlock()
 	_ = e.retryPendingDeletesContext(context.Background())
 }
 
