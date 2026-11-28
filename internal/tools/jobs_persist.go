@@ -1,8 +1,10 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +20,20 @@ import (
 
 	"minimalharness/internal/checkpoint"
 	"minimalharness/internal/outputreceipt"
+	"minimalharness/internal/textutil"
+)
+
+const (
+	// JobStarting records a newly launched command before cmd.Start() returns
+	// process identity so a crash in the launch window is never silently lost.
+	JobStarting JobStatus = "starting"
+
+	maxPersistedJobWriteBytes = 256 << 10
+	maxPersistedJobReadBytes  = 512 << 10
+	maxPersistedCommandBytes  = 16 << 10
+	maxPersistedErrorBytes    = 8 << 10
+	maxPersistedNoteBytes     = 8 << 10
+	persistedQuarantineDir    = ".quarantine"
 )
 
 // JobUnknown indicates a previously started job whose post-crash live process
@@ -69,6 +85,7 @@ type PersistedJob struct {
 	InvocationID    string               `json:"invocation_id,omitempty"`
 	ToolCallID      string               `json:"tool_call_id,omitempty"`
 	Command         string               `json:"command"`
+	CommandSHA256   string               `json:"command_sha256,omitempty"`
 	Cwd             string               `json:"cwd,omitempty"`
 	OutputFile      string               `json:"output_file,omitempty"`
 	OutputID        string               `json:"output_id,omitempty"`
@@ -141,79 +158,229 @@ func safeJobRecordName(id string, started time.Time) string {
 	return fmt.Sprintf("%s-%016x.json", prefix, uint64(started.UnixNano()))
 }
 
+func capPersistedString(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "\uFFFD")
+	if len(s) <= maxBytes {
+		return s
+	}
+	const suffix = "... [truncated]"
+	if maxBytes <= len(suffix) {
+		return textutil.Prefix(s, maxBytes)
+	}
+	return textutil.Prefix(s, maxBytes-len(suffix)) + suffix
+}
+
+func marshalPersistedJobJSON(rec PersistedJob) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(rec); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+func boundedPersistedJobData(rec PersistedJob) ([]byte, error) {
+	if rec.Command != "" && rec.CommandSHA256 == "" {
+		sum := sha256.Sum256([]byte(rec.Command))
+		rec.CommandSHA256 = hex.EncodeToString(sum[:])
+	}
+	rec.Command = capPersistedString(rec.Command, maxPersistedCommandBytes)
+	rec.Error = capPersistedString(rec.Error, maxPersistedErrorBytes)
+	rec.RecoveryNote = capPersistedString(rec.RecoveryNote, maxPersistedNoteBytes)
+
+	data, err := marshalPersistedJobJSON(rec)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) <= maxPersistedJobWriteBytes {
+		return data, nil
+	}
+
+	for _, lim := range []struct{ cmd, err, note int }{
+		{2048, 1024, 1024},
+		{256, 256, 256},
+		{64, 64, 64},
+	} {
+		rec.Command = capPersistedString(rec.Command, lim.cmd)
+		rec.Error = capPersistedString(rec.Error, lim.err)
+		rec.RecoveryNote = capPersistedString(rec.RecoveryNote, lim.note)
+		data, err = marshalPersistedJobJSON(rec)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) <= maxPersistedJobWriteBytes {
+			return data, nil
+		}
+	}
+	if rec.GroupProof != nil {
+		gp := *rec.GroupProof
+		gp.LeaderPipeTargets = nil
+		if len(gp.KnownMembers) > 8 {
+			trimmed := make(map[int]string, 1)
+			if tok, ok := gp.KnownMembers[rec.PID]; ok {
+				trimmed[rec.PID] = tok
+			}
+			gp.KnownMembers = trimmed
+		}
+		rec.GroupProof = &gp
+		data, err = marshalPersistedJobJSON(rec)
+		if err != nil {
+			return nil, err
+		}
+		if len(data) <= maxPersistedJobWriteBytes {
+			return data, nil
+		}
+	}
+	return nil, fmt.Errorf("persisted job %q exceeds maximum record size (%d > %d)", rec.ID, len(data), maxPersistedJobWriteBytes)
+}
+
+var syncJobsRootDirFn = syncRootDirectory
+
 func savePersistedJob(jobsDir string, rec PersistedJob) error {
+	_, err := savePersistedJobOutcome(jobsDir, rec)
+	return err
+}
+
+func savePersistedJobOutcome(jobsDir string, rec PersistedJob) (published bool, err error) {
 	if jobsDir == "" || rec.ID == "" {
-		return nil
+		return false, nil
+	}
+	data, err := boundedPersistedJobData(rec)
+	if err != nil {
+		return false, err
 	}
 	if err := os.MkdirAll(jobsDir, 0700); err != nil {
-		return err
+		return false, err
 	}
 	root, err := os.OpenRoot(jobsDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer root.Close()
 
-	data, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
 	finalName := safeJobRecordName(rec.ID, rec.Started)
 	tmpName := ".tmp-" + randomHexToken(8) + ".json"
 	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, writeErr := f.Write(data)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
 		_ = root.Remove(tmpName)
-		return errors.Join(writeErr, syncErr, closeErr)
+		return false, errors.Join(writeErr, syncErr, closeErr)
 	}
 	if err := root.Rename(tmpName, finalName); err != nil {
 		_ = root.Remove(tmpName)
-		return err
+		return false, err
 	}
-	return nil
+	return true, syncJobsRootDirFn(root)
 }
 
-func removePersistedJob(jobsDir, id string, started time.Time) {
+func removePersistedJob(jobsDir, id string, started time.Time, syncIfAbsent bool) error {
 	if jobsDir == "" || id == "" {
-		return
-	}
-	root, err := os.OpenRoot(jobsDir)
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	_ = root.Remove(safeJobRecordName(id, started))
-}
-
-func loadPersistedJobs(jobsDir string) ([]PersistedJob, error) {
-	if jobsDir == "" {
-		return nil, nil
+		return nil
 	}
 	root, err := os.OpenRoot(jobsDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(safeJobRecordName(id, started)); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if !syncIfAbsent {
+			return nil
+		}
+	}
+	return syncJobsRootDirFn(root)
+}
+
+func quarantineBadRecord(root *os.Root, name string) (string, error) {
+	qInfo, err := root.Lstat(persistedQuarantineDir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if mkErr := root.Mkdir(persistedQuarantineDir, 0700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return "", mkErr
+		}
+	case err != nil:
+		return "", err
+	case qInfo.Mode()&os.ModeSymlink != 0 || !qInfo.IsDir():
+		return "", fmt.Errorf("quarantine path %q is not a directory", persistedQuarantineDir)
+	}
+	dest := fmt.Sprintf("%s/%s.%d.corrupt", persistedQuarantineDir, name, time.Now().UnixNano())
+	if err := root.Rename(name, dest); err != nil {
+		return "", err
+	}
+	if err := syncJobsRootDirFn(root); err != nil {
+		return dest, err
+	}
+	return dest, nil
+}
+
+func formatLoadIssue(name, reason, quarantinedDest string, quarantineAttempted bool, qErr error) string {
+	if !quarantineAttempted {
+		return fmt.Sprintf("skipped persisted job record %q (%s)", name, reason)
+	}
+	if qErr == nil {
+		return fmt.Sprintf("quarantined persisted job record %q to %q (%s)", name, quarantinedDest, reason)
+	}
+	if quarantinedDest != "" {
+		return fmt.Sprintf("quarantined persisted job record %q to %q (%s; sync failed: %v)", name, quarantinedDest, reason, qErr)
+	}
+	return fmt.Sprintf("skipped persisted job record %q (%s; quarantine failed: %v)", name, reason, qErr)
+}
+
+func handleBadPersistedRecord(root *os.Root, name, reason string, quarantine bool) string {
+	if !quarantine {
+		return formatLoadIssue(name, reason, "", false, nil)
+	}
+	dest, qErr := quarantineBadRecord(root, name)
+	return formatLoadIssue(name, reason, dest, true, qErr)
+}
+
+func loadPersistedJobs(jobsDir string) ([]PersistedJob, error) {
+	records, _, err := loadPersistedJobsWithIssues(jobsDir, false)
+	return records, err
+}
+
+func loadPersistedJobsWithIssues(jobsDir string, quarantine bool) ([]PersistedJob, []string, error) {
+	if jobsDir == "" {
+		return nil, nil, nil
+	}
+	if dirInfo, lstatErr := os.Lstat(jobsDir); lstatErr == nil && dirInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("symlinked persisted jobs directory: %q", jobsDir)
+	}
+	root, err := os.OpenRoot(jobsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		return nil, []string{fmt.Sprintf("cannot open persisted jobs directory %q: %v", jobsDir, err)}, nil
 	}
 	defer root.Close()
 
 	dirFile, err := root.Open(".")
 	if err != nil {
-		return nil, err
+		return nil, []string{fmt.Sprintf("cannot open persisted jobs directory %q: %v", jobsDir, err)}, nil
 	}
 	defer dirFile.Close()
 
 	entries, err := dirFile.ReadDir(-1)
 	if err != nil {
-		return nil, err
+		return nil, []string{fmt.Sprintf("cannot read persisted jobs directory %q: %v", jobsDir, err)}, nil
 	}
 	var out []PersistedJob
+	var issues []string
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".json") {
@@ -221,29 +388,51 @@ func loadPersistedJobs(jobsDir string) ([]PersistedJob, error) {
 		}
 		info, err := root.Lstat(name)
 		if err != nil {
-			return nil, err
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			issues = append(issues, fmt.Sprintf("skipped persisted job record %q (lstat failed: %v)", name, err))
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, issues, fmt.Errorf("symlinked persisted job file: %q", name)
 		}
 		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("non-regular persisted job file: %q", name)
+			issues = append(issues, fmt.Sprintf("skipped non-regular persisted job entry %q (%s)", name, info.Mode().Type()))
+			continue
 		}
-		if info.Size() > 256<<10 {
-			return nil, fmt.Errorf("oversized persisted job file: %q", name)
+		if info.Size() > maxPersistedJobReadBytes {
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("oversized %d bytes > %d", info.Size(), maxPersistedJobReadBytes), quarantine))
+			continue
 		}
-		data, err := root.ReadFile(name)
+		f, err := root.Open(name)
 		if err != nil {
-			return nil, err
+			issues = append(issues, fmt.Sprintf("skipped unreadable persisted job record %q (%v)", name, err))
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(f, maxPersistedJobReadBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			issues = append(issues, fmt.Sprintf("skipped unreadable persisted job record %q (%v)", name, readErr))
+			continue
+		}
+		if int64(len(data)) > maxPersistedJobReadBytes {
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("oversized > %d bytes", maxPersistedJobReadBytes), quarantine))
+			continue
 		}
 		var rec PersistedJob
 		if err := json.Unmarshal(data, &rec); err != nil {
-			return nil, fmt.Errorf("decode persisted job %q: %w", name, err)
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("corrupt JSON: %v", err), quarantine))
+			continue
 		}
 		if rec.ID == "" {
+			issues = append(issues, handleBadPersistedRecord(root, name, "missing job id", quarantine))
 			continue
 		}
 		out = append(out, rec)
 	}
 	sortPersistedJobs(out)
-	return out, nil
+	return out, issues, nil
 }
 
 func sortPersistedJobs(records []PersistedJob) {
@@ -400,10 +589,12 @@ func CheckpointJobToPersisted(cj checkpoint.Job) PersistedJob {
 func jobStatusRank(s JobStatus) int {
 	switch s {
 	case JobDone:
-		return 3
+		return 4
 	case JobUnknown:
-		return 2
+		return 3
 	case JobRunning:
+		return 2
+	case JobStarting:
 		return 1
 	default:
 		return 0
@@ -435,6 +626,9 @@ func MergeRecoveredRecord(dst *PersistedJob, src PersistedJob) {
 	}
 	if dst.Command == "" {
 		dst.Command = src.Command
+	}
+	if dst.CommandSHA256 == "" {
+		dst.CommandSHA256 = src.CommandSHA256
 	}
 	if dst.Cwd == "" {
 		dst.Cwd = src.Cwd
@@ -645,6 +839,7 @@ func (e *Executor) newRecoveredJobObject(rec PersistedJob, jobsDir string, statu
 		ToolCallID:      rec.ToolCallID,
 		ID:              rec.ID,
 		Command:         rec.Command,
+		CommandSHA256:   rec.CommandSHA256,
 		Cwd:             rec.Cwd,
 		OutputFile:      rec.OutputFile,
 		OutputID:        rec.OutputID,
@@ -658,7 +853,7 @@ func (e *Executor) newRecoveredJobObject(rec PersistedJob, jobsDir string, statu
 		jobsDir:         jobsDir,
 		outputDir:       e.OutputDir,
 		exec:            e,
-		audit:           e.Audit,
+		audit:           e.auditSnapshot(),
 		retained:        true,
 		Started:         rec.Started,
 		Deadline:        rec.Deadline,
@@ -702,7 +897,38 @@ func summaryFromRecoveredJob(job *Job) RecoveredJob {
 	}
 }
 
-func (e *Executor) finishRecoveredJobUnknown(rec PersistedJob, jobsDir string, unknownNoticed, adoptionNoticed bool, reason string) *Job {
+func (e *Executor) saveRecoveredRecord(sessionID, jobsDir string, job *Job, rec PersistedJob, auditFn func(AuditEntry)) {
+	if jobsDir == "" || rec.ID == "" {
+		return
+	}
+	published, err := savePersistedJobOutcome(jobsDir, rec)
+	if err != nil {
+		if job != nil {
+			job.mu.Lock()
+			if published {
+				job.persistedOnDisk = true
+			}
+			job.persistDirty = true
+			invID, callID := job.InvocationID, job.ToolCallID
+			if job.audit != nil {
+				auditFn = job.audit
+			}
+			job.mu.Unlock()
+			e.reportPersistError(sessionID, rec.ID, invID, callID, "save", err, true, auditFn)
+		} else {
+			e.reportPersistError(sessionID, rec.ID, rec.InvocationID, rec.ToolCallID, "save", err, true, auditFn)
+		}
+		return
+	}
+	if job != nil {
+		job.mu.Lock()
+		job.persistDirty = false
+		job.persistedOnDisk = true
+		job.mu.Unlock()
+	}
+}
+
+func (e *Executor) finishRecoveredJobUnknown(sessionID string, rec PersistedJob, jobsDir string, unknownNoticed, adoptionNoticed bool, reason string) *Job {
 	if rec.FinishedAt.IsZero() {
 		rec.FinishedAt = time.Now()
 	}
@@ -714,13 +940,14 @@ func (e *Executor) finishRecoveredJobUnknown(rec PersistedJob, jobsDir string, u
 		ExitCodeUnknown: true,
 		Preview:         preview,
 	})
+	job.sessionID = sessionID
 	if jobsDir != "" {
-		_ = savePersistedJob(jobsDir, job.persistedSnapshot())
+		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 	}
 	return job
 }
 
-func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsDir string) (*Job, *adoptionMonitor) {
+func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d DeliveryStatus, jobsDir string) (*Job, *adoptionMonitor) {
 	if !validRecoveredOutputPath(rec.OutputFile, rec.OutputID, e.OutputID, e.OutputDir) {
 		rec.OutputFile = ""
 	}
@@ -764,8 +991,9 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 			ExitCodeUnknown: exitUnknown,
 			Preview:         preview,
 		})
+		job.sessionID = sessionID
 		if doneDelivered != rec.Delivered && jobsDir != "" {
-			_ = savePersistedJob(jobsDir, job.persistedSnapshot())
+			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 		}
 		return job, nil
 
@@ -786,10 +1014,19 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 			ExitCodeUnknown: true,
 			Preview:         preview,
 		})
+		job.sessionID = sessionID
 		if jobsDir != "" && (unknownNoticed != rec.UnknownNoticed || rec.RecoveryNote != reason) {
-			_ = savePersistedJob(jobsDir, job.persistedSnapshot())
+			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 		}
 		return job, nil
+
+	case JobStarting:
+		rec.OutputReceipt = ""
+		reason := rec.RecoveryNote
+		if reason == "" {
+			reason = "job was interrupted while starting before process identity was recorded; OS process state is unknown"
+		}
+		return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 
 	default: // JobRunning: validate live process identity and group before adopting.
 		rec.OutputReceipt = ""
@@ -807,13 +1044,14 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 					id.PID, id.PGID, inspectErr, pipeCaptureEndedNote(rec.OutputFile))
 			}
 			job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, note, JobResult{})
+			job.sessionID = sessionID
 			job.WaitError = inspectErr.Error()
 			job.expiredOnAdoption = expiredDuringDowntime
 			job.groupProof = proof
 			if !proof.ExitObservedAt.IsZero() {
 				job.cleanupPending = true
 			}
-			return e.attachAdoptedStopControls(job, jobsDir)
+			return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 		}
 		if inspectErr == nil && id.Matches(info) {
 			proof := groupProofFromPersisted(rec, id, rec.OutputFile)
@@ -828,7 +1066,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 				case errors.Is(stopErr, ErrProcessIdentityMismatch) && !stopMismatchRecovered:
 					closeVerifiedGroupProof(&proof)
 					reason := fmt.Sprintf("refused to attach to PID %d: process identity, group, or start token mismatch (PID reused)", id.PID)
-					return e.finishRecoveredJobUnknown(rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
+					return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 				case stopErr == nil || errors.Is(stopErr, os.ErrProcessDone) || stopMismatchRecovered:
 					if !stopMismatchRecovered {
 						waitForAdoptedProcessGone(id, 2*time.Second)
@@ -841,7 +1079,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 					if jobsDir != "" {
 						pendingRec := rec
 						pendingRec.GroupProof = persistedGroupProofFromProof(groupProof, true)
-						_ = savePersistedJob(jobsDir, pendingRec)
+						e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec, e.auditSnapshot())
 					}
 					stopGroupAfterExitTrackFn := stopAdoptedProcessGroupAfterExitTrack
 					if e.stopAdoptedGroupAfterExit != nil {
@@ -852,7 +1090,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 					if gerr := stopGroupAfterExitTrackFn(&groupProof); errors.Is(gerr, ErrProcessIdentityMismatch) {
 						closeVerifiedGroupProof(&proof)
 						reason := fmt.Sprintf("refused to attach to PID %d: %v", id.PID, gerr)
-						return e.finishRecoveredJobUnknown(rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
+						return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 					} else if gerr != nil && !errors.Is(gerr, os.ErrProcessDone) {
 						proof.KnownMembers = mergeGroupMembers(proof.KnownMembers, groupProof.KnownMembers)
 						extraNote = fmt.Sprintf("deadline (%s) passed while harness was down, group stop failed (%v); ", rec.Deadline.UTC().Format(time.RFC3339), gerr)
@@ -863,14 +1101,15 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 					timeoutDur := max(0, rec.Deadline.Sub(rec.Started))
 					timeoutErr := &timeoutError{timeout: timeoutDur}
 					job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, "", JobResult{})
+					job.sessionID = sessionID
 					job.Adopted = true
 					summary, preview := job.prepareAdoptedDowntimeTimeoutSummary(id.PID, id.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
-					job.finishAdoptedWithAudit(JobResult{
+					job.finishAdoptedRecoveryWithAudit(JobResult{
 						Output:   summary,
 						Err:      timeoutErr,
 						ExitCode: -1,
 						Preview:  preview,
-					}, e.Audit, -1, timeoutErr)
+					}, job.audit, -1, timeoutErr)
 					return job, nil
 				default:
 					reportErr := stopErr
@@ -894,6 +1133,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 			}
 			note := fmt.Sprintf("adopted live OS process PID %d (pgid %d); %s%s", id.PID, id.PGID, extraNote, pipeCaptureEndedNote(rec.OutputFile))
 			job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, note, JobResult{})
+			job.sessionID = sessionID
 			job.WaitError = waitErrNote
 			job.expiredOnAdoption = expiredDuringDowntime
 			job.groupProof = cloneGroupProof(proof)
@@ -901,7 +1141,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 			if !proof.ExitObservedAt.IsZero() {
 				job.cleanupPending = true
 			}
-			return e.attachAdoptedStopControls(job, jobsDir)
+			return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 		}
 
 		if (!info.Alive || info.Zombie || !id.Matches(info)) && id.Valid() && rec.GroupProof != nil && !rec.GroupProof.VerifiedAt.IsZero() {
@@ -922,7 +1162,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 				if jobsDir != "" {
 					pendingRec := rec
 					pendingRec.GroupProof = persistedGroupProofFromProof(proof, true)
-					_ = savePersistedJob(jobsDir, pendingRec)
+					e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec, e.auditSnapshot())
 				}
 				stopGroupAfterExitTrackFn := stopAdoptedProcessGroupAfterExitTrack
 				if e.stopAdoptedGroupAfterExit != nil {
@@ -933,7 +1173,7 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 				gerr := stopGroupAfterExitTrackFn(&proof)
 				if errors.Is(gerr, ErrProcessIdentityMismatch) {
 					reason := fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr)
-					return e.finishRecoveredJobUnknown(rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
+					return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 				}
 				if gerr == nil || errors.Is(gerr, os.ErrProcessDone) {
 					resErr := error(errAdoptedProcessExited)
@@ -945,18 +1185,19 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 						id.PID, id.PGID, pipeCaptureEndedNote(rec.OutputFile))
 					summary, preview := formatAdoptedSummaryPreview(rec.OutputFile, rec.Cwd, fmt.Sprintf("(adopted background job exited; %s)", note), note)
 					job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, note, JobResult{})
+					job.sessionID = sessionID
 					job.Adopted = true
 					job.expiredOnAdoption = expiredDuringDowntime
 					if isTimedOut {
 						summary, preview = job.prepareAdoptedDowntimeTimeoutSummary(id.PID, id.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
 					}
-					job.finishAdoptedWithAudit(JobResult{
+					job.finishAdoptedRecoveryWithAudit(JobResult{
 						Output:          summary,
 						Err:             resErr,
 						ExitCode:        -1,
 						ExitCodeUnknown: !isTimedOut,
 						Preview:         preview,
-					}, e.Audit, -1, resErr)
+					}, job.audit, -1, resErr)
 					return job, nil
 				}
 				var note string
@@ -968,12 +1209,13 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 						id.PID, id.PGID, gerr, pipeCaptureEndedNote(rec.OutputFile))
 				}
 				job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, note, JobResult{})
+				job.sessionID = sessionID
 				job.WaitError = gerr.Error()
 				job.monitorFailed = true
 				job.cleanupPending = true
 				job.expiredOnAdoption = expiredDuringDowntime
 				job.groupProof = cloneGroupProof(proof)
-				return e.attachAdoptedStopControls(job, jobsDir)
+				return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 			}
 		}
 
@@ -986,11 +1228,11 @@ func (e *Executor) resolveRecoveredJob(rec PersistedJob, d DeliveryStatus, jobsD
 		default:
 			reason = fmt.Sprintf("previous process PID %d is no longer running (exited while harness was down; exit status unavailable)", id.PID)
 		}
-		return e.finishRecoveredJobUnknown(rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
+		return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 	}
 }
 
-func (e *Executor) attachAdoptedStopControls(job *Job, jobsDir string) (*Job, *adoptionMonitor) {
+func (e *Executor) attachAdoptedStopControls(sessionID string, job *Job, jobsDir string) (*Job, *adoptionMonitor) {
 	waitCtx, cancelCause := context.WithCancelCause(context.Background())
 	closeCh := make(chan struct{})
 	var closeOnce sync.Once
@@ -1017,7 +1259,7 @@ func (e *Executor) attachAdoptedStopControls(job *Job, jobsDir string) (*Job, *a
 		e.markActiveOutput(e.OutputDir, job.OutputFile)
 	}
 	if jobsDir != "" {
-		_ = savePersistedJob(jobsDir, job.persistedSnapshot())
+		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 	}
 	return job, &adoptionMonitor{job: job, ctx: waitCtx, cancelCause: cancelCause, closeCh: closeCh}
 }
@@ -1085,13 +1327,28 @@ func (e *Executor) RecoverSessionJobs(
 		break
 	}
 
+	// Do not synchronously retry pending deletes during recovery: a blocked
+	// audit or notice callback must not stall session recovery, and queued or
+	// in-flight deletes remain filtered out below.
+	audit := e.auditSnapshot()
 	jobsDir := e.JobsDirPath()
-	diskRecords, loadErr := loadPersistedJobs(jobsDir)
+	pendingDelete := e.pendingDeleteKeys(jobsDir)
+	diskRecords, loadIssues, loadErr := loadPersistedJobsWithIssues(jobsDir, true)
 	if loadErr != nil {
 		return nil, loadErr
 	}
+	for _, issue := range loadIssues {
+		e.reportRecoveryWarning(sessionID, "", issue, nil, audit)
+	}
+	onDisk := make(map[JobIdentityKey]bool, len(diskRecords))
+	for _, rec := range diskRecords {
+		if rec.ID != "" {
+			onDisk[MakeJobIdentityKey(rec.ID, rec.Started)] = true
+		}
+	}
 
 	records := collectMergedRecoveryRecords(diskRecords, cpJobs, transcriptHints)
+	pendingDelete = e.collectPendingDeleteKeys(jobsDir, pendingDelete)
 
 	// A job already in this session's registry is the live incarnation. Recovery
 	// must not build a second copy and rewrite its record: that races the live
@@ -1115,10 +1372,15 @@ func (e *Executor) RecoverSessionJobs(
 			maxSeq = seq
 		}
 		key := MakeJobIdentityKey(rec.ID, rec.Started)
-		if live[key] {
+		if live[key] || pendingDelete[key] {
 			continue
 		}
-		job, mon := e.resolveRecoveredJob(rec, deliveries[key], jobsDir)
+		job, mon := e.resolveRecoveredJob(sessionID, rec, deliveries[key], jobsDir)
+		if job != nil && onDisk[key] {
+			job.mu.Lock()
+			job.persistedOnDisk = true
+			job.mu.Unlock()
+		}
 		recoveredJobs = append(recoveredJobs, job)
 		summaries = append(summaries, summaryFromRecoveredJob(job))
 		if mon != nil {
@@ -1184,7 +1446,6 @@ func (e *Executor) RecoverSessionJobs(
 	e.recoveredSessions[sessionID] = true
 	e.jobsMu.Unlock()
 
-	audit := e.Audit
 	for _, m := range monitors {
 		go e.monitorAdoptedJob(m, audit)
 	}
@@ -1639,7 +1900,10 @@ type OrphanedSessionJobs struct {
 // FindOrphanedRunningJobs inspects jobsDir read-only and returns records whose
 // status is running and whose OS process identity matches a live process.
 func FindOrphanedRunningJobs(jobsDir, outputID, outputDir string) ([]RecoveredJob, error) {
-	records, err := loadPersistedJobs(jobsDir)
+	records, issues, err := loadPersistedJobsWithIssues(jobsDir, false)
+	for _, issue := range issues {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", issue)
+	}
 	if err != nil {
 		return nil, err
 	}

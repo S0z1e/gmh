@@ -467,3 +467,79 @@ func TestStopDeliveryOmitsUnknownExitCode(t *testing.T) {
 	}
 	_ = root
 }
+
+func TestAgentTurnContinuesAndEmitsNoticeOnUnwritableJobsDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	store, err := session.Open("", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Block JobsDir with a regular file so persistence fails deterministically.
+	jobsDir := store.JobsDir()
+	if err := os.MkdirAll(filepath.Dir(jobsDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jobsDir, []byte("blocker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var step atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := step.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ok\",\"background\":true}"}}]},"finish_reason":"tool_calls"}]}`)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"content":"turn succeeded"},"finish_reason":"stop"}]}`)
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	exec := &tools.Executor{
+		Root:                root,
+		OutputDir:           store.OutputDir(),
+		OutputID:            store.OutputID(),
+		JobsDir:             jobsDir,
+		BackgroundThreshold: 10 * time.Millisecond,
+		Audit:               func(e tools.AuditEntry) { _ = store.Audit(e) },
+	}
+	exec.SwitchSession(store.ID)
+	defer exec.CloseJobs(context.Background())
+
+	var events []Event
+	cfg := &Config{
+		Client:  &llm.Client{BaseURL: srv.URL, APIKey: "k", Model: "m", API: "chat", MaxTokens: 1024},
+		Exec:    exec,
+		Tools:   ToolDefs(),
+		Session: store,
+		Mode:    "auto",
+		OnEvent: func(ev Event) { events = append(events, ev) },
+	}
+
+	ans, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "run bash"}})
+	if err != nil {
+		t.Fatalf("expected turn to continue despite unwritable JobsDir, got err=%v", err)
+	}
+	if ans != "turn succeeded" {
+		t.Fatalf("answer = %q, want %q", ans, "turn succeeded")
+	}
+	var sawNotice bool
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "failed to save background job record") {
+			sawNotice = true
+			break
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice for unwritable JobsDir, got events=%+v", events)
+	}
+	auditBytes, err := os.ReadFile(store.AuditPath())
+	if err != nil || !strings.Contains(string(auditBytes), "job_persist_error") {
+		t.Fatalf("expected job_persist_error in audit file %s (err=%v): %s", store.AuditPath(), err, string(auditBytes))
+	}
+}

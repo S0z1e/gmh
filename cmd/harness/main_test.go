@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"minimalharness/internal/input"
 	"strings"
+	"sync"
 	"testing"
 
 	"minimalharness/internal/agent"
@@ -85,3 +87,26 @@ func TestAskFromScannerEOFAndError(t *testing.T) {
 type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestCLIEventRendererSerializesConcurrentNotices(t *testing.T) {
+	var buf bytes.Buffer
+	render := newCLIEventRenderer(&buf, true)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			render(agent.Event{Kind: agent.EventTextDelta, Text: "chunk"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			render(agent.Event{Kind: agent.EventNotice, JobID: "bg-1", Text: "persist warning"})
+		}
+	}()
+	wg.Wait()
+	if !strings.Contains(buf.String(), "warning: persist warning") {
+		t.Fatalf("expected warning in rendered output, got %q", buf.String())
+	}
+}

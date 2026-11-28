@@ -783,3 +783,29 @@ func TestMetaLinePlanChip(t *testing.T) {
 		t.Fatalf("meta line back in default = %q, want no plan chip", got)
 	}
 }
+
+func TestModelRendersNoticeEvent(t *testing.T) {
+	var out syncBuffer
+	prog := tea.NewProgram(NewModel(""), tea.WithInput(strings.NewReader("")), tea.WithOutput(&out))
+	done := make(chan struct{})
+	go func() {
+		_, _ = prog.Run()
+		close(done)
+	}()
+	prog.Send(EventMsg{Event: agent.Event{
+		Kind:  agent.EventNotice,
+		JobID: "bg-1",
+		Text:  "failed to save background job record bg-1: permission denied",
+	}})
+	time.Sleep(150 * time.Millisecond)
+	prog.Quit()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("program did not quit")
+	}
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "failed to save background job record bg-1") {
+		t.Fatalf("TUI output missing notice event: %q", got)
+	}
+}

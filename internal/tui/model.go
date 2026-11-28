@@ -505,6 +505,8 @@ func (m Model) handleEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 			m.liveThinking = m.liveThinking[:m.stepEndThinkingLen]
 		}
 		return m, tea.Println(styleWarning.Render("… ") + styleBase.Render("discarded partial reply, retrying"))
+	case agent.EventNotice:
+		return m, tea.Println(styleWarning.Render("△ " + ev.Text))
 	case agent.EventToolBackgrounded:
 		// The tool keeps running as a job; it no longer blocks the
 		// live region. Tell the scrollback, like a finished turn.

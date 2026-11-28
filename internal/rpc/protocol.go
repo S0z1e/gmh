@@ -125,7 +125,7 @@ type UsageJSON struct {
 // the rest are omitted. Types: ready, turn_started, text_delta,
 // thinking_delta, thinking_end, step_usage, tool_start, tool_end,
 // tool_backgrounded, background_wait, tool_background_done,
-// approval_request, prompt_steered, agent_settled, compacted, error.
+// approval_request, prompt_steered, agent_settled, compacted, notice, error.
 type Event struct {
 	OriginTurnID    string            `json:"origin_turn_id,omitempty"`
 	OriginRequestID string            `json:"origin_request_id,omitempty"`
@@ -150,6 +150,7 @@ type Event struct {
 	Messages           int                         `json:"messages,omitempty"`
 	ResumedMessage     string                      `json:"resumed_message,omitempty"`
 	RecoveredJobs      []tools.RecoveredJob        `json:"recovered_jobs,omitempty"`
+	RecoveryNotices    []string                    `json:"recovery_notices,omitempty"`
 	OrphanedJobs       []tools.OrphanedSessionJobs `json:"orphaned_jobs,omitempty"`
 	OrphanedJobsNotice string                      `json:"orphaned_jobs_notice,omitempty"`
 	// text_delta, background_wait, turn_started: the text.

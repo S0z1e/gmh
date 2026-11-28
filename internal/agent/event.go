@@ -65,6 +65,10 @@ const (
 	// discarded attempt enters history or the session. RetryAttempt
 	// is the attempt number about to run, or 0 when no retry remains.
 	EventStepDiscard EventKind = "step_discard"
+	// EventNotice reports a non-fatal warning (such as a background-job
+	// record persistence failure or damaged recovery record) so UIs can
+	// display it without aborting the turn.
+	EventNotice EventKind = "notice"
 )
 
 // TerminalReason is why a turn ended, as a structured value —
@@ -100,8 +104,9 @@ const (
 )
 
 type Event struct {
-	StepID string
-	Kind   EventKind
+	StepID    string
+	SessionID string
+	Kind      EventKind
 	// Text is a streamed delta for TextDelta, the final answer for Done.
 	// For Error it carries the turn's last text — the grace summary
 	// on a step cap, the model's last message otherwise — so a
