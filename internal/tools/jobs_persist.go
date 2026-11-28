@@ -296,7 +296,7 @@ func removePersistedJob(jobsDir, id string, started time.Time) error {
 	return syncRootDirectory(root)
 }
 
-func quarantinePersistedFile(root *os.Root, name string) (string, error) {
+func quarantineBadRecord(root *os.Root, name string) (string, error) {
 	qInfo, err := root.Lstat(persistedQuarantineDir)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -318,18 +318,25 @@ func quarantinePersistedFile(root *os.Root, name string) (string, error) {
 	return dest, nil
 }
 
-func formatLoadRecordIssue(root *os.Root, name, reason string, quarantine bool) string {
-	if !quarantine {
+func formatLoadIssue(name, reason, quarantinedDest string, quarantineAttempted bool, qErr error) string {
+	if !quarantineAttempted {
 		return fmt.Sprintf("skipped persisted job record %q (%s)", name, reason)
 	}
-	dest, qErr := quarantinePersistedFile(root, name)
 	if qErr == nil {
-		return fmt.Sprintf("quarantined persisted job record %q to %q (%s)", name, dest, reason)
+		return fmt.Sprintf("quarantined persisted job record %q to %q (%s)", name, quarantinedDest, reason)
 	}
-	if dest != "" {
-		return fmt.Sprintf("quarantined persisted job record %q to %q (%s; sync failed: %v)", name, dest, reason, qErr)
+	if quarantinedDest != "" {
+		return fmt.Sprintf("quarantined persisted job record %q to %q (%s; sync failed: %v)", name, quarantinedDest, reason, qErr)
 	}
 	return fmt.Sprintf("skipped persisted job record %q (%s; quarantine failed: %v)", name, reason, qErr)
+}
+
+func handleBadPersistedRecord(root *os.Root, name, reason string, quarantine bool) string {
+	if !quarantine {
+		return formatLoadIssue(name, reason, "", false, nil)
+	}
+	dest, qErr := quarantineBadRecord(root, name)
+	return formatLoadIssue(name, reason, dest, true, qErr)
 }
 
 func loadPersistedJobs(jobsDir string) ([]PersistedJob, error) {
@@ -386,7 +393,7 @@ func loadPersistedJobsWithIssues(jobsDir string, quarantine bool) ([]PersistedJo
 			continue
 		}
 		if info.Size() > maxPersistedJobReadBytes {
-			issues = append(issues, formatLoadRecordIssue(root, name, fmt.Sprintf("oversized %d bytes > %d", info.Size(), maxPersistedJobReadBytes), quarantine))
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("oversized %d bytes > %d", info.Size(), maxPersistedJobReadBytes), quarantine))
 			continue
 		}
 		f, err := root.Open(name)
@@ -401,16 +408,16 @@ func loadPersistedJobsWithIssues(jobsDir string, quarantine bool) ([]PersistedJo
 			continue
 		}
 		if int64(len(data)) > maxPersistedJobReadBytes {
-			issues = append(issues, formatLoadRecordIssue(root, name, fmt.Sprintf("oversized > %d bytes", maxPersistedJobReadBytes), quarantine))
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("oversized > %d bytes", maxPersistedJobReadBytes), quarantine))
 			continue
 		}
 		var rec PersistedJob
 		if err := json.Unmarshal(data, &rec); err != nil {
-			issues = append(issues, formatLoadRecordIssue(root, name, fmt.Sprintf("corrupt JSON: %v", err), quarantine))
+			issues = append(issues, handleBadPersistedRecord(root, name, fmt.Sprintf("corrupt JSON: %v", err), quarantine))
 			continue
 		}
 		if rec.ID == "" {
-			issues = append(issues, formatLoadRecordIssue(root, name, "missing job id", quarantine))
+			issues = append(issues, handleBadPersistedRecord(root, name, "missing job id", quarantine))
 			continue
 		}
 		out = append(out, rec)
@@ -823,6 +830,7 @@ func (e *Executor) newRecoveredJobObject(rec PersistedJob, jobsDir string, statu
 		ToolCallID:      rec.ToolCallID,
 		ID:              rec.ID,
 		Command:         rec.Command,
+		CommandSHA256:   rec.CommandSHA256,
 		Cwd:             rec.Cwd,
 		OutputFile:      rec.OutputFile,
 		OutputID:        rec.OutputID,
@@ -836,7 +844,7 @@ func (e *Executor) newRecoveredJobObject(rec PersistedJob, jobsDir string, statu
 		jobsDir:         jobsDir,
 		outputDir:       e.OutputDir,
 		exec:            e,
-		audit:           e.Audit,
+		audit:           e.auditSnapshot(),
 		retained:        true,
 		Started:         rec.Started,
 		Deadline:        rec.Deadline,
@@ -880,7 +888,7 @@ func summaryFromRecoveredJob(job *Job) RecoveredJob {
 	}
 }
 
-func (e *Executor) saveRecoveredRecord(sessionID, jobsDir string, job *Job, rec PersistedJob) {
+func (e *Executor) saveRecoveredRecord(sessionID, jobsDir string, job *Job, rec PersistedJob, auditFn func(AuditEntry)) {
 	if jobsDir == "" || rec.ID == "" {
 		return
 	}
@@ -889,10 +897,13 @@ func (e *Executor) saveRecoveredRecord(sessionID, jobsDir string, job *Job, rec 
 			job.mu.Lock()
 			job.persistDirty = true
 			invID, callID := job.InvocationID, job.ToolCallID
+			if job.audit != nil {
+				auditFn = job.audit
+			}
 			job.mu.Unlock()
-			e.reportPersistError(sessionID, rec.ID, invID, callID, "save", err, true)
+			e.reportPersistError(sessionID, rec.ID, invID, callID, "save", err, true, auditFn)
 		} else {
-			e.reportPersistError(sessionID, rec.ID, rec.InvocationID, rec.ToolCallID, "save", err, true)
+			e.reportPersistError(sessionID, rec.ID, rec.InvocationID, rec.ToolCallID, "save", err, true, auditFn)
 		}
 		return
 	}
@@ -918,7 +929,7 @@ func (e *Executor) finishRecoveredJobUnknown(sessionID string, rec PersistedJob,
 	})
 	job.sessionID = sessionID
 	if jobsDir != "" {
-		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot())
+		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 	}
 	return job
 }
@@ -969,7 +980,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 		})
 		job.sessionID = sessionID
 		if doneDelivered != rec.Delivered && jobsDir != "" {
-			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot())
+			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 		}
 		return job, nil
 
@@ -992,7 +1003,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 		})
 		job.sessionID = sessionID
 		if jobsDir != "" && (unknownNoticed != rec.UnknownNoticed || rec.RecoveryNote != reason) {
-			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot())
+			e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 		}
 		return job, nil
 
@@ -1055,7 +1066,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 					if jobsDir != "" {
 						pendingRec := rec
 						pendingRec.GroupProof = persistedGroupProofFromProof(groupProof, true)
-						e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec)
+						e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec, e.auditSnapshot())
 					}
 					stopGroupAfterExitTrackFn := stopAdoptedProcessGroupAfterExitTrack
 					if e.stopAdoptedGroupAfterExit != nil {
@@ -1085,7 +1096,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 						Err:      timeoutErr,
 						ExitCode: -1,
 						Preview:  preview,
-					}, e.Audit, -1, timeoutErr)
+					}, job.audit, -1, timeoutErr)
 					return job, nil
 				default:
 					reportErr := stopErr
@@ -1138,7 +1149,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 				if jobsDir != "" {
 					pendingRec := rec
 					pendingRec.GroupProof = persistedGroupProofFromProof(proof, true)
-					e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec)
+					e.saveRecoveredRecord(sessionID, jobsDir, nil, pendingRec, e.auditSnapshot())
 				}
 				stopGroupAfterExitTrackFn := stopAdoptedProcessGroupAfterExitTrack
 				if e.stopAdoptedGroupAfterExit != nil {
@@ -1173,7 +1184,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 						ExitCode:        -1,
 						ExitCodeUnknown: !isTimedOut,
 						Preview:         preview,
-					}, e.Audit, -1, resErr)
+					}, job.audit, -1, resErr)
 					return job, nil
 				}
 				var note string
@@ -1235,7 +1246,7 @@ func (e *Executor) attachAdoptedStopControls(sessionID string, job *Job, jobsDir
 		e.markActiveOutput(e.OutputDir, job.OutputFile)
 	}
 	if jobsDir != "" {
-		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot())
+		e.saveRecoveredRecord(sessionID, jobsDir, job, job.persistedSnapshot(), job.audit)
 	}
 	return job, &adoptionMonitor{job: job, ctx: waitCtx, cancelCause: cancelCause, closeCh: closeCh}
 }
@@ -1303,13 +1314,15 @@ func (e *Executor) RecoverSessionJobs(
 		break
 	}
 
+	e.retryPendingDeletes()
+	audit := e.auditSnapshot()
 	jobsDir := e.JobsDirPath()
 	diskRecords, loadIssues, loadErr := loadPersistedJobsWithIssues(jobsDir, true)
 	if loadErr != nil {
 		return nil, loadErr
 	}
 	for _, issue := range loadIssues {
-		e.reportRecoveryWarning(sessionID, "", issue, nil)
+		e.reportRecoveryWarning(sessionID, "", issue, nil, audit)
 	}
 
 	records := collectMergedRecoveryRecords(diskRecords, cpJobs, transcriptHints)
@@ -1405,7 +1418,6 @@ func (e *Executor) RecoverSessionJobs(
 	e.recoveredSessions[sessionID] = true
 	e.jobsMu.Unlock()
 
-	audit := e.Audit
 	for _, m := range monitors {
 		go e.monitorAdoptedJob(m, audit)
 	}

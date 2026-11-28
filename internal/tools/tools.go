@@ -124,6 +124,9 @@ type Executor struct {
 	recoveryNotices map[string][]JobNotice
 	pendingNotices  []JobNotice
 
+	deleteMu       sync.Mutex
+	pendingDeletes []pendingJobDelete
+
 	outMu         sync.Mutex
 	outputBudgets map[string]*bashOutputBudget
 
@@ -157,13 +160,123 @@ type JobNotice struct {
 	Err       error
 }
 
-func (e *Executor) emitNotice(n JobNotice, invID, callID string, forRecovery bool) {
+type pendingJobDelete struct {
+	jobsDir   string
+	id        string
+	started   time.Time
+	sessionID string
+	invID     string
+	callID    string
+	audit     func(AuditEntry)
+}
+
+// SetAudit updates Executor.Audit safely with respect to concurrent job readers.
+func (e *Executor) SetAudit(fn func(AuditEntry)) {
+	if e == nil {
+		return
+	}
+	e.noticeMu.Lock()
+	e.Audit = fn
+	e.noticeMu.Unlock()
+}
+
+// SetOnNotice updates Executor.OnNotice safely with respect to concurrent job readers.
+func (e *Executor) SetOnNotice(fn func(JobNotice)) {
+	if e == nil {
+		return
+	}
+	e.noticeMu.Lock()
+	e.OnNotice = fn
+	e.noticeMu.Unlock()
+}
+
+func (e *Executor) auditSnapshot() func(AuditEntry) {
+	if e == nil {
+		return nil
+	}
+	e.noticeMu.Lock()
+	fn := e.Audit
+	e.noticeMu.Unlock()
+	return fn
+}
+
+func (e *Executor) queuePendingDelete(d pendingJobDelete) {
+	if e == nil || d.jobsDir == "" || d.id == "" {
+		return
+	}
+	e.deleteMu.Lock()
+	defer e.deleteMu.Unlock()
+	for i := range e.pendingDeletes {
+		existing := e.pendingDeletes[i]
+		if existing.jobsDir == d.jobsDir && existing.id == d.id && existing.started.Equal(d.started) {
+			e.pendingDeletes[i] = d
+			return
+		}
+	}
+	e.pendingDeletes = append(e.pendingDeletes, d)
+}
+
+func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
+	if e == nil || jobsDir == "" || id == "" {
+		return
+	}
+	e.deleteMu.Lock()
+	defer e.deleteMu.Unlock()
+	kept := e.pendingDeletes[:0]
+	for _, d := range e.pendingDeletes {
+		if d.jobsDir == jobsDir && d.id == id && d.started.Equal(started) {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	e.pendingDeletes = kept
+}
+
+func (e *Executor) retryPendingDeletes() {
+	if e == nil {
+		return
+	}
+	e.deleteMu.Lock()
+	if len(e.pendingDeletes) == 0 {
+		e.deleteMu.Unlock()
+		return
+	}
+	items := append([]pendingJobDelete(nil), e.pendingDeletes...)
+	e.pendingDeletes = nil
+	e.deleteMu.Unlock()
+
+	var stillPending []pendingJobDelete
+	for _, d := range items {
+		if err := removePersistedJob(d.jobsDir, d.id, d.started); err != nil {
+			stillPending = append(stillPending, d)
+			e.reportPersistError(d.sessionID, d.id, d.invID, d.callID, "remove", err, false, d.audit)
+		}
+	}
+	if len(stillPending) > 0 {
+		e.deleteMu.Lock()
+		for _, d := range stillPending {
+			exists := false
+			for _, cur := range e.pendingDeletes {
+				if cur.jobsDir == d.jobsDir && cur.id == d.id && cur.started.Equal(d.started) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				e.pendingDeletes = append(e.pendingDeletes, d)
+			}
+		}
+		e.deleteMu.Unlock()
+	}
+}
+
+func (e *Executor) emitNotice(n JobNotice, auditFn func(AuditEntry), invID, callID string, forRecovery bool) {
 	if n.Message == "" {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "warning: %s\n", n.Message)
-	if e != nil && e.Audit != nil {
-		e.Audit(AuditEntry{
+	if auditFn != nil {
+		auditFn(AuditEntry{
 			TS:           time.Now(),
 			Kind:         n.Kind,
 			Tool:         "bash",
@@ -186,16 +299,18 @@ func (e *Executor) emitNotice(n JobNotice, invID, callID string, forRecovery boo
 		e.noticeMu.Unlock()
 		return
 	}
-	if e.OnNotice != nil {
-		e.OnNotice(n)
-		return
-	}
 	e.noticeMu.Lock()
-	e.pendingNotices = append(e.pendingNotices, n)
+	onNotice := e.OnNotice
+	if onNotice == nil {
+		e.pendingNotices = append(e.pendingNotices, n)
+	}
 	e.noticeMu.Unlock()
+	if onNotice != nil {
+		onNotice(n)
+	}
 }
 
-func (e *Executor) reportPersistError(sessionID, jobID, invID, callID, op string, err error, forRecovery bool) {
+func (e *Executor) reportPersistError(sessionID, jobID, invID, callID, op string, err error, forRecovery bool, auditFn func(AuditEntry)) {
 	if err == nil {
 		return
 	}
@@ -212,10 +327,10 @@ func (e *Executor) reportPersistError(sessionID, jobID, invID, callID, op string
 		JobID:     jobID,
 		Message:   msg,
 		Err:       err,
-	}, invID, callID, forRecovery)
+	}, auditFn, invID, callID, forRecovery)
 }
 
-func (e *Executor) reportRecoveryWarning(sessionID, jobID, msg string, err error) {
+func (e *Executor) reportRecoveryWarning(sessionID, jobID, msg string, err error, auditFn func(AuditEntry)) {
 	if msg == "" {
 		return
 	}
@@ -225,7 +340,7 @@ func (e *Executor) reportRecoveryWarning(sessionID, jobID, msg string, err error
 		JobID:     jobID,
 		Message:   msg,
 		Err:       err,
-	}, "", "", true)
+	}, auditFn, "", "", true)
 }
 
 // DrainRecoveryNotices returns and clears any warnings or persistence failures
@@ -260,9 +375,9 @@ func (e *Executor) DrainPendingNotices() []JobNotice {
 func (e *Executor) audit(ctx context.Context, entry AuditEntry) {
 	identity := invocationFromContext(ctx)
 	entry.InvocationID, entry.ToolCallID = identity.id, identity.callID
-	if e.Audit != nil {
+	if fn := e.auditSnapshot(); fn != nil {
 		entry.TS = time.Now()
-		e.Audit(entry)
+		fn(entry)
 	}
 }
 

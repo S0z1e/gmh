@@ -462,4 +462,66 @@ func TestRPCRecoveryNoticeAndUnwritableJobsDir(t *testing.T) {
 			t.Fatalf("expected turn to settle cleanly, got %v", settled)
 		}
 	})
+
+	// 3. Notice emitted before ready is buffered until after ready, and notices
+	// from another retained session preserve their own session ID and audit log.
+	t.Run("ready stays first and notice preserves session id across session switch", func(t *testing.T) {
+		a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "ok"}})
+		firstSession := a.Store.ID
+		firstAuditPath := a.Store.AuditPath()
+		firstJobsDir := a.Store.JobsDir()
+		if err := os.MkdirAll(filepath.Dir(firstJobsDir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(firstJobsDir, []byte("blocker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Start a retained job in firstSession while JobsDir is blocked; initial notice buffers.
+		job, err := a.Cfg.Exec.BashBackground(context.Background(), tools.BashArgs{
+			Command:    "sleep 0.2",
+			Background: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer job.Cancel()
+
+		// Switch to a second session before starting RPC driver.
+		secondStore, err := a.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondSession := secondStore.ID
+		secondAuditPath := secondStore.AuditPath()
+
+		d := startDriver(t, a, runner)
+		defer d.quit(t)
+
+		firstFrame := d.next(2 * time.Second)
+		if firstFrame["type"] != "ready" {
+			t.Fatalf("first RPC stdout frame was %q, want \"ready\"", firstFrame["type"])
+		}
+
+		// Wait for the retained job from firstSession to finish and emit its finish persist failure.
+		var sawFirstSessionNotice bool
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			ev := d.next(time.Until(deadline))
+			if ev["type"] == "notice" && ev["session"] == firstSession {
+				sawFirstSessionNotice = true
+				break
+			}
+		}
+		if !sawFirstSessionNotice {
+			t.Fatalf("expected notice event tagged with originating session %q (active=%q)", firstSession, secondSession)
+		}
+		firstAudit, _ := os.ReadFile(firstAuditPath)
+		secondAudit, _ := os.ReadFile(secondAuditPath)
+		if !strings.Contains(string(firstAudit), "job_persist_error") {
+			t.Fatalf("expected job_persist_error in originating session audit %s", firstAuditPath)
+		}
+		if strings.Contains(string(secondAudit), "job_persist_error") {
+			t.Fatalf("second session audit %s unexpectedly received first session's persist error: %s", secondAuditPath, string(secondAudit))
+		}
+	})
 }

@@ -410,8 +410,10 @@ func TestAppReopenCorruptJobRecordAnd200KiBHeredoc(t *testing.T) {
 	sessID := a1.Store.ID
 	jobsDir := a1.Store.JobsDir()
 
-	// Start a background job with a 200 KiB heredoc containing <, >, &.
-	heredocCmd := "cat <<'EOF' >/dev/null\n" + strings.Repeat("<k>&v>\n", 30000) + "EOF\nprintf 'done\\n'"
+	// Start a background job with a 200 KiB heredoc containing <, >, & and assert it runs and succeeds.
+	marker := filepath.Join(root, "app-heredoc-ok.txt")
+	payload := strings.Repeat("<k>&v>\n", 30000)
+	heredocCmd := fmt.Sprintf("cat <<'EOF' >%q\n%sEOF\nprintf 'done\\n'", marker, payload)
 	job, err := a1.Cfg.Exec.BashBackground(context.Background(), tools.BashArgs{
 		Command:    heredocCmd,
 		Background: true,
@@ -425,6 +427,15 @@ func TestAppReopenCorruptJobRecordAnd200KiBHeredoc(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		_ = a1.Close()
 		t.Fatal("timed out waiting for 200 KiB heredoc job")
+	}
+	snap := job.Snapshot()
+	if snap.Status != tools.JobDone || snap.Result.Err != nil || snap.Result.ExitCode != 0 {
+		_ = a1.Close()
+		t.Fatalf("200 KiB heredoc job failed: %+v", snap)
+	}
+	if data, err := os.ReadFile(marker); err != nil || len(data) != len(payload) {
+		_ = a1.Close()
+		t.Fatalf("200 KiB heredoc marker mismatch (len=%d want=%d, err=%v)", len(data), len(payload), err)
 	}
 	if err := a1.Close(); err != nil {
 		t.Fatal(err)

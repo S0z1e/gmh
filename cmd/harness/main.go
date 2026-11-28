@@ -184,7 +184,7 @@ func main() {
 	// boundary event (tool call, usage, done, error) — the same output
 	// shape as before the event seam.
 	var textPending bool
-	a.Cfg.OnEvent = func(ev agent.Event) {
+	a.SetOnEvent(func(ev agent.Event) {
 		switch ev.Kind {
 		case agent.EventTextDelta:
 			fmt.Print(ev.Text)
@@ -219,7 +219,7 @@ func main() {
 				fmt.Printf("background job %s finished\n", ev.JobID)
 			}
 		}
-	}
+	})
 
 	ctx := context.Background()
 	fmt.Printf("harness v1  api=%s  model=%s  root=%s  mode=%s  session=%s\n", a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, a.Store.ID)

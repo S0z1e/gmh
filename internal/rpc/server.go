@@ -198,6 +198,10 @@ type Server struct {
 	turnUsage         llm.Usage
 	turnOutcome       *turnOutcome
 	backgroundOrigins map[string]eventOrigin
+
+	noticeMu        sync.Mutex
+	readySent       bool
+	preReadyNotices []Event
 }
 
 // Run serves RPC on in/out until the GUI quits or closes stdin. It
@@ -253,7 +257,7 @@ func (s *Server) run() error {
 		s.writeMu.Unlock()
 	}()
 	s.output = newProtocolOutput(s.out, s.onOutputFailure)
-	s.app.Cfg.OnEvent = s.onEvent
+	s.app.SetOnEvent(s.onEvent)
 	s.app.Cfg.Ask = s.ask
 	s.app.Cfg.ConfirmContinuation = s.confirmContinuation
 	s.app.Cfg.AskQuestion = s.askQuestion
@@ -279,6 +283,14 @@ func (s *Server) run() error {
 		RecoveryNotices: s.app.RecoveryNotices,
 		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
 	})
+	s.noticeMu.Lock()
+	s.readySent = true
+	preReady := s.preReadyNotices
+	s.preReadyNotices = nil
+	s.noticeMu.Unlock()
+	for _, ev := range preReady {
+		s.writeEvent(ev)
+	}
 	s.emitPendingAppNotices()
 	go s.readLoop()
 	s.agentLoop()
@@ -1274,6 +1286,23 @@ func (s *Server) failContinuations(err error) {
 // on the agent goroutine (emit is synchronous in Run), so turnUsage
 // and turnOutcome need no locking.
 func (s *Server) onEvent(ev agent.Event) {
+	if ev.Kind == agent.EventNotice {
+		e := Event{Type: "notice", Session: ev.SessionID, Text: ev.Text, Job: ev.JobID}
+		if ev.Err != nil {
+			e.Error = ev.Err.Error()
+		}
+		s.noticeMu.Lock()
+		readySent := s.readySent
+		if !readySent {
+			s.preReadyNotices = append(s.preReadyNotices, e)
+		}
+		s.noticeMu.Unlock()
+		if readySent {
+			s.writeEvent(e)
+		}
+		return
+	}
+
 	s.turnMu.Lock()
 	s.stepID = ev.StepID
 	s.turnMu.Unlock()
@@ -1346,18 +1375,12 @@ func (s *Server) onEvent(ev agent.Event) {
 		s.writeEvent(Event{Type: "step_retry", Text: ev.Text})
 	case agent.EventStepDiscard:
 		s.writeEvent(Event{Type: "step_discard", Text: ev.Text})
-	case agent.EventNotice:
-		e := Event{Type: "notice", Text: ev.Text, Job: ev.JobID}
-		if ev.Err != nil {
-			e.Error = ev.Err.Error()
-		}
-		s.writeEvent(e)
 	}
 }
 
 func (s *Server) emitPendingAppNotices() {
 	for _, n := range s.app.DrainPendingNotices() {
-		e := Event{Type: "notice", Text: n.Message, Job: n.JobID}
+		e := Event{Type: "notice", Session: n.SessionID, Text: n.Message, Job: n.JobID}
 		if n.Err != nil {
 			e.Error = n.Err.Error()
 		}
@@ -1981,12 +2004,14 @@ func truncateRunes(s string, n int) string {
 }
 
 func (s *Server) writeEvent(ev Event) {
+	s.mu.Lock()
+	currentSession := s.state.sessionID
+	s.mu.Unlock()
 	if ev.Session == "" {
-		s.mu.Lock()
-		ev.Session = s.state.sessionID
-		s.mu.Unlock()
+		ev.Session = currentSession
 	}
-	if ev.Type != "ready" && ev.Type != "error" {
+	attachTurnContext := ev.Type != "ready" && ev.Type != "error" && !(ev.Type == "notice" && ev.Session != "" && ev.Session != currentSession)
+	if attachTurnContext {
 		s.turnMu.Lock()
 		if ev.TurnID == "" {
 			ev.TurnID = s.turnID

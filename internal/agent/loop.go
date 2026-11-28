@@ -937,7 +937,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			return
 		}
 		for _, n := range c.Exec.DrainPendingNotices() {
-			c.emit(Event{Kind: EventNotice, JobID: n.JobID, Text: n.Message, Err: n.Err})
+			c.emit(Event{Kind: EventNotice, SessionID: n.SessionID, JobID: n.JobID, Text: n.Message, Err: n.Err})
 		}
 	}
 	if c.Exec != nil {
@@ -958,7 +958,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				return "", total, err
 			}
 			for _, n := range c.Exec.DrainRecoveryNotices(sessID) {
-				c.emit(Event{Kind: EventNotice, JobID: n.JobID, Text: n.Message, Err: n.Err})
+				c.emit(Event{Kind: EventNotice, SessionID: n.SessionID, JobID: n.JobID, Text: n.Message, Err: n.Err})
 			}
 		}
 		emitPendingJobNotices()

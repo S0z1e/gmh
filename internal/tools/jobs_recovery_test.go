@@ -3259,10 +3259,11 @@ func TestPersistRecordBounds200KiBHeredocCommandAndReopens(t *testing.T) {
 	outID := "sess-200k-heredoc"
 	outDir := filepath.Join(sessionBase, outID, "bash-output")
 	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	marker := filepath.Join(root, "heredoc-output.txt")
 
 	// Include <, >, & which standard json.Marshal expands 6x.
 	payload := strings.Repeat("<tag>&amp;value>\n", 12000) // ~216 KiB
-	cmd := "cat <<'EOF' >/dev/null\n" + payload + "EOF\nexec sleep 30"
+	cmd := fmt.Sprintf("cat <<'EOF' >%q\n%sEOF\nexec sleep 30", marker, payload)
 
 	exec1 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
 	exec1.SwitchSession(outID)
@@ -3278,6 +3279,18 @@ func TestPersistRecordBounds200KiBHeredocCommandAndReopens(t *testing.T) {
 		_ = exec1.CloseJobs(context.Background())
 	})
 
+	// Confirm the 200 KiB heredoc actually launched and executed (not E2BIG).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(marker); err == nil && len(data) == len(payload) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if data, err := os.ReadFile(marker); err != nil || len(data) != len(payload) {
+		t.Fatalf("200 KiB heredoc did not produce expected marker output (len=%d want=%d, err=%v)", len(data), len(payload), err)
+	}
+
 	recPath := filepath.Join(jobsDir, safeJobRecordName(job.ID, job.Started))
 	info, err := os.Stat(recPath)
 	if err != nil {
@@ -3292,24 +3305,45 @@ func TestPersistRecordBounds200KiBHeredocCommandAndReopens(t *testing.T) {
 		t.Fatalf("loadPersistedJobs = %+v, err=%v", records, err)
 	}
 	wantSum := sha256.Sum256([]byte(cmd))
-	if records[0].CommandSHA256 != hex.EncodeToString(wantSum[:]) {
-		t.Fatalf("CommandSHA256 = %q, want %q", records[0].CommandSHA256, hex.EncodeToString(wantSum[:]))
+	wantHex := hex.EncodeToString(wantSum[:])
+	if records[0].CommandSHA256 != wantHex {
+		t.Fatalf("CommandSHA256 = %q, want %q", records[0].CommandSHA256, wantHex)
 	}
 	if len(records[0].Command) > maxPersistedCommandBytes {
 		t.Fatalf("persisted Command len = %d > %d", len(records[0].Command), maxPersistedCommandBytes)
 	}
 
-	// Simulate reopening in a fresh process: stop monitoring in exec1 without killing OS process.
-	// Use a dedicated subprocess via RecoverSessionJobs on a fresh executor.
 	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
 	exec2.SwitchSession(outID)
-	defer exec2.CloseJobs(context.Background())
 	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
 	if err != nil || len(recovered) != 1 {
+		_ = exec2.CloseJobs(context.Background())
 		t.Fatalf("RecoverSessionJobs = %+v, err=%v", recovered, err)
 	}
 	if recovered[0].ID != job.ID || recovered[0].Status != JobRunning || !recovered[0].Adopted {
+		_ = exec2.CloseJobs(context.Background())
 		t.Fatalf("unexpected recovered job for 200 KiB heredoc: %+v", recovered[0])
+	}
+
+	// Trigger a second persist on the recovered job and verify the full-command
+	// hash is preserved (never overwritten with a hash of the truncated command).
+	recoveredJob := exec2.Jobs()[0]
+	recoveredJob.MarkAdoptionNoticed()
+	if err := exec2.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("exec2.CloseJobs: %v", err)
+	}
+	exec3 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec3.SwitchSession(outID)
+	defer exec3.CloseJobs(context.Background())
+	if _, err := exec3.RecoverSessionJobs(outID, nil, nil, nil); err != nil {
+		t.Fatalf("second reopen failed: %v", err)
+	}
+	if got := exec3.Jobs()[0].Snapshot().CommandSHA256; got != wantHex {
+		t.Fatalf("second reopen CommandSHA256 = %q, want full-command digest %q", got, wantHex)
+	}
+	recordsAfter, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(recordsAfter) != 1 || recordsAfter[0].CommandSHA256 != wantHex {
+		t.Fatalf("persisted record after recovery overwrite = %+v, err=%v, want %q", recordsAfter, err, wantHex)
 	}
 }
 
@@ -3483,6 +3517,83 @@ func TestCrashInjectedBetweenStartAndFirstRunningPersist(t *testing.T) {
 	}
 	if recovered[0].ID != "bg-1" || recovered[0].Status != JobUnknown || !strings.Contains(recovered[0].Reason, "starting") {
 		t.Fatalf("expected explicit JobUnknown recovery for interrupted starting job, got %+v", recovered[0])
+	}
+}
+
+func TestPersistFailedDeletionRetriedOnNextStateChange(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not prevent root unlink")
+	}
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-delete-retry"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+	defer func() {
+		_ = os.Chmod(jobsDir, 0700)
+		_ = exec1.CloseJobs(context.Background())
+	}()
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo quick"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// Make jobsDir read-only so ForgetJob cannot unlink the foreground job record.
+	if err := os.Chmod(jobsDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	exec1.ForgetJob(fgJob)
+
+	noticeMu.Lock()
+	gotNotices := append([]JobNotice(nil), notices...)
+	noticeMu.Unlock()
+	if len(gotNotices) == 0 || !strings.Contains(gotNotices[0].Message, "remove") {
+		t.Fatalf("expected remove persistence failure notice, got %+v", gotNotices)
+	}
+	staleRecords, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(staleRecords) != 1 {
+		t.Fatalf("expected stale record to remain while jobsDir read-only, got %+v, err=%v", staleRecords, err)
+	}
+
+	// Restore permissions and trigger a subsequent job state change: pending delete must be retried.
+	if err := os.Chmod(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	nextJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo next"})
+	if err != nil {
+		t.Fatalf("second BashForeground: %v", err)
+	}
+	select {
+	case <-nextJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second foreground job")
+	}
+	exec1.ForgetJob(nextJob)
+
+	afterRecords, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(afterRecords) != 0 {
+		t.Fatalf("expected pending delete to be retried and clear stale record, got %+v, err=%v", afterRecords, err)
 	}
 }
 
