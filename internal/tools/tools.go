@@ -172,7 +172,39 @@ type pendingJobDelete struct {
 }
 
 type deleteRetryRun struct {
-	done chan struct{}
+	done  chan struct{}
+	items []pendingJobDelete
+}
+
+func (e *Executor) pendingDeleteKeys(jobsDir string) map[JobIdentityKey]bool {
+	return e.collectPendingDeleteKeys(jobsDir, nil)
+}
+
+func (e *Executor) collectPendingDeleteKeys(jobsDir string, dst map[JobIdentityKey]bool) map[JobIdentityKey]bool {
+	if e == nil || jobsDir == "" {
+		return dst
+	}
+	cleanDir := filepath.Clean(jobsDir)
+	e.deleteMu.Lock()
+	defer e.deleteMu.Unlock()
+	addItem := func(d pendingJobDelete) {
+		if filepath.Clean(d.jobsDir) != cleanDir || d.id == "" {
+			return
+		}
+		if dst == nil {
+			dst = map[JobIdentityKey]bool{}
+		}
+		dst[MakeJobIdentityKey(d.id, d.started)] = true
+	}
+	for _, d := range e.pendingDeletes {
+		addItem(d)
+	}
+	if e.deleteRetry != nil {
+		for _, d := range e.deleteRetry.items {
+			addItem(d)
+		}
+	}
+	return dst
 }
 
 // SetAudit updates Executor.Audit safely with respect to concurrent job readers.
@@ -275,7 +307,7 @@ func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
 		}
 		items := append([]pendingJobDelete(nil), e.pendingDeletes...)
 		e.pendingDeletes = nil
-		run := &deleteRetryRun{done: make(chan struct{})}
+		run := &deleteRetryRun{done: make(chan struct{}), items: items}
 		e.deleteRetry = run
 		e.deleteMu.Unlock()
 

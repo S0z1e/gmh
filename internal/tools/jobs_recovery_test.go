@@ -3929,4 +3929,128 @@ func TestPersistForgettingUnchangedRecoveredDiskRecordRetainsDeletionRetry(t *te
 	}
 }
 
+func TestPersistRecoverSessionJobsExcludesInFlightPendingDeletes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions used to hold unlink until in-flight retry")
+	}
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-1"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	blockerStarted := time.Now().Add(-2 * time.Minute)
+	fgStarted := time.Now().Add(-time.Minute)
+	blockerDir := t.TempDir()
+	if err := savePersistedJob(blockerDir, PersistedJob{
+		ID:       "blocker-1",
+		Started:  blockerStarted,
+		Command:  "echo blocker",
+		Cwd:      root,
+		OutputID: outID,
+		Status:   JobDone,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "fg-1",
+		Started:   fgStarted,
+		Command:   "echo forgotten",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold blockerDir un-writable so the first item in deleteRetry fails and hits Audit.
+	if err := os.Chmod(blockerDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blockerDir, 0o755) })
+
+	inRetry := make(chan struct{})
+	unblockRetry := make(chan struct{})
+	var inRetryOnce sync.Once
+
+	e := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(entry AuditEntry) {
+			if strings.Contains(entry.Error, "remove") {
+				inRetryOnce.Do(func() { close(inRetry) })
+				<-unblockRetry
+			}
+		},
+	}
+	e.SwitchSession(outID)
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   blockerDir,
+		id:        "blocker-1",
+		started:   blockerStarted,
+		sessionID: "sess-other",
+		audit:     e.Audit,
+	})
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   jobsDir,
+		id:        "fg-1",
+		started:   fgStarted,
+		sessionID: outID,
+		audit:     e.Audit,
+	})
+
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		e.SwitchSession("sess-2")
+	}()
+
+	select {
+	case <-inRetry:
+	case <-time.After(3 * time.Second):
+		close(unblockRetry)
+		t.Fatal("timed out waiting for delete retry to enter Audit")
+	}
+
+	// Recover sess-1 while deleteRetry is active and before fg-1 is unlinked:
+	// recovery must return without blocking on deleteRetry and must exclude fg-1.
+	recovered, err := e.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("RecoverSessionJobs: %v", err)
+	}
+	if len(recovered) != 0 {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("expected forgotten job in active deleteRetry to be excluded from recovery, got %+v", recovered)
+	}
+	e.jobsMu.Lock()
+	sess1Reg := e.sessionJobs[outID]
+	e.jobsMu.Unlock()
+	if sess1Reg != nil && len(sess1Reg.List()) != 0 {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("expected no jobs registered for %s, got %+v", outID, sess1Reg.List())
+	}
+
+	// Unblock retry and finish deleting both pending records.
+	_ = os.Chmod(blockerDir, 0o755)
+	close(unblockRetry)
+	<-retryDone
+	if err := e.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+	left, err := loadPersistedJobs(jobsDir)
+	if err != nil {
+		t.Fatalf("loadPersistedJobs: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("expected fg-1 to be unlinked by delete retry, found %+v", left)
+	}
+}
+
 var _ = errors.New

@@ -1330,6 +1330,7 @@ func (e *Executor) RecoverSessionJobs(
 	e.retryPendingDeletesIfIdle()
 	audit := e.auditSnapshot()
 	jobsDir := e.JobsDirPath()
+	pendingDelete := e.pendingDeleteKeys(jobsDir)
 	diskRecords, loadIssues, loadErr := loadPersistedJobsWithIssues(jobsDir, true)
 	if loadErr != nil {
 		return nil, loadErr
@@ -1345,6 +1346,7 @@ func (e *Executor) RecoverSessionJobs(
 	}
 
 	records := collectMergedRecoveryRecords(diskRecords, cpJobs, transcriptHints)
+	pendingDelete = e.collectPendingDeleteKeys(jobsDir, pendingDelete)
 
 	// A job already in this session's registry is the live incarnation. Recovery
 	// must not build a second copy and rewrite its record: that races the live
@@ -1368,7 +1370,7 @@ func (e *Executor) RecoverSessionJobs(
 			maxSeq = seq
 		}
 		key := MakeJobIdentityKey(rec.ID, rec.Started)
-		if live[key] {
+		if live[key] || pendingDelete[key] {
 			continue
 		}
 		job, mon := e.resolveRecoveredJob(sessionID, rec, deliveries[key], jobsDir)
