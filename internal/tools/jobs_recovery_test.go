@@ -4053,4 +4053,104 @@ func TestPersistRecoverSessionJobsExcludesInFlightPendingDeletes(t *testing.T) {
 	}
 }
 
+func TestPersistRecoverSessionJobsDoesNotStallWhenDeleteRetryNoticeBlocks(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-recover-no-stall"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	fgStarted := time.Now().Add(-time.Minute)
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "fg-queued",
+		Started:   fgStarted,
+		Command:   "echo forgotten",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	unblockCallback := make(chan struct{})
+	callbackEntered := make(chan struct{})
+	var closeUnblockOnce sync.Once
+	var enterOnce sync.Once
+	releaseCallback := func() {
+		closeUnblockOnce.Do(func() { close(unblockCallback) })
+	}
+	t.Cleanup(releaseCallback)
+
+	e := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(entry AuditEntry) {
+			if entry.Kind == "job_persist_error" {
+				enterOnce.Do(func() { close(callbackEntered) })
+				<-unblockCallback
+			}
+		},
+		OnNotice: func(n JobNotice) {
+			enterOnce.Do(func() { close(callbackEntered) })
+			<-unblockCallback
+		},
+	}
+	e.SwitchSession(outID)
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   jobsDir,
+		id:        "fg-queued",
+		started:   fgStarted,
+		sessionID: outID,
+		audit:     e.Audit,
+	})
+	failSync.Store(true)
+
+	// RecoverSessionJobs must return immediately without starting a blocking
+	// delete retry or invoking callbacks, while still excluding fg-queued.
+	done := make(chan struct{})
+	var recovered []RecoveredJob
+	var recErr error
+	go func() {
+		defer close(done)
+		recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+	}()
+
+	select {
+	case <-done:
+	case <-callbackEntered:
+		releaseCallback()
+		<-done
+		t.Fatal("RecoverSessionJobs triggered a delete-retry callback synchronously")
+	case <-time.After(3 * time.Second):
+		releaseCallback()
+		<-done
+		t.Fatal("RecoverSessionJobs stalled on queued delete retry")
+	}
+	if recErr != nil {
+		t.Fatalf("RecoverSessionJobs: %v", recErr)
+	}
+	if len(recovered) != 0 {
+		t.Fatalf("expected queued pending delete to be excluded from recovery, got %+v", recovered)
+	}
+
+	failSync.Store(false)
+	releaseCallback()
+	if err := e.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+}
+
 var _ = errors.New

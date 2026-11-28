@@ -1327,7 +1327,9 @@ func (e *Executor) RecoverSessionJobs(
 		break
 	}
 
-	e.retryPendingDeletesIfIdle()
+	// Do not synchronously retry pending deletes during recovery: a blocked
+	// audit or notice callback must not stall session recovery, and queued or
+	// in-flight deletes remain filtered out below.
 	audit := e.auditSnapshot()
 	jobsDir := e.JobsDirPath()
 	pendingDelete := e.pendingDeleteKeys(jobsDir)

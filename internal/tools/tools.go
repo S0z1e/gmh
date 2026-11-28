@@ -270,19 +270,14 @@ func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
 }
 
 func (e *Executor) retryPendingDeletesIfIdle() {
-	if e == nil {
-		return
-	}
-	e.deleteMu.Lock()
-	if e.deleteRetry != nil || len(e.pendingDeletes) == 0 {
-		e.deleteMu.Unlock()
-		return
-	}
-	e.deleteMu.Unlock()
-	_ = e.retryPendingDeletesContext(context.Background())
+	_ = e.retryPendingDeletes(context.Background(), false)
 }
 
 func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
+	return e.retryPendingDeletes(ctx, true)
+}
+
+func (e *Executor) retryPendingDeletes(ctx context.Context, waitIfActive bool) error {
 	if e == nil {
 		return nil
 	}
@@ -292,6 +287,10 @@ func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
 		}
 		e.deleteMu.Lock()
 		if e.deleteRetry != nil {
+			if !waitIfActive {
+				e.deleteMu.Unlock()
+				return nil
+			}
 			wait := e.deleteRetry.done
 			e.deleteMu.Unlock()
 			select {
