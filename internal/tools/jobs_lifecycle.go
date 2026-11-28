@@ -54,7 +54,6 @@ func (e *Executor) SessionJobs(id string) []*Job {
 // commands, and waits within ctx for process cleanup and job results. Retry is
 // safe after a deadline. It does not acknowledge delivery or discard results.
 func (e *Executor) CloseJobs(ctx context.Context) error {
-	e.retryPendingDeletes()
 	e.jobsMu.Lock()
 	e.jobsClosed = true
 	registries := map[*JobRegistry]bool{}
@@ -197,6 +196,17 @@ func (e *Executor) CloseJobs(ctx context.Context) error {
 			closeErrs = append(closeErrs, ctx.Err())
 			return errors.Join(closeErrs...)
 		}
+	}
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		e.retryPendingDeletes()
+	}()
+	select {
+	case <-retryDone:
+	case <-ctx.Done():
+		closeErrs = append(closeErrs, ctx.Err())
+		return errors.Join(closeErrs...)
 	}
 	return errors.Join(closeErrs...)
 }

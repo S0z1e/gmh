@@ -2004,14 +2004,14 @@ func truncateRunes(s string, n int) string {
 }
 
 func (s *Server) writeEvent(ev Event) {
-	s.mu.Lock()
-	currentSession := s.state.sessionID
-	s.mu.Unlock()
 	if ev.Session == "" {
-		ev.Session = currentSession
+		s.mu.Lock()
+		ev.Session = s.state.sessionID
+		s.mu.Unlock()
 	}
-	attachTurnContext := ev.Type != "ready" && ev.Type != "error" && !(ev.Type == "notice" && ev.Session != "" && ev.Session != currentSession)
-	if attachTurnContext {
+	// Notices are asynchronous job/session diagnostics; never stamp them with
+	// whichever turn/request/step happens to be active when they fire.
+	if ev.Type != "ready" && ev.Type != "error" && ev.Type != "notice" {
 		s.turnMu.Lock()
 		if ev.TurnID == "" {
 			ev.TurnID = s.turnID

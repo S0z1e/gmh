@@ -347,7 +347,7 @@ func (j *Job) removePersisted() {
 		execRef.retryPendingDeletes()
 	}
 	if jobsDir != "" && id != "" {
-		if err := removePersistedJob(jobsDir, id, started); err != nil && hadFile {
+		if err := removePersistedJob(jobsDir, id, started, hadFile); err != nil && hadFile {
 			j.mu.Lock()
 			j.persistDirty = true
 			j.deletePending = true

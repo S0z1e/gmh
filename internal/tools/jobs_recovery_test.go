@@ -3597,4 +3597,103 @@ func TestPersistFailedDeletionRetriedOnNextStateChange(t *testing.T) {
 	}
 }
 
+func TestPersistDeleteRetriesDirSyncAfterUnlinkAndCloseJobsHonorsDeadline(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-sync-retry-delete"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	var syncCalls atomic.Int32
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		syncCalls.Add(1)
+		if failSync.Load() {
+			return errors.New("injected dir sync error")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var blockAudit atomic.Bool
+	inAudit := make(chan struct{})
+	releaseAudit := make(chan struct{})
+	var closeInAuditOnce sync.Once
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(e AuditEntry) {
+			if e.Kind == "job_persist_error" && blockAudit.Load() {
+				closeInAuditOnce.Do(func() { close(inAudit) })
+				<-releaseAudit
+			}
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo sync-test"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// Inject dir sync failure right after unlink succeeds during ForgetJob.
+	failSync.Store(true)
+	exec1.ForgetJob(fgJob)
+	exec1.deleteMu.Lock()
+	pendingCount := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected 1 pending delete after dir sync failure, got %d", pendingCount)
+	}
+
+	// Next retry while sync still fails must STILL attempt sync even though the file is absent.
+	beforeCalls := syncCalls.Load()
+	exec1.retryPendingDeletes()
+	if syncCalls.Load() <= beforeCalls {
+		t.Fatal("expected retryPendingDeletes to retry directory sync when unlinked file is already absent")
+	}
+
+	// If retryPendingDeletes's audit callback blocks during CloseJobs, CloseJobs must honor ctx deadline.
+	blockAudit.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	cerr := exec1.CloseJobs(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(cerr, context.DeadlineExceeded) {
+		close(releaseAudit)
+		t.Fatalf("CloseJobs err = %v, want context.DeadlineExceeded", cerr)
+	}
+	if elapsed > 600*time.Millisecond {
+		close(releaseAudit)
+		t.Fatalf("CloseJobs overran deadline: %v", elapsed)
+	}
+	select {
+	case <-inAudit:
+	case <-time.After(time.Second):
+	}
+	blockAudit.Store(false)
+	close(releaseAudit)
+
+	// Clear sync failure and verify retry drains pendingDeletes cleanly.
+	failSync.Store(false)
+	if ferr := exec1.CloseJobs(context.Background()); ferr != nil {
+		t.Fatalf("follow-up CloseJobs failed: %v", ferr)
+	}
+	exec1.deleteMu.Lock()
+	remaining := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
 var _ = errors.New

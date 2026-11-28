@@ -247,7 +247,7 @@ func (e *Executor) retryPendingDeletes() {
 
 	var stillPending []pendingJobDelete
 	for _, d := range items {
-		if err := removePersistedJob(d.jobsDir, d.id, d.started); err != nil {
+		if err := removePersistedJob(d.jobsDir, d.id, d.started, true); err != nil {
 			stillPending = append(stillPending, d)
 			e.reportPersistError(d.sessionID, d.id, d.invID, d.callID, "remove", err, false, d.audit)
 		}

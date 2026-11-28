@@ -238,6 +238,8 @@ func boundedPersistedJobData(rec PersistedJob) ([]byte, error) {
 	return nil, fmt.Errorf("persisted job %q exceeds maximum record size (%d > %d)", rec.ID, len(data), maxPersistedJobWriteBytes)
 }
 
+var syncJobsRootDirFn = syncRootDirectory
+
 func savePersistedJob(jobsDir string, rec PersistedJob) error {
 	if jobsDir == "" || rec.ID == "" {
 		return nil
@@ -272,10 +274,10 @@ func savePersistedJob(jobsDir string, rec PersistedJob) error {
 		_ = root.Remove(tmpName)
 		return err
 	}
-	return syncRootDirectory(root)
+	return syncJobsRootDirFn(root)
 }
 
-func removePersistedJob(jobsDir, id string, started time.Time) error {
+func removePersistedJob(jobsDir, id string, started time.Time, syncIfAbsent bool) error {
 	if jobsDir == "" || id == "" {
 		return nil
 	}
@@ -288,12 +290,14 @@ func removePersistedJob(jobsDir, id string, started time.Time) error {
 	}
 	defer root.Close()
 	if err := root.Remove(safeJobRecordName(id, started)); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if !syncIfAbsent {
 			return nil
 		}
-		return err
 	}
-	return syncRootDirectory(root)
+	return syncJobsRootDirFn(root)
 }
 
 func quarantineBadRecord(root *os.Root, name string) (string, error) {
@@ -312,7 +316,7 @@ func quarantineBadRecord(root *os.Root, name string) (string, error) {
 	if err := root.Rename(name, dest); err != nil {
 		return "", err
 	}
-	if err := syncRootDirectory(root); err != nil {
+	if err := syncJobsRootDirFn(root); err != nil {
 		return dest, err
 	}
 	return dest, nil
