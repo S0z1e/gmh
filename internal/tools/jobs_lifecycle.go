@@ -197,5 +197,8 @@ func (e *Executor) CloseJobs(ctx context.Context) error {
 			return errors.Join(closeErrs...)
 		}
 	}
+	if err := e.retryPendingDeletesContext(ctx); err != nil {
+		closeErrs = append(closeErrs, err)
+	}
 	return errors.Join(closeErrs...)
 }

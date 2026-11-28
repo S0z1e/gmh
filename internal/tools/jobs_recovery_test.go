@@ -3,6 +3,8 @@ package tools
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3147,6 +3149,1222 @@ func TestCrashRecoveryCloseJobsHonorsDeadlineWhenPersistBlocks(t *testing.T) {
 	if ferr := exec1.CloseJobs(context.Background()); ferr != nil {
 		t.Fatalf("follow-up CloseJobs failed: %v", ferr)
 	}
+}
+
+func TestCrashRecoveryCorruptOversizedAndNonRegularRecordsDoNotBlockValidJob(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-corrupt-mixed"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	if err := os.MkdirAll(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	pid, pgid, startToken := spawnLiveSleepGroup(t, "exec sleep 30")
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:             "bg-1",
+		Started:        time.Now().Add(-time.Second),
+		Command:        "exec sleep 30",
+		Cwd:            root,
+		OutputID:       outID,
+		PID:            pid,
+		PGID:           pgid,
+		ProcessStarted: startToken,
+		Status:         JobRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt JSON, oversized (>512 KiB), and non-regular (directory) entries.
+	if err := os.WriteFile(filepath.Join(jobsDir, "corrupt.json"), []byte(`{"id":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobsDir, "oversized.json"), []byte(strings.Repeat("x", maxPersistedJobReadBytes+1024)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(jobsDir, "dir.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var audits []AuditEntry
+	exec2 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit:     func(e AuditEntry) { audits = append(audits, e) },
+	}
+	exec2.SwitchSession(outID)
+	defer exec2.CloseJobs(context.Background())
+
+	// Also ensure checkpoint fallback still participates alongside surviving disk record.
+	recovered, err := exec2.RecoverSessionJobs(outID, []checkpoint.Job{{
+		ID:      "bg-cp",
+		Started: time.Now().Add(-2 * time.Second),
+		Command: "echo cp",
+		Status:  checkpoint.Done,
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("RecoverSessionJobs failed on corrupt/oversized/non-regular entries: %v", err)
+	}
+	if len(recovered) != 2 {
+		t.Fatalf("recovered len = %d, want 2: %+v", len(recovered), recovered)
+	}
+	var adoptedValid, recoveredCP bool
+	for _, rj := range recovered {
+		if rj.ID == "bg-1" && rj.Status == JobRunning && rj.Adopted {
+			adoptedValid = true
+		}
+		if rj.ID == "bg-cp" && rj.Status == JobDone {
+			recoveredCP = true
+		}
+	}
+	if !adoptedValid || !recoveredCP {
+		t.Fatalf("expected valid running job adopted and checkpoint job recovered, got %+v", recovered)
+	}
+
+	notices := exec2.DrainRecoveryNotices(outID)
+	if len(notices) != 3 {
+		t.Fatalf("DrainRecoveryNotices len = %d, want 3: %+v", len(notices), notices)
+	}
+	joined := ""
+	for _, n := range notices {
+		joined += n.Message + "\n"
+	}
+	for _, name := range []string{"corrupt.json", "oversized.json", "dir.json"} {
+		if !strings.Contains(joined, name) {
+			t.Fatalf("recovery notices missing %q: %q", name, joined)
+		}
+	}
+	if len(audits) != 3 {
+		t.Fatalf("expected 3 job_recovery_warning audit entries, got %+v", audits)
+	}
+	// Corrupt and oversized regular files should be quarantined out of jobsDir.
+	if _, err := os.Stat(filepath.Join(jobsDir, "corrupt.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupt.json to be quarantined, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "oversized.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected oversized.json to be quarantined, stat err=%v", err)
+	}
+	qEntries, err := os.ReadDir(filepath.Join(jobsDir, persistedQuarantineDir))
+	if err != nil || len(qEntries) != 2 {
+		t.Fatalf("expected 2 quarantined files, got %+v, err=%v", qEntries, err)
+	}
+}
+
+func TestPersistRecordBounds200KiBHeredocCommandAndReopens(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-200k-heredoc"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	marker := filepath.Join(root, "heredoc-output.txt")
+
+	// Include <, >, & which standard json.Marshal expands 6x.
+	payload := strings.Repeat("<tag>&amp;value>\n", 12000) // ~216 KiB
+	cmd := fmt.Sprintf("cat <<'EOF' >%q\n%sEOF\nexec sleep 30", marker, payload)
+
+	exec1 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec1.SwitchSession(outID)
+	job, err := exec1.BashBackground(context.Background(), BashArgs{
+		Command:    cmd,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("BashBackground 200 KiB heredoc failed: %v", err)
+	}
+	t.Cleanup(func() {
+		job.Cancel()
+		_ = exec1.CloseJobs(context.Background())
+	})
+
+	// Confirm the 200 KiB heredoc actually launched and executed (not E2BIG).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, err := os.ReadFile(marker); err == nil && len(data) == len(payload) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if data, err := os.ReadFile(marker); err != nil || len(data) != len(payload) {
+		t.Fatalf("200 KiB heredoc did not produce expected marker output (len=%d want=%d, err=%v)", len(data), len(payload), err)
+	}
+
+	recPath := filepath.Join(jobsDir, safeJobRecordName(job.ID, job.Started))
+	info, err := os.Stat(recPath)
+	if err != nil {
+		t.Fatalf("stat persisted record: %v", err)
+	}
+	if info.Size() > maxPersistedJobWriteBytes {
+		t.Fatalf("persisted record size %d exceeds writer cap %d", info.Size(), maxPersistedJobWriteBytes)
+	}
+
+	records, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("loadPersistedJobs = %+v, err=%v", records, err)
+	}
+	wantSum := sha256.Sum256([]byte(cmd))
+	wantHex := hex.EncodeToString(wantSum[:])
+	if records[0].CommandSHA256 != wantHex {
+		t.Fatalf("CommandSHA256 = %q, want %q", records[0].CommandSHA256, wantHex)
+	}
+	if len(records[0].Command) > maxPersistedCommandBytes {
+		t.Fatalf("persisted Command len = %d > %d", len(records[0].Command), maxPersistedCommandBytes)
+	}
+
+	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec2.SwitchSession(outID)
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil || len(recovered) != 1 {
+		_ = exec2.CloseJobs(context.Background())
+		t.Fatalf("RecoverSessionJobs = %+v, err=%v", recovered, err)
+	}
+	if recovered[0].ID != job.ID || recovered[0].Status != JobRunning || !recovered[0].Adopted {
+		_ = exec2.CloseJobs(context.Background())
+		t.Fatalf("unexpected recovered job for 200 KiB heredoc: %+v", recovered[0])
+	}
+
+	// Trigger a second persist on the recovered job and verify the full-command
+	// hash is preserved (never overwritten with a hash of the truncated command).
+	recoveredJob := exec2.Jobs()[0]
+	recoveredJob.MarkAdoptionNoticed()
+	if err := exec2.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("exec2.CloseJobs: %v", err)
+	}
+	exec3 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec3.SwitchSession(outID)
+	defer exec3.CloseJobs(context.Background())
+	if _, err := exec3.RecoverSessionJobs(outID, nil, nil, nil); err != nil {
+		t.Fatalf("second reopen failed: %v", err)
+	}
+	if got := exec3.Jobs()[0].Snapshot().CommandSHA256; got != wantHex {
+		t.Fatalf("second reopen CommandSHA256 = %q, want full-command digest %q", got, wantHex)
+	}
+	recordsAfter, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(recordsAfter) != 1 || recordsAfter[0].CommandSHA256 != wantHex {
+		t.Fatalf("persisted record after recovery overwrite = %+v, err=%v, want %q", recordsAfter, err, wantHex)
+	}
+}
+
+func TestPersistFailureReportedAndRetriedOnNextStateChange(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-unwritable-jobsdir"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	// Place a regular file at jobsDir so MkdirAll / OpenRoot fails deterministically (even as root).
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	if err := os.MkdirAll(filepath.Dir(jobsDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jobsDir, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture stderr to verify stderr reporting.
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	stderrDone := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(rPipe)
+		stderrDone <- string(b)
+	}()
+
+	var audits []AuditEntry
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(e AuditEntry) {
+			noticeMu.Lock()
+			audits = append(audits, e)
+			noticeMu.Unlock()
+		},
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	job, err := exec1.BashBackground(context.Background(), BashArgs{
+		Command:    "exec sleep 30",
+		Background: true,
+	})
+	if err != nil {
+		_ = wPipe.Close()
+		os.Stderr = origStderr
+		t.Fatalf("BashBackground should continue when JobsDir is unwritable, got err=%v", err)
+	}
+	t.Cleanup(func() {
+		job.Cancel()
+		_ = exec1.CloseJobs(context.Background())
+	})
+
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	stderrText := <-stderrDone
+
+	if !strings.Contains(stderrText, "failed to save background job record "+job.ID) {
+		t.Fatalf("stderr missing persist error notice: %q", stderrText)
+	}
+	noticeMu.Lock()
+	gotAudits := append([]AuditEntry(nil), audits...)
+	gotNotices := append([]JobNotice(nil), notices...)
+	noticeMu.Unlock()
+	if len(gotNotices) == 0 || gotNotices[0].Kind != "job_persist_error" || gotNotices[0].JobID != job.ID {
+		t.Fatalf("expected OnNotice job_persist_error for %s, got %+v", job.ID, gotNotices)
+	}
+	foundPersistAudit := false
+	for _, a := range gotAudits {
+		if a.Kind == "job_persist_error" && strings.Contains(a.Error, job.ID) {
+			foundPersistAudit = true
+		}
+	}
+	if !foundPersistAudit {
+		t.Fatalf("expected job_persist_error in audit log, got %+v", gotAudits)
+	}
+
+	// Restore jobsDir to writable and trigger next state change: CancelErr + MarkDelivered.
+	if err := os.Remove(jobsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.CancelErr(); err != nil {
+		t.Fatalf("CancelErr: %v", err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled job")
+	}
+	job.MarkDelivered()
+
+	records, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("expected retried persist after jobsDir recovered, got %+v, err=%v", records, err)
+	}
+	if records[0].ID != job.ID || records[0].Status != JobDone || !records[0].Delivered {
+		t.Fatalf("unexpected retried persisted job record: %+v", records[0])
+	}
+}
+
+func TestCrashInjectedBetweenStartAndFirstRunningPersist(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-start-crash"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var killedPID int
+	var startingOnDisk []PersistedJob
+	crashInjected := errors.New("simulated crash between Start and running persist")
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		beforeJobPublish: func() {
+			recs, err := loadPersistedJobs(jobsDir)
+			if err == nil {
+				startingOnDisk = recs
+			}
+			// Simulate abrupt process crash right before registry publish and JobRunning persist.
+			panic(crashInjected)
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	func() {
+		defer func() {
+			r := recover()
+			if r != crashInjected {
+				t.Fatalf("unexpected panic value: %v", r)
+			}
+		}()
+		_, _ = exec1.BashBackground(context.Background(), BashArgs{
+			Command:    "sleep 30",
+			Background: true,
+		})
+	}()
+	_ = killedPID
+
+	if len(startingOnDisk) != 1 || startingOnDisk[0].Status != JobStarting || startingOnDisk[0].ID != "bg-1" {
+		t.Fatalf("expected JobStarting record on disk between Start and running persist, got %+v", startingOnDisk)
+	}
+
+	// Reopen in a fresh Executor: the interrupted starting job must be explicitly recovered/reported.
+	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec2.SwitchSession(outID)
+	defer exec2.CloseJobs(context.Background())
+
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RecoverSessionJobs after start-window crash failed: %v", err)
+	}
+	if len(recovered) != 1 {
+		t.Fatalf("recovered len = %d, want 1: %+v", len(recovered), recovered)
+	}
+	if recovered[0].ID != "bg-1" || recovered[0].Status != JobUnknown || !strings.Contains(recovered[0].Reason, "starting") {
+		t.Fatalf("expected explicit JobUnknown recovery for interrupted starting job, got %+v", recovered[0])
+	}
+}
+
+func TestPersistFailedDeletionRetriedOnNextStateChange(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("chmod 0500 does not prevent root unlink")
+	}
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-delete-retry"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+	defer func() {
+		_ = os.Chmod(jobsDir, 0700)
+		_ = exec1.CloseJobs(context.Background())
+	}()
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo quick"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// Make jobsDir read-only so ForgetJob cannot unlink the foreground job record.
+	if err := os.Chmod(jobsDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	exec1.ForgetJob(fgJob)
+
+	noticeMu.Lock()
+	gotNotices := append([]JobNotice(nil), notices...)
+	noticeMu.Unlock()
+	if len(gotNotices) == 0 || !strings.Contains(gotNotices[0].Message, "remove") {
+		t.Fatalf("expected remove persistence failure notice, got %+v", gotNotices)
+	}
+	staleRecords, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(staleRecords) != 1 {
+		t.Fatalf("expected stale record to remain while jobsDir read-only, got %+v, err=%v", staleRecords, err)
+	}
+
+	// Restore permissions and trigger a subsequent job state change: pending delete must be retried.
+	if err := os.Chmod(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	nextJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo next"})
+	if err != nil {
+		t.Fatalf("second BashForeground: %v", err)
+	}
+	select {
+	case <-nextJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for second foreground job")
+	}
+	exec1.ForgetJob(nextJob)
+
+	afterRecords, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(afterRecords) != 0 {
+		t.Fatalf("expected pending delete to be retried and clear stale record, got %+v, err=%v", afterRecords, err)
+	}
+}
+
+func TestPersistDeleteRetriesDirSyncAfterUnlinkAndCloseJobsHonorsDeadline(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-sync-retry-delete"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	var syncCalls atomic.Int32
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		syncCalls.Add(1)
+		if failSync.Load() {
+			return errors.New("injected dir sync error")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var blockAudit atomic.Bool
+	inAudit := make(chan struct{})
+	releaseAudit := make(chan struct{})
+	var closeInAuditOnce sync.Once
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(e AuditEntry) {
+			if e.Kind == "job_persist_error" && blockAudit.Load() {
+				closeInAuditOnce.Do(func() { close(inAudit) })
+				<-releaseAudit
+			}
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo sync-test"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// Inject dir sync failure right after unlink succeeds during ForgetJob.
+	failSync.Store(true)
+	exec1.ForgetJob(fgJob)
+	exec1.deleteMu.Lock()
+	pendingCount := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected 1 pending delete after dir sync failure, got %d", pendingCount)
+	}
+
+	// Next retry while sync still fails must STILL attempt sync even though the file is absent.
+	beforeCalls := syncCalls.Load()
+	exec1.retryPendingDeletesIfIdle()
+	if syncCalls.Load() <= beforeCalls {
+		t.Fatal("expected retryPendingDeletesIfIdle to retry directory sync when unlinked file is already absent")
+	}
+
+	// If retryPendingDeletes's audit callback blocks during CloseJobs, CloseJobs must honor ctx deadline.
+	blockAudit.Store(true)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	cerr := exec1.CloseJobs(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(cerr, context.DeadlineExceeded) {
+		close(releaseAudit)
+		t.Fatalf("CloseJobs err = %v, want context.DeadlineExceeded", cerr)
+	}
+	if elapsed > 600*time.Millisecond {
+		close(releaseAudit)
+		t.Fatalf("CloseJobs overran deadline: %v", elapsed)
+	}
+	select {
+	case <-inAudit:
+	case <-time.After(time.Second):
+		close(releaseAudit)
+		t.Fatal("timed out waiting for retryPendingDeletes to enter Audit")
+	}
+	// A follow-up CloseJobs while the previous retry is still in flight must
+	// also wait for it within its own deadline rather than returning nil early.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if cerr2 := exec1.CloseJobs(ctx2); !errors.Is(cerr2, context.DeadlineExceeded) {
+		close(releaseAudit)
+		t.Fatalf("second CloseJobs while first retry still blocked = %v, want context.DeadlineExceeded", cerr2)
+	}
+	blockAudit.Store(false)
+	close(releaseAudit)
+
+	// Clear sync failure and verify retry drains pendingDeletes cleanly.
+	failSync.Store(false)
+	if ferr := exec1.CloseJobs(context.Background()); ferr != nil {
+		t.Fatalf("follow-up CloseJobs failed: %v", ferr)
+	}
+	exec1.deleteMu.Lock()
+	remaining := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
+func TestPersistSavePublishedBeforeSyncFailureStillRetriesDeletion(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-published-sync-fail"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	// Every save renames/publishes the record on disk before sync fails.
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo published"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// ForgetJob while sync still fails must notice the remove sync failure and
+	// queue the pending deletion retry (not silently discard it).
+	exec1.ForgetJob(fgJob)
+	exec1.deleteMu.Lock()
+	pendingCount := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected 1 pending delete when ForgetJob fails sync after published save, got %d", pendingCount)
+	}
+	noticeMu.Lock()
+	sawRemoveNotice := false
+	for _, n := range notices {
+		if strings.Contains(n.Message, "remove") {
+			sawRemoveNotice = true
+			break
+		}
+	}
+	noticeMu.Unlock()
+	if !sawRemoveNotice {
+		t.Fatalf("expected remove notice after ForgetJob sync failure, got %+v", notices)
+	}
+
+	failSync.Store(false)
+	if err := exec1.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+	exec1.deleteMu.Lock()
+	remaining := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
+func TestPersistDeleteRetryNoticeCallingSwitchSessionDoesNotDeadlock(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-delete-notice-switch"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync error")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var exec1 *Executor
+	var switched atomic.Bool
+	exec1 = &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			if strings.Contains(n.Message, "remove") && switched.CompareAndSwap(false, true) {
+				exec1.SwitchSession("sess-other")
+			}
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo switch-test"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	failSync.Store(true)
+	exec1.ForgetJob(fgJob)
+
+	// Clear switched so OnNotice calls SwitchSession during CloseJobs's retry pass.
+	switched.Store(false)
+	done := make(chan error, 1)
+	go func() {
+		done <- exec1.CloseJobs(context.Background())
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("CloseJobs failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: CloseJobs blocked when delete-retry OnNotice called SwitchSession")
+	}
+}
+
+func TestPersistForgettingUnchangedRecoveredDiskRecordRetainsDeletionRetry(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-forget-recovered"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "bg-1",
+		Started:   time.Now().Add(-time.Minute),
+		Command:   "echo done",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec2 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec2.SwitchSession(outID)
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverSessionJobs = %+v, err=%v", recovered, err)
+	}
+
+	// Unchanged completed record was not rewritten during recovery, yet
+	// forgetting it while sync fails must report the error and queue retry.
+	failSync.Store(true)
+	exec2.ForgetJob(exec2.Jobs()[0])
+
+	exec2.deleteMu.Lock()
+	pending := len(exec2.pendingDeletes)
+	exec2.deleteMu.Unlock()
+	if pending != 1 {
+		t.Fatalf("expected 1 pending delete for forgotten recovered disk record, got %d", pending)
+	}
+	noticeMu.Lock()
+	sawRemove := false
+	for _, n := range notices {
+		if strings.Contains(n.Message, "remove") {
+			sawRemove = true
+			break
+		}
+	}
+	noticeMu.Unlock()
+	if !sawRemove {
+		t.Fatalf("expected remove notice for forgotten recovered disk record, got %+v", notices)
+	}
+
+	failSync.Store(false)
+	if err := exec2.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+	exec2.deleteMu.Lock()
+	remaining := len(exec2.pendingDeletes)
+	exec2.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
+func TestPersistRecoverSessionJobsExcludesInFlightPendingDeletes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permissions used to hold unlink until in-flight retry")
+	}
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-1"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	blockerStarted := time.Now().Add(-2 * time.Minute)
+	fgStarted := time.Now().Add(-time.Minute)
+	blockerDir := t.TempDir()
+	if err := savePersistedJob(blockerDir, PersistedJob{
+		ID:       "blocker-1",
+		Started:  blockerStarted,
+		Command:  "echo blocker",
+		Cwd:      root,
+		OutputID: outID,
+		Status:   JobDone,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "fg-1",
+		Started:   fgStarted,
+		Command:   "echo forgotten",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold blockerDir un-writable so the first item in deleteRetry fails and hits Audit.
+	if err := os.Chmod(blockerDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blockerDir, 0o755) })
+
+	inRetry := make(chan struct{})
+	unblockRetry := make(chan struct{})
+	var inRetryOnce sync.Once
+
+	e := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(entry AuditEntry) {
+			if strings.Contains(entry.Error, "remove") {
+				inRetryOnce.Do(func() { close(inRetry) })
+				<-unblockRetry
+			}
+		},
+	}
+	e.SwitchSession(outID)
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   blockerDir,
+		id:        "blocker-1",
+		started:   blockerStarted,
+		sessionID: "sess-other",
+		audit:     e.Audit,
+	})
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   jobsDir,
+		id:        "fg-1",
+		started:   fgStarted,
+		sessionID: outID,
+		audit:     e.Audit,
+	})
+
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		e.SwitchSession("sess-2")
+	}()
+
+	select {
+	case <-inRetry:
+	case <-time.After(3 * time.Second):
+		close(unblockRetry)
+		t.Fatal("timed out waiting for delete retry to enter Audit")
+	}
+
+	// Recover sess-1 while deleteRetry is active and before fg-1 is unlinked:
+	// recovery must return without blocking on deleteRetry and must exclude fg-1.
+	recovered, err := e.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("RecoverSessionJobs: %v", err)
+	}
+	if len(recovered) != 0 {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("expected forgotten job in active deleteRetry to be excluded from recovery, got %+v", recovered)
+	}
+	e.jobsMu.Lock()
+	sess1Reg := e.sessionJobs[outID]
+	e.jobsMu.Unlock()
+	if sess1Reg != nil && len(sess1Reg.List()) != 0 {
+		close(unblockRetry)
+		<-retryDone
+		t.Fatalf("expected no jobs registered for %s, got %+v", outID, sess1Reg.List())
+	}
+
+	// Unblock retry and finish deleting both pending records.
+	_ = os.Chmod(blockerDir, 0o755)
+	close(unblockRetry)
+	<-retryDone
+	if err := e.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+	left, err := loadPersistedJobs(jobsDir)
+	if err != nil {
+		t.Fatalf("loadPersistedJobs: %v", err)
+	}
+	if len(left) != 0 {
+		t.Fatalf("expected fg-1 to be unlinked by delete retry, found %+v", left)
+	}
+}
+
+func TestPersistRecoverSessionJobsDoesNotStallWhenDeleteRetryNoticeBlocks(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-recover-no-stall"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	fgStarted := time.Now().Add(-time.Minute)
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:        "fg-queued",
+		Started:   fgStarted,
+		Command:   "echo forgotten",
+		Cwd:       root,
+		OutputID:  outID,
+		Status:    JobDone,
+		Delivered: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var failSync atomic.Bool
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	unblockCallback := make(chan struct{})
+	callbackEntered := make(chan struct{})
+	var closeUnblockOnce sync.Once
+	var enterOnce sync.Once
+	releaseCallback := func() {
+		closeUnblockOnce.Do(func() { close(unblockCallback) })
+	}
+	t.Cleanup(releaseCallback)
+
+	e := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(entry AuditEntry) {
+			if entry.Kind == "job_persist_error" {
+				enterOnce.Do(func() { close(callbackEntered) })
+				<-unblockCallback
+			}
+		},
+		OnNotice: func(n JobNotice) {
+			enterOnce.Do(func() { close(callbackEntered) })
+			<-unblockCallback
+		},
+	}
+	e.SwitchSession(outID)
+	e.queuePendingDelete(pendingJobDelete{
+		jobsDir:   jobsDir,
+		id:        "fg-queued",
+		started:   fgStarted,
+		sessionID: outID,
+		audit:     e.Audit,
+	})
+	failSync.Store(true)
+
+	// RecoverSessionJobs must return immediately without starting a blocking
+	// delete retry or invoking callbacks, while still excluding fg-queued.
+	done := make(chan struct{})
+	var recovered []RecoveredJob
+	var recErr error
+	go func() {
+		defer close(done)
+		recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+	}()
+
+	select {
+	case <-done:
+	case <-callbackEntered:
+		releaseCallback()
+		<-done
+		t.Fatal("RecoverSessionJobs triggered a delete-retry callback synchronously")
+	case <-time.After(3 * time.Second):
+		releaseCallback()
+		<-done
+		t.Fatal("RecoverSessionJobs stalled on queued delete retry")
+	}
+	if recErr != nil {
+		t.Fatalf("RecoverSessionJobs: %v", recErr)
+	}
+	if len(recovered) != 0 {
+		t.Fatalf("expected queued pending delete to be excluded from recovery, got %+v", recovered)
+	}
+
+	failSync.Store(false)
+	releaseCallback()
+	if err := e.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
+	}
+}
+
+func TestPersistSwitchSessionAndRecoveryFinalizationDoNotStallOnDeleteCallback(t *testing.T) {
+	saveQueuedAndRecoverable := func(t *testing.T, root, jobsDir, outID string, started time.Time) {
+		t.Helper()
+		if err := savePersistedJob(jobsDir, PersistedJob{
+			ID:        "fg-queued",
+			Started:   started,
+			Command:   "echo forgotten",
+			Cwd:       root,
+			OutputID:  outID,
+			Status:    JobDone,
+			Delivered: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := savePersistedJob(jobsDir, PersistedJob{
+			ID:             "bg-cleanup",
+			Started:        started.Add(time.Second),
+			Command:        "echo recoverable",
+			Cwd:            root,
+			OutputID:       outID,
+			PID:            os.Getpid(),
+			PGID:           1,
+			ProcessStarted: "mismatched-recovery-test-token",
+			Status:         JobRunning,
+			GroupProof: &PersistedGroupProof{
+				VerifiedAt:     started.Add(-time.Second),
+				CleanupPending: true,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("direct_recovery_finalization", func(t *testing.T) {
+		root := t.TempDir()
+		sessionBase := t.TempDir()
+		outID := "sess-recover-finalize-idle"
+		outDir := filepath.Join(sessionBase, outID, "bash-output")
+		jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+		started := time.Now().Add(-time.Minute)
+		saveQueuedAndRecoverable(t, root, jobsDir, outID, started)
+
+		unblockCallback := make(chan struct{})
+		callbackEntered := make(chan struct{})
+		var releaseOnce, enterOnce sync.Once
+		releaseCallback := func() { releaseOnce.Do(func() { close(unblockCallback) }) }
+		t.Cleanup(releaseCallback)
+
+		e := &Executor{
+			Root:      root,
+			OutputDir: outDir,
+			OutputID:  outID,
+			JobsDir:   jobsDir,
+			stopAdoptedGroupAfterExit: func(processGroupProof) error {
+				return nil
+			},
+			Audit: func(entry AuditEntry) {
+				if entry.Args == "fg-queued" && strings.Contains(entry.Error, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+			OnNotice: func(n JobNotice) {
+				if n.JobID == "fg-queued" && strings.Contains(n.Message, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+		}
+		e.SwitchSession(outID)
+		e.queuePendingDelete(pendingJobDelete{
+			jobsDir:   jobsDir,
+			id:        "fg-queued",
+			started:   started,
+			sessionID: outID,
+			audit:     e.Audit,
+		})
+
+		done := make(chan struct{})
+		var recovered []RecoveredJob
+		var recErr error
+		go func() {
+			defer close(done)
+			recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+		}()
+
+		select {
+		case <-done:
+		case <-callbackEntered:
+			releaseCallback()
+			<-done
+			t.Fatal("recovery finalization triggered queued delete-retry callback")
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-done
+			t.Fatal("RecoverSessionJobs stalled on queued delete during finalization")
+		}
+		if recErr != nil {
+			t.Fatalf("RecoverSessionJobs: %v", recErr)
+		}
+		if len(recovered) != 1 || recovered[0].ID != "bg-cleanup" || recovered[0].Status != JobDone {
+			t.Fatalf("expected only finalized bg-cleanup, got %+v", recovered)
+		}
+		releaseCallback()
+		if err := e.CloseJobs(context.Background()); err != nil {
+			t.Fatalf("CloseJobs: %v", err)
+		}
+	})
+
+	t.Run("switch_session_then_recover_finalization", func(t *testing.T) {
+		root := t.TempDir()
+		sessionBase := t.TempDir()
+		outID := "sess-switch-recover-finalize"
+		outDir := filepath.Join(sessionBase, outID, "bash-output")
+		jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+		started := time.Now().Add(-time.Minute)
+		saveQueuedAndRecoverable(t, root, jobsDir, outID, started)
+
+		var failSync atomic.Bool
+		origSync := syncJobsRootDirFn
+		syncJobsRootDirFn = func(r *os.Root) error {
+			if failSync.Load() {
+				return errors.New("injected dir sync failure")
+			}
+			return origSync(r)
+		}
+		t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+		unblockCallback := make(chan struct{})
+		callbackEntered := make(chan struct{})
+		var releaseOnce, enterOnce sync.Once
+		releaseCallback := func() { releaseOnce.Do(func() { close(unblockCallback) }) }
+		t.Cleanup(releaseCallback)
+
+		e := &Executor{
+			Root:      root,
+			OutputDir: outDir,
+			OutputID:  outID,
+			JobsDir:   jobsDir,
+			stopAdoptedGroupAfterExit: func(processGroupProof) error {
+				return nil
+			},
+			Audit: func(entry AuditEntry) {
+				if entry.Args == "fg-queued" && strings.Contains(entry.Error, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+			OnNotice: func(n JobNotice) {
+				if n.JobID == "fg-queued" && strings.Contains(n.Message, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+		}
+		e.queuePendingDelete(pendingJobDelete{
+			jobsDir:   jobsDir,
+			id:        "fg-queued",
+			started:   started,
+			sessionID: "sess-old",
+			audit:     e.Audit,
+		})
+		failSync.Store(true)
+
+		switchDone := make(chan struct{})
+		go func() {
+			defer close(switchDone)
+			e.SwitchSession(outID)
+		}()
+		select {
+		case <-switchDone:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-switchDone
+			t.Fatal("SwitchSession blocked on delete-retry callback")
+		}
+		select {
+		case <-callbackEntered:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			t.Fatal("timed out waiting for async delete retry callback")
+		}
+
+		// Allow bg-cleanup's finalized record save to succeed while fg-queued's
+		// remove callback remains blocked.
+		failSync.Store(false)
+		recDone := make(chan struct{})
+		var recovered []RecoveredJob
+		var recErr error
+		go func() {
+			defer close(recDone)
+			recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+		}()
+		select {
+		case <-recDone:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-recDone
+			t.Fatal("RecoverSessionJobs blocked while delete-retry callback held")
+		}
+		if recErr != nil {
+			t.Fatalf("RecoverSessionJobs: %v", recErr)
+		}
+		if len(recovered) != 1 || recovered[0].ID != "bg-cleanup" || recovered[0].Status != JobDone {
+			t.Fatalf("expected only finalized bg-cleanup while fg-queued delete active, got %+v", recovered)
+		}
+
+		releaseCallback()
+		if err := e.CloseJobs(context.Background()); err != nil {
+			t.Fatalf("CloseJobs: %v", err)
+		}
+	})
 }
 
 var _ = errors.New

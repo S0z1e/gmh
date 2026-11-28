@@ -52,6 +52,7 @@ type Job struct {
 
 	ID             string
 	Command        string
+	CommandSHA256  string
 	Cwd            string
 	OutputID       string
 	OutputReceipt  string
@@ -79,6 +80,7 @@ type Job struct {
 
 	jobsDir   string
 	outputDir string
+	sessionID string
 	exec      *Executor
 	audit     func(AuditEntry)
 	persistMu sync.Mutex
@@ -86,6 +88,7 @@ type Job struct {
 	mu                sync.Mutex
 	done              chan struct{}
 	result            JobResult
+	starting          bool
 	finished          bool
 	unknown           bool
 	monitorFailed     bool
@@ -93,6 +96,9 @@ type Job struct {
 	expiredOnAdoption bool
 	retained          bool
 	forgotten         bool
+	persistDirty      bool
+	persistedOnDisk   bool
+	deletePending     bool
 	finishedAt        time.Time
 	registry          *JobRegistry
 	// A later turn must not deliver a recorded result twice.
@@ -118,6 +124,7 @@ type JobSnapshot struct {
 	InvocationID    string
 	ToolCallID      string
 	Command         string
+	CommandSHA256   string
 	Cwd             string
 	OutputFile      string
 	OutputID        string
@@ -154,6 +161,7 @@ func (j *Job) Snapshot() JobSnapshot {
 		InvocationID:    j.InvocationID,
 		ToolCallID:      j.ToolCallID,
 		Command:         j.Command,
+		CommandSHA256:   j.CommandSHA256,
 		Cwd:             j.Cwd,
 		OutputFile:      j.OutputFile,
 		OutputID:        j.OutputID,
@@ -240,6 +248,8 @@ func (j *Job) snapshotForPersist() (PersistedJob, string, bool) {
 		status = JobDone
 	} else if j.unknown {
 		status = JobUnknown
+	} else if j.starting {
+		status = JobStarting
 	}
 	var exitCode *int
 	if j.finished && !j.result.ExitCodeUnknown {
@@ -262,6 +272,7 @@ func (j *Job) snapshotForPersist() (PersistedJob, string, bool) {
 		InvocationID:    j.InvocationID,
 		ToolCallID:      j.ToolCallID,
 		Command:         j.Command,
+		CommandSHA256:   j.CommandSHA256,
 		Cwd:             j.Cwd,
 		OutputFile:      j.OutputFile,
 		OutputID:        j.OutputID,
@@ -290,13 +301,44 @@ func (j *Job) persistedSnapshot() PersistedJob {
 }
 
 func (j *Job) persist() {
+	j.persistWithOptions(true, false)
+}
+
+func (j *Job) persistWithOptions(retryDeletes bool, forRecovery bool) {
 	j.persistMu.Lock()
 	defer j.persistMu.Unlock()
 	snap, jobsDir, shouldPersist := j.snapshotForPersist()
+	j.mu.Lock()
+	execRef := j.exec
+	j.mu.Unlock()
+	if retryDeletes && execRef != nil {
+		execRef.retryPendingDeletesIfIdle()
+	}
 	if !shouldPersist || jobsDir == "" || snap.ID == "" {
 		return
 	}
-	_ = savePersistedJob(jobsDir, snap)
+	if published, err := savePersistedJobOutcome(jobsDir, snap); err != nil {
+		j.mu.Lock()
+		if published {
+			j.persistedOnDisk = true
+		}
+		j.persistDirty = true
+		execRef, sessID, invID, callID, auditFn := j.exec, j.sessionID, j.InvocationID, j.ToolCallID, j.audit
+		j.mu.Unlock()
+		if execRef != nil {
+			execRef.reportPersistError(sessID, snap.ID, invID, callID, "save", err, forRecovery, auditFn)
+		} else {
+			fmt.Fprintf(os.Stderr, "warning: failed to save background job record %s: %v (will retry on next state change)\n", snap.ID, err)
+		}
+		return
+	}
+	j.mu.Lock()
+	j.persistDirty = false
+	j.persistedOnDisk = true
+	j.mu.Unlock()
+	if execRef != nil {
+		execRef.clearPendingDelete(jobsDir, snap.ID, snap.Started)
+	}
 }
 
 func (j *Job) removePersisted() {
@@ -305,10 +347,42 @@ func (j *Job) removePersisted() {
 	j.mu.Lock()
 	j.retained = false
 	j.forgotten = true
-	jobsDir, id, started := j.jobsDir, j.ID, j.Started
+	hadFile := j.persistedOnDisk || j.deletePending
+	jobsDir, id, started, execRef, sessID, invID, callID, auditFn := j.jobsDir, j.ID, j.Started, j.exec, j.sessionID, j.InvocationID, j.ToolCallID, j.audit
 	j.mu.Unlock()
+	if execRef != nil {
+		execRef.retryPendingDeletesIfIdle()
+	}
 	if jobsDir != "" && id != "" {
-		removePersistedJob(jobsDir, id, started)
+		if err := removePersistedJob(jobsDir, id, started, hadFile); err != nil && hadFile {
+			j.mu.Lock()
+			j.persistDirty = true
+			j.deletePending = true
+			j.mu.Unlock()
+			if execRef != nil {
+				execRef.queuePendingDelete(pendingJobDelete{
+					jobsDir:   jobsDir,
+					id:        id,
+					started:   started,
+					sessionID: sessID,
+					invID:     invID,
+					callID:    callID,
+					audit:     auditFn,
+				})
+				execRef.reportPersistError(sessID, id, invID, callID, "remove", err, false, auditFn)
+			} else {
+				fmt.Fprintf(os.Stderr, "warning: failed to remove background job record %s: %v\n", id, err)
+			}
+			return
+		}
+		j.mu.Lock()
+		j.persistDirty = false
+		j.persistedOnDisk = false
+		j.deletePending = false
+		j.mu.Unlock()
+		if execRef != nil {
+			execRef.clearPendingDelete(jobsDir, id, started)
+		}
 	}
 }
 
@@ -347,6 +421,10 @@ func (j *Job) finish(r JobResult) {
 }
 
 func (j *Job) finishCore(r JobResult, prePersist func(), postPersist func()) bool {
+	return j.finishCoreWithOptions(r, true, false, prePersist, postPersist)
+}
+
+func (j *Job) finishCoreWithOptions(r JobResult, retryDeletes bool, forRecovery bool, prePersist func(), postPersist func()) bool {
 	j.mu.Lock()
 	if j.finished || j.unknown {
 		j.mu.Unlock()
@@ -373,7 +451,7 @@ func (j *Job) finishCore(r JobResult, prePersist func(), postPersist func()) boo
 	if delivered && registry != nil {
 		registry.trimDelivered()
 	}
-	j.persist()
+	j.persistWithOptions(retryDeletes, forRecovery)
 	if postPersist != nil {
 		postPersist()
 	}
@@ -400,7 +478,11 @@ func (j *Job) Delivered() bool {
 func (j *Job) MarkDelivered() {
 	j.mu.Lock()
 	if j.delivered {
+		retry := j.persistDirty && j.retained && !j.forgotten
 		j.mu.Unlock()
+		if retry {
+			j.persist()
+		}
 		return
 	}
 	j.delivered = true
@@ -430,7 +512,11 @@ func (j *Job) AdoptionNoticed() bool {
 func (j *Job) MarkAdoptionNoticed() {
 	j.mu.Lock()
 	if j.adoptionNoticed {
+		retry := j.persistDirty && j.retained && !j.forgotten
 		j.mu.Unlock()
+		if retry {
+			j.persist()
+		}
 		return
 	}
 	j.adoptionNoticed = true
@@ -701,17 +787,25 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	} else {
 		runCtx, cancel = context.WithCancel(ctx)
 	}
+	bashArgs, extraFiles, stdin, cleanupScript := prepareBashInvocation(command)
 	var cmd *exec.Cmd
 	if e.Sandbox {
 		bwrap := e.BwrapPath
 		if bwrap == "" {
 			bwrap = "bwrap"
 		}
-		args := append(sandboxArgs(e.Root, dir), "--", "bash", "-c", command)
+		args := append(sandboxArgs(e.Root, dir), "--")
+		args = append(args, bashArgs...)
 		cmd = exec.CommandContext(runCtx, bwrap, args...)
 	} else {
-		cmd = exec.CommandContext(runCtx, "bash", "-c", command)
+		cmd = exec.CommandContext(runCtx, bashArgs[0], bashArgs[1:]...)
 		cmd.Dir = dir
+	}
+	if len(extraFiles) > 0 {
+		cmd.ExtraFiles = extraFiles
+	}
+	if stdin != nil {
+		cmd.Stdin = stdin
 	}
 	env := bashEnvironment(e.BashEnv)
 	if len(extraEnv) > 0 {
@@ -765,6 +859,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if err == nil {
 		err = cmd.Start()
 	}
+	cleanupScript()
 	if err != nil {
 		_ = reader.Close()
 		_ = writer.Close()
@@ -1049,6 +1144,7 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		unlimited = true
 	}
 	jobToken := randomHexToken(16)
+	audit := e.auditSnapshot()
 	job := &Job{
 		InvocationID: identity.id,
 		ToolCallID:   identity.callID,
@@ -1060,6 +1156,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		JobToken:     jobToken,
 		jobsDir:      jobsDir,
 		outputDir:    e.OutputDir,
+		exec:         e,
+		audit:        audit,
+		starting:     true,
 		retained:     !foreground || jobsDir != "",
 		Started:      started,
 		Deadline:     deadline,
@@ -1072,7 +1171,6 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		job.stopParent = context.AfterFunc(ctx, cancel)
 	}
 	// Capture the audit destination: a later session switch must not redirect it.
-	audit := e.Audit
 	e.jobsMu.Lock()
 	if e.jobsClosed {
 		e.jobsMu.Unlock()
@@ -1091,9 +1189,14 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 	startAbortGen := reg.abortGeneration()
 	e.nextJobSeq++
 	seq := e.nextJobSeq
+	sessID := e.sessionID
 	e.jobsMu.Unlock()
 
+	job.sessionID = sessID
 	job.ID = fmt.Sprintf("bg-%d", seq)
+	// Persist a minimal starting record before cmd.Start() so a crash between
+	// Start and the running-state persist still leaves a durable record.
+	job.persist()
 	// Close the race with an abort/cancel that already marked ctx done before
 	// starting the OS process, while populating PID/PGID/StartToken before the
 	// job is published into the registry.
@@ -1104,8 +1207,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		cancel()
 	}
 	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, jobTokenEnvVar+"="+jobToken)
+	job.mu.Lock()
+	job.starting = false
 	if startErr == nil {
-		job.mu.Lock()
 		job.PID = proc.pid
 		job.PGID = proc.pgid
 		job.ProcessStarted = proc.startToken
@@ -1123,8 +1227,8 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 				VerifiedAt:   time.Now(),
 			}
 		}
-		job.mu.Unlock()
 	}
+	job.mu.Unlock()
 	if e.beforeJobPublish != nil {
 		e.beforeJobPublish()
 	}
@@ -1140,11 +1244,13 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 			go func() {
 				defer finish()
 				_, _, _ = e.waitStartedBashCmd(commandCtx, proc, timeout, bashOutputDrainTimeout, output, dir, nil)
+				job.removePersisted()
 			}()
 		} else {
 			cancel()
 			output.Close()
 			finish()
+			job.removePersisted()
 		}
 		transferred = true
 		return nil, ErrExecutorClosed
@@ -1197,11 +1303,12 @@ func (j *Job) Detach() {
 		j.stopParent = nil
 	}
 	promote := !j.retained && !j.forgotten && j.ID != ""
+	retry := j.persistDirty && j.retained && !j.forgotten && j.ID != ""
 	if promote {
 		j.retained = true
 	}
 	j.mu.Unlock()
-	if promote {
+	if promote || retry {
 		j.persist()
 	}
 }
@@ -1381,12 +1488,20 @@ func formatAdoptedSummaryPreview(outFile, cwd, emptyMsg, fileNote string) (strin
 }
 
 func (j *Job) finishAdoptedWithAudit(r JobResult, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
+	return j.finishAdoptedWithAuditOptions(r, true, false, auditFn, auditCode, auditErr)
+}
+
+func (j *Job) finishAdoptedRecoveryWithAudit(r JobResult, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
+	return j.finishAdoptedWithAuditOptions(r, false, true, auditFn, auditCode, auditErr)
+}
+
+func (j *Job) finishAdoptedWithAuditOptions(r JobResult, retryDeletes bool, forRecovery bool, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
 	j.mu.Lock()
 	invID, callID, cmd := j.InvocationID, j.ToolCallID, j.Command
 	execRef, outFile, outputDir := j.exec, j.OutputFile, j.outputDir
 	j.mu.Unlock()
 
-	return j.finishCore(r, func() {
+	return j.finishCoreWithOptions(r, retryDeletes, forRecovery, func() {
 		if execRef != nil && outFile != "" && outputDir != "" {
 			execRef.unmarkActiveOutput(outputDir, outFile)
 		}
@@ -1678,6 +1793,7 @@ func (e *Executor) backgroundMaxLifetime() time.Duration {
 // SwitchSession retains each session's jobs without exposing them to another.
 // Session switches happen between turns; job goroutines capture their owner.
 func (e *Executor) SwitchSession(id string) {
+	e.retryPendingDeletesAsync()
 	e.editMu.Lock()
 	e.snapshots = nil
 	e.editMu.Unlock()

@@ -186,8 +186,12 @@ type App struct {
 	// switch and persisted by the next runOnce with that snapshot.
 	pendingReminder string
 	// Writers with undelivered jobs remain owned across session switches.
-	retainedStores map[*session.Store]struct{}
-	orphansMu      sync.Mutex
+	retainedStores  map[*session.Store]struct{}
+	orphansMu       sync.Mutex
+	noticesMu       sync.Mutex
+	onEventFn       func(agent.Event)
+	pendingNotices  []tools.JobNotice
+	RecoveryNotices []string
 }
 
 // Setup builds the client, session and agent config. The caller sets
@@ -393,7 +397,8 @@ func Setup(p Params) (*App, error) {
 	} else if cfg.BashTimeoutSeconds != nil {
 		executor.BashTimeout = time.Duration(*cfg.BashTimeoutSeconds) * time.Second
 	}
-	executor.Audit = func(e tools.AuditEntry) { _ = store.Audit(e) }
+	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+	executor.SetOnNotice(a.handleJobNotice)
 
 	// Background threshold: flag wins, else env, else config, else 120s default.
 	// 0 disables backgrounding; -p disables it outright.
@@ -551,6 +556,71 @@ func Setup(p Params) (*App, error) {
 	return a, nil
 }
 
+// SetOnEvent registers the event sink for both agent turns and asynchronous
+// executor job notices without racing background monitor goroutines.
+func (a *App) SetOnEvent(fn func(agent.Event)) {
+	if a == nil {
+		return
+	}
+	a.noticesMu.Lock()
+	a.onEventFn = fn
+	if a.Cfg != nil {
+		a.Cfg.OnEvent = fn
+	}
+	a.noticesMu.Unlock()
+}
+
+func (a *App) handleJobNotice(n tools.JobNotice) {
+	if a == nil || n.Message == "" {
+		return
+	}
+	a.noticesMu.Lock()
+	onEvent := a.onEventFn
+	if onEvent == nil && a.Cfg != nil {
+		onEvent = a.Cfg.OnEvent
+	}
+	if onEvent == nil {
+		a.pendingNotices = append(a.pendingNotices, n)
+	}
+	a.noticesMu.Unlock()
+	if onEvent != nil {
+		onEvent(agent.Event{Kind: agent.EventNotice, SessionID: n.SessionID, JobID: n.JobID, Text: n.Message, Err: n.Err})
+	}
+}
+
+// DrainPendingNotices returns and clears any queued job notices collected before
+// an event consumer was attached.
+func (a *App) DrainPendingNotices() []tools.JobNotice {
+	if a == nil {
+		return nil
+	}
+	a.noticesMu.Lock()
+	defer a.noticesMu.Unlock()
+	out := a.pendingNotices
+	a.pendingNotices = nil
+	return out
+}
+
+func (a *App) collectRecoveryNotices(exec *tools.Executor, sessionID string) ([]string, string) {
+	if exec == nil {
+		return nil, ""
+	}
+	notices := exec.DrainRecoveryNotices(sessionID)
+	if len(notices) == 0 {
+		return nil, ""
+	}
+	msgs := make([]string, 0, len(notices))
+	var b strings.Builder
+	for _, n := range notices {
+		msgs = append(msgs, n.Message)
+		fmt.Fprintf(&b, "\nwarning: %s", n.Message)
+	}
+	a.noticesMu.Lock()
+	a.pendingNotices = append(a.pendingNotices, notices...)
+	a.noticesMu.Unlock()
+	return msgs, b.String()
+}
+
 func (a *App) recoverSessionJobs(store *session.Store, history []llm.Message) error {
 	if a.Cfg == nil || a.Cfg.Exec == nil || store == nil {
 		return nil
@@ -563,6 +633,9 @@ func (a *App) recoverSessionJobs(store *session.Store, history []llm.Message) er
 	if summary := tools.FormatRecoveredJobsSummary(recovered); summary != "" {
 		a.ResumedMessage += "\n" + summary
 	}
+	notices, noticeText := a.collectRecoveryNotices(a.Cfg.Exec, store.ID)
+	a.RecoveryNotices = notices
+	a.ResumedMessage += noticeText
 	return nil
 }
 
@@ -1011,6 +1084,8 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	a.PendingFiles = nil
 	a.ResumedMessage = ""
 	a.RecoveredJobs = nil
+	a.RecoveryNotices = nil
+	_ = a.DrainPendingNotices()
 	a.resetToolMode()
 	if a.Cfg != nil {
 		a.Cfg.Session = store
@@ -1021,7 +1096,8 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 			a.Cfg.Client.PromptCacheKey = store.ID
 		}
 		if a.Cfg.Exec != nil {
-			a.Cfg.Exec.Audit = func(e tools.AuditEntry) { _ = store.Audit(e) }
+			a.Cfg.Exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+			a.Cfg.Exec.SetOnNotice(a.handleJobNotice)
 			// Bash output files follow the current session too.
 			a.Cfg.Exec.OutputDir = store.OutputDir()
 			a.Cfg.Exec.OutputID = store.OutputID()
@@ -1102,6 +1178,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		oldID = old.ID
 	}
 	var recovered []tools.RecoveredJob
+	var recoveryNotices []string
 	resumedMsg := fmt.Sprintf("Resumed session %s (%d messages).", id, len(history))
 	if steal {
 		resumedMsg = fmt.Sprintf("Stole and resumed session %s (%d messages).", id, len(history))
@@ -1110,7 +1187,9 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		exec := a.Cfg.Exec
 		prevDir, prevOutID, prevJobsDir := exec.OutputDir, exec.OutputID, exec.JobsDir
 		prevAudit := exec.Audit
-		exec.Audit = func(e tools.AuditEntry) { _ = store.Audit(e) }
+		prevOnNotice := exec.OnNotice
+		exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+		exec.SetOnNotice(a.handleJobNotice)
 		exec.OutputDir = store.OutputDir()
 		exec.OutputID = store.OutputID()
 		exec.JobsDir = store.JobsDir()
@@ -1119,7 +1198,8 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		var recErr error
 		recovered, recErr = agent.RecoverExecutorJobs(exec, store.ID, history)
 		if recErr != nil {
-			exec.Audit = prevAudit
+			exec.SetAudit(prevAudit)
+			exec.SetOnNotice(prevOnNotice)
 			exec.OutputDir = prevDir
 			exec.OutputID = prevOutID
 			exec.JobsDir = prevJobsDir
@@ -1133,6 +1213,10 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		if summary := tools.FormatRecoveredJobsSummary(recovered); summary != "" {
 			resumedMsg += "\n" + summary
 		}
+		var noticeText string
+		_ = a.DrainPendingNotices()
+		recoveryNotices, noticeText = a.collectRecoveryNotices(exec, store.ID)
+		resumedMsg += noticeText
 	}
 	a.orphansMu.Lock()
 	a.Store = store
@@ -1144,6 +1228,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 	a.PendingFiles = nil
 	a.ResumedMessage = resumedMsg
 	a.RecoveredJobs = recovered
+	a.RecoveryNotices = recoveryNotices
 	a.resetToolMode()
 	if a.Cfg != nil {
 		a.Cfg.Session = store
@@ -1153,7 +1238,8 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 			a.Cfg.Client.PromptCacheKey = store.ID
 		}
 		if a.Cfg.Exec != nil && reuse {
-			a.Cfg.Exec.Audit = func(e tools.AuditEntry) { _ = store.Audit(e) }
+			a.Cfg.Exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+			a.Cfg.Exec.SetOnNotice(a.handleJobNotice)
 			a.Cfg.Exec.OutputDir = store.OutputDir()
 			a.Cfg.Exec.OutputID = store.OutputID()
 			a.Cfg.Exec.JobsDir = store.JobsDir()

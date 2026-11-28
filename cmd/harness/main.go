@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
@@ -183,39 +184,7 @@ func main() {
 	// It prints streamed text as it arrives and ends the line at the next
 	// boundary event (tool call, usage, done, error) — the same output
 	// shape as before the event seam.
-	var textPending bool
-	a.Cfg.OnEvent = func(ev agent.Event) {
-		switch ev.Kind {
-		case agent.EventTextDelta:
-			fmt.Print(ev.Text)
-			textPending = true
-			return
-		}
-		if textPending {
-			fmt.Println()
-			textPending = false
-		}
-		switch ev.Kind {
-		case agent.EventApprovalReview:
-			fmt.Printf("[approval] %s: %s\n", ev.ToolName, ev.Text)
-		case agent.EventStopBlocked:
-			fmt.Printf("stop hook blocked the turn end: %s\n", ev.Text)
-		case agent.EventStepRetry:
-			fmt.Printf("… LLM call failed, retrying: %s\n", ev.Text)
-		case agent.EventStepDiscard:
-			fmt.Printf("… discarded partial reply, retrying: %s\n", ev.Text)
-		case agent.EventToolBackgrounded:
-			fmt.Printf("… bash running in background (%s)\n", ev.JobID)
-		case agent.EventBackgroundWait:
-			fmt.Printf("waiting for background jobs: %s\n", ev.Text)
-		case agent.EventToolBackgroundDone:
-			if ev.ToolErr != nil {
-				fmt.Printf("background job %s finished with error: %v\n", ev.JobID, ev.ToolErr)
-			} else {
-				fmt.Printf("background job %s finished\n", ev.JobID)
-			}
-		}
-	}
+	a.SetOnEvent(newCLIEventRenderer(os.Stdout, *printMode == ""))
 
 	ctx := context.Background()
 	fmt.Printf("harness v1  api=%s  model=%s  root=%s  mode=%s  session=%s\n", a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, a.Store.ID)
@@ -261,6 +230,48 @@ func main() {
 		}
 		if runner.Handle(ctx, strings.TrimSpace(line)) {
 			break
+		}
+	}
+}
+
+func newCLIEventRenderer(out io.Writer, interactiveNotices bool) func(agent.Event) {
+	var mu sync.Mutex
+	var textPending bool
+	return func(ev agent.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Kind == agent.EventTextDelta {
+			fmt.Fprint(out, ev.Text)
+			textPending = true
+			return
+		}
+		if textPending {
+			fmt.Fprintln(out)
+			textPending = false
+		}
+		switch ev.Kind {
+		case agent.EventApprovalReview:
+			fmt.Fprintf(out, "[approval] %s: %s\n", ev.ToolName, ev.Text)
+		case agent.EventStopBlocked:
+			fmt.Fprintf(out, "stop hook blocked the turn end: %s\n", ev.Text)
+		case agent.EventStepRetry:
+			fmt.Fprintf(out, "… LLM call failed, retrying: %s\n", ev.Text)
+		case agent.EventStepDiscard:
+			fmt.Fprintf(out, "… discarded partial reply, retrying: %s\n", ev.Text)
+		case agent.EventNotice:
+			if interactiveNotices {
+				fmt.Fprintf(out, "warning: %s\n", ev.Text)
+			}
+		case agent.EventToolBackgrounded:
+			fmt.Fprintf(out, "… bash running in background (%s)\n", ev.JobID)
+		case agent.EventBackgroundWait:
+			fmt.Fprintf(out, "waiting for background jobs: %s\n", ev.Text)
+		case agent.EventToolBackgroundDone:
+			if ev.ToolErr != nil {
+				fmt.Fprintf(out, "background job %s finished with error: %v\n", ev.JobID, ev.ToolErr)
+			} else {
+				fmt.Fprintf(out, "background job %s finished\n", ev.JobID)
+			}
 		}
 	}
 }
