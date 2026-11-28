@@ -241,19 +241,24 @@ func boundedPersistedJobData(rec PersistedJob) ([]byte, error) {
 var syncJobsRootDirFn = syncRootDirectory
 
 func savePersistedJob(jobsDir string, rec PersistedJob) error {
+	_, err := savePersistedJobOutcome(jobsDir, rec)
+	return err
+}
+
+func savePersistedJobOutcome(jobsDir string, rec PersistedJob) (published bool, err error) {
 	if jobsDir == "" || rec.ID == "" {
-		return nil
+		return false, nil
 	}
 	data, err := boundedPersistedJobData(rec)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := os.MkdirAll(jobsDir, 0700); err != nil {
-		return err
+		return false, err
 	}
 	root, err := os.OpenRoot(jobsDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer root.Close()
 
@@ -261,20 +266,20 @@ func savePersistedJob(jobsDir string, rec PersistedJob) error {
 	tmpName := ".tmp-" + randomHexToken(8) + ".json"
 	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, writeErr := f.Write(data)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
 		_ = root.Remove(tmpName)
-		return errors.Join(writeErr, syncErr, closeErr)
+		return false, errors.Join(writeErr, syncErr, closeErr)
 	}
 	if err := root.Rename(tmpName, finalName); err != nil {
 		_ = root.Remove(tmpName)
-		return err
+		return false, err
 	}
-	return syncJobsRootDirFn(root)
+	return true, syncJobsRootDirFn(root)
 }
 
 func removePersistedJob(jobsDir, id string, started time.Time, syncIfAbsent bool) error {
@@ -896,9 +901,13 @@ func (e *Executor) saveRecoveredRecord(sessionID, jobsDir string, job *Job, rec 
 	if jobsDir == "" || rec.ID == "" {
 		return
 	}
-	if err := savePersistedJob(jobsDir, rec); err != nil {
+	published, err := savePersistedJobOutcome(jobsDir, rec)
+	if err != nil {
 		if job != nil {
 			job.mu.Lock()
+			if published {
+				job.persistedOnDisk = true
+			}
 			job.persistDirty = true
 			invID, callID := job.InvocationID, job.ToolCallID
 			if job.audit != nil {

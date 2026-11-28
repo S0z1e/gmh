@@ -3679,6 +3679,16 @@ func TestPersistDeleteRetriesDirSyncAfterUnlinkAndCloseJobsHonorsDeadline(t *tes
 	select {
 	case <-inAudit:
 	case <-time.After(time.Second):
+		close(releaseAudit)
+		t.Fatal("timed out waiting for retryPendingDeletes to enter Audit")
+	}
+	// A follow-up CloseJobs while the previous retry is still in flight must
+	// also wait for it within its own deadline rather than returning nil early.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	if cerr2 := exec1.CloseJobs(ctx2); !errors.Is(cerr2, context.DeadlineExceeded) {
+		close(releaseAudit)
+		t.Fatalf("second CloseJobs while first retry still blocked = %v, want context.DeadlineExceeded", cerr2)
 	}
 	blockAudit.Store(false)
 	close(releaseAudit)
@@ -3687,6 +3697,84 @@ func TestPersistDeleteRetriesDirSyncAfterUnlinkAndCloseJobsHonorsDeadline(t *tes
 	failSync.Store(false)
 	if ferr := exec1.CloseJobs(context.Background()); ferr != nil {
 		t.Fatalf("follow-up CloseJobs failed: %v", ferr)
+	}
+	exec1.deleteMu.Lock()
+	remaining := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected pendingDeletes to drain after sync recovered, got %d", remaining)
+	}
+}
+
+func TestPersistSavePublishedBeforeSyncFailureStillRetriesDeletion(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-published-sync-fail"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var failSync atomic.Bool
+	failSync.Store(true)
+	origSync := syncJobsRootDirFn
+	syncJobsRootDirFn = func(r *os.Root) error {
+		if failSync.Load() {
+			return errors.New("injected dir sync failure")
+		}
+		return origSync(r)
+	}
+	t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	// Every save renames/publishes the record on disk before sync fails.
+	fgJob, err := exec1.BashForeground(context.Background(), BashArgs{Command: "echo published"})
+	if err != nil {
+		t.Fatalf("BashForeground: %v", err)
+	}
+	select {
+	case <-fgJob.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for foreground job")
+	}
+
+	// ForgetJob while sync still fails must notice the remove sync failure and
+	// queue the pending deletion retry (not silently discard it).
+	exec1.ForgetJob(fgJob)
+	exec1.deleteMu.Lock()
+	pendingCount := len(exec1.pendingDeletes)
+	exec1.deleteMu.Unlock()
+	if pendingCount != 1 {
+		t.Fatalf("expected 1 pending delete when ForgetJob fails sync after published save, got %d", pendingCount)
+	}
+	noticeMu.Lock()
+	sawRemoveNotice := false
+	for _, n := range notices {
+		if strings.Contains(n.Message, "remove") {
+			sawRemoveNotice = true
+			break
+		}
+	}
+	noticeMu.Unlock()
+	if !sawRemoveNotice {
+		t.Fatalf("expected remove notice after ForgetJob sync failure, got %+v", notices)
+	}
+
+	failSync.Store(false)
+	if err := exec1.CloseJobs(context.Background()); err != nil {
+		t.Fatalf("CloseJobs: %v", err)
 	}
 	exec1.deleteMu.Lock()
 	remaining := len(exec1.pendingDeletes)

@@ -126,6 +126,7 @@ type Executor struct {
 
 	deleteMu       sync.Mutex
 	pendingDeletes []pendingJobDelete
+	deleteRetry    *deleteRetryRun
 
 	outMu         sync.Mutex
 	outputBudgets map[string]*bashOutputBudget
@@ -168,6 +169,10 @@ type pendingJobDelete struct {
 	invID     string
 	callID    string
 	audit     func(AuditEntry)
+}
+
+type deleteRetryRun struct {
+	done chan struct{}
 }
 
 // SetAudit updates Executor.Audit safely with respect to concurrent job readers.
@@ -233,40 +238,76 @@ func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
 }
 
 func (e *Executor) retryPendingDeletes() {
-	if e == nil {
-		return
-	}
-	e.deleteMu.Lock()
-	if len(e.pendingDeletes) == 0 {
-		e.deleteMu.Unlock()
-		return
-	}
-	items := append([]pendingJobDelete(nil), e.pendingDeletes...)
-	e.pendingDeletes = nil
-	e.deleteMu.Unlock()
+	_ = e.retryPendingDeletesContext(context.Background())
+}
 
-	var stillPending []pendingJobDelete
-	for _, d := range items {
-		if err := removePersistedJob(d.jobsDir, d.id, d.started, true); err != nil {
-			stillPending = append(stillPending, d)
-			e.reportPersistError(d.sessionID, d.id, d.invID, d.callID, "remove", err, false, d.audit)
-		}
+func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
+	if e == nil {
+		return nil
 	}
-	if len(stillPending) > 0 {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		e.deleteMu.Lock()
-		for _, d := range stillPending {
-			exists := false
-			for _, cur := range e.pendingDeletes {
-				if cur.jobsDir == d.jobsDir && cur.id == d.id && cur.started.Equal(d.started) {
-					exists = true
-					break
+		if e.deleteRetry != nil {
+			wait := e.deleteRetry.done
+			e.deleteMu.Unlock()
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if len(e.pendingDeletes) == 0 {
+			e.deleteMu.Unlock()
+			return nil
+		}
+		items := append([]pendingJobDelete(nil), e.pendingDeletes...)
+		e.pendingDeletes = nil
+		run := &deleteRetryRun{done: make(chan struct{})}
+		e.deleteRetry = run
+		e.deleteMu.Unlock()
+
+		go func() {
+			var stillPending []pendingJobDelete
+			defer func() {
+				e.deleteMu.Lock()
+				for _, d := range stillPending {
+					exists := false
+					for _, cur := range e.pendingDeletes {
+						if cur.jobsDir == d.jobsDir && cur.id == d.id && cur.started.Equal(d.started) {
+							exists = true
+							break
+						}
+					}
+					if !exists {
+						e.pendingDeletes = append(e.pendingDeletes, d)
+					}
+				}
+				e.deleteRetry = nil
+				close(run.done)
+				e.deleteMu.Unlock()
+			}()
+			for _, d := range items {
+				if err := removePersistedJob(d.jobsDir, d.id, d.started, true); err != nil {
+					stillPending = append(stillPending, d)
+					e.reportPersistError(d.sessionID, d.id, d.invID, d.callID, "remove", err, false, d.audit)
 				}
 			}
-			if !exists {
-				e.pendingDeletes = append(e.pendingDeletes, d)
-			}
+		}()
+
+		select {
+		case <-run.done:
+			// Re-check loop: if everything succeeded and nothing new arrived, next
+			// iteration returns nil; if a retry failed and re-queued stillPending,
+			// we attempted one pass per caller and return now unless another caller
+			// is waiting on fresh items.
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		e.deleteMu.Unlock()
 	}
 }
 

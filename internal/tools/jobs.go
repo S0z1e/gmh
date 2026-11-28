@@ -313,8 +313,11 @@ func (j *Job) persist() {
 	if !shouldPersist || jobsDir == "" || snap.ID == "" {
 		return
 	}
-	if err := savePersistedJob(jobsDir, snap); err != nil {
+	if published, err := savePersistedJobOutcome(jobsDir, snap); err != nil {
 		j.mu.Lock()
+		if published {
+			j.persistedOnDisk = true
+		}
 		j.persistDirty = true
 		execRef, sessID, invID, callID, auditFn := j.exec, j.sessionID, j.InvocationID, j.ToolCallID, j.audit
 		j.mu.Unlock()

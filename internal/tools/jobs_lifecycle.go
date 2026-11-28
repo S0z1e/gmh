@@ -197,16 +197,8 @@ func (e *Executor) CloseJobs(ctx context.Context) error {
 			return errors.Join(closeErrs...)
 		}
 	}
-	retryDone := make(chan struct{})
-	go func() {
-		defer close(retryDone)
-		e.retryPendingDeletes()
-	}()
-	select {
-	case <-retryDone:
-	case <-ctx.Done():
-		closeErrs = append(closeErrs, ctx.Err())
-		return errors.Join(closeErrs...)
+	if err := e.retryPendingDeletesContext(ctx); err != nil {
+		closeErrs = append(closeErrs, err)
 	}
 	return errors.Join(closeErrs...)
 }
