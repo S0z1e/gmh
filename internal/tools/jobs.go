@@ -301,13 +301,17 @@ func (j *Job) persistedSnapshot() PersistedJob {
 }
 
 func (j *Job) persist() {
+	j.persistWithOptions(true, false)
+}
+
+func (j *Job) persistWithOptions(retryDeletes bool, forRecovery bool) {
 	j.persistMu.Lock()
 	defer j.persistMu.Unlock()
 	snap, jobsDir, shouldPersist := j.snapshotForPersist()
 	j.mu.Lock()
 	execRef := j.exec
 	j.mu.Unlock()
-	if execRef != nil {
+	if retryDeletes && execRef != nil {
 		execRef.retryPendingDeletesIfIdle()
 	}
 	if !shouldPersist || jobsDir == "" || snap.ID == "" {
@@ -322,7 +326,7 @@ func (j *Job) persist() {
 		execRef, sessID, invID, callID, auditFn := j.exec, j.sessionID, j.InvocationID, j.ToolCallID, j.audit
 		j.mu.Unlock()
 		if execRef != nil {
-			execRef.reportPersistError(sessID, snap.ID, invID, callID, "save", err, false, auditFn)
+			execRef.reportPersistError(sessID, snap.ID, invID, callID, "save", err, forRecovery, auditFn)
 		} else {
 			fmt.Fprintf(os.Stderr, "warning: failed to save background job record %s: %v (will retry on next state change)\n", snap.ID, err)
 		}
@@ -417,6 +421,10 @@ func (j *Job) finish(r JobResult) {
 }
 
 func (j *Job) finishCore(r JobResult, prePersist func(), postPersist func()) bool {
+	return j.finishCoreWithOptions(r, true, false, prePersist, postPersist)
+}
+
+func (j *Job) finishCoreWithOptions(r JobResult, retryDeletes bool, forRecovery bool, prePersist func(), postPersist func()) bool {
 	j.mu.Lock()
 	if j.finished || j.unknown {
 		j.mu.Unlock()
@@ -443,7 +451,7 @@ func (j *Job) finishCore(r JobResult, prePersist func(), postPersist func()) boo
 	if delivered && registry != nil {
 		registry.trimDelivered()
 	}
-	j.persist()
+	j.persistWithOptions(retryDeletes, forRecovery)
 	if postPersist != nil {
 		postPersist()
 	}
@@ -1480,12 +1488,20 @@ func formatAdoptedSummaryPreview(outFile, cwd, emptyMsg, fileNote string) (strin
 }
 
 func (j *Job) finishAdoptedWithAudit(r JobResult, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
+	return j.finishAdoptedWithAuditOptions(r, true, false, auditFn, auditCode, auditErr)
+}
+
+func (j *Job) finishAdoptedRecoveryWithAudit(r JobResult, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
+	return j.finishAdoptedWithAuditOptions(r, false, true, auditFn, auditCode, auditErr)
+}
+
+func (j *Job) finishAdoptedWithAuditOptions(r JobResult, retryDeletes bool, forRecovery bool, auditFn func(AuditEntry), auditCode int, auditErr error) bool {
 	j.mu.Lock()
 	invID, callID, cmd := j.InvocationID, j.ToolCallID, j.Command
 	execRef, outFile, outputDir := j.exec, j.OutputFile, j.outputDir
 	j.mu.Unlock()
 
-	return j.finishCore(r, func() {
+	return j.finishCoreWithOptions(r, retryDeletes, forRecovery, func() {
 		if execRef != nil && outFile != "" && outputDir != "" {
 			execRef.unmarkActiveOutput(outputDir, outFile)
 		}
@@ -1777,7 +1793,7 @@ func (e *Executor) backgroundMaxLifetime() time.Duration {
 // SwitchSession retains each session's jobs without exposing them to another.
 // Session switches happen between turns; job goroutines capture their owner.
 func (e *Executor) SwitchSession(id string) {
-	e.retryPendingDeletesIfIdle()
+	e.retryPendingDeletesAsync()
 	e.editMu.Lock()
 	e.snapshots = nil
 	e.editMu.Unlock()

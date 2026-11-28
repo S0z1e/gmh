@@ -269,15 +269,27 @@ func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
 	e.pendingDeletes = kept
 }
 
+type deleteRetryMode uint8
+
+const (
+	retrySyncIfIdle deleteRetryMode = iota
+	retrySyncWait
+	retryAsyncIfIdle
+)
+
 func (e *Executor) retryPendingDeletesIfIdle() {
-	_ = e.retryPendingDeletes(context.Background(), false)
+	_ = e.retryPendingDeletes(context.Background(), retrySyncIfIdle)
+}
+
+func (e *Executor) retryPendingDeletesAsync() {
+	_ = e.retryPendingDeletes(context.Background(), retryAsyncIfIdle)
 }
 
 func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
-	return e.retryPendingDeletes(ctx, true)
+	return e.retryPendingDeletes(ctx, retrySyncWait)
 }
 
-func (e *Executor) retryPendingDeletes(ctx context.Context, waitIfActive bool) error {
+func (e *Executor) retryPendingDeletes(ctx context.Context, mode deleteRetryMode) error {
 	if e == nil {
 		return nil
 	}
@@ -287,7 +299,7 @@ func (e *Executor) retryPendingDeletes(ctx context.Context, waitIfActive bool) e
 		}
 		e.deleteMu.Lock()
 		if e.deleteRetry != nil {
-			if !waitIfActive {
+			if mode != retrySyncWait {
 				e.deleteMu.Unlock()
 				return nil
 			}
@@ -337,6 +349,10 @@ func (e *Executor) retryPendingDeletes(ctx context.Context, waitIfActive bool) e
 				}
 			}
 		}()
+
+		if mode == retryAsyncIfIdle {
+			return nil
+		}
 
 		select {
 		case <-run.done:

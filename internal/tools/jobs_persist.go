@@ -1104,7 +1104,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 					job.sessionID = sessionID
 					job.Adopted = true
 					summary, preview := job.prepareAdoptedDowntimeTimeoutSummary(id.PID, id.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
-					job.finishAdoptedWithAudit(JobResult{
+					job.finishAdoptedRecoveryWithAudit(JobResult{
 						Output:   summary,
 						Err:      timeoutErr,
 						ExitCode: -1,
@@ -1191,7 +1191,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 					if isTimedOut {
 						summary, preview = job.prepareAdoptedDowntimeTimeoutSummary(id.PID, id.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
 					}
-					job.finishAdoptedWithAudit(JobResult{
+					job.finishAdoptedRecoveryWithAudit(JobResult{
 						Output:          summary,
 						Err:             resErr,
 						ExitCode:        -1,

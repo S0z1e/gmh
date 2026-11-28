@@ -4153,4 +4153,218 @@ func TestPersistRecoverSessionJobsDoesNotStallWhenDeleteRetryNoticeBlocks(t *tes
 	}
 }
 
+func TestPersistSwitchSessionAndRecoveryFinalizationDoNotStallOnDeleteCallback(t *testing.T) {
+	saveQueuedAndRecoverable := func(t *testing.T, root, jobsDir, outID string, started time.Time) {
+		t.Helper()
+		if err := savePersistedJob(jobsDir, PersistedJob{
+			ID:        "fg-queued",
+			Started:   started,
+			Command:   "echo forgotten",
+			Cwd:       root,
+			OutputID:  outID,
+			Status:    JobDone,
+			Delivered: false,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := savePersistedJob(jobsDir, PersistedJob{
+			ID:             "bg-cleanup",
+			Started:        started.Add(time.Second),
+			Command:        "echo recoverable",
+			Cwd:            root,
+			OutputID:       outID,
+			PID:            os.Getpid(),
+			PGID:           1,
+			ProcessStarted: "mismatched-recovery-test-token",
+			Status:         JobRunning,
+			GroupProof: &PersistedGroupProof{
+				VerifiedAt:     started.Add(-time.Second),
+				CleanupPending: true,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("direct_recovery_finalization", func(t *testing.T) {
+		root := t.TempDir()
+		sessionBase := t.TempDir()
+		outID := "sess-recover-finalize-idle"
+		outDir := filepath.Join(sessionBase, outID, "bash-output")
+		jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+		started := time.Now().Add(-time.Minute)
+		saveQueuedAndRecoverable(t, root, jobsDir, outID, started)
+
+		unblockCallback := make(chan struct{})
+		callbackEntered := make(chan struct{})
+		var releaseOnce, enterOnce sync.Once
+		releaseCallback := func() { releaseOnce.Do(func() { close(unblockCallback) }) }
+		t.Cleanup(releaseCallback)
+
+		e := &Executor{
+			Root:      root,
+			OutputDir: outDir,
+			OutputID:  outID,
+			JobsDir:   jobsDir,
+			stopAdoptedGroupAfterExit: func(processGroupProof) error {
+				return nil
+			},
+			Audit: func(entry AuditEntry) {
+				if entry.Args == "fg-queued" && strings.Contains(entry.Error, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+			OnNotice: func(n JobNotice) {
+				if n.JobID == "fg-queued" && strings.Contains(n.Message, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+		}
+		e.SwitchSession(outID)
+		e.queuePendingDelete(pendingJobDelete{
+			jobsDir:   jobsDir,
+			id:        "fg-queued",
+			started:   started,
+			sessionID: outID,
+			audit:     e.Audit,
+		})
+
+		done := make(chan struct{})
+		var recovered []RecoveredJob
+		var recErr error
+		go func() {
+			defer close(done)
+			recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+		}()
+
+		select {
+		case <-done:
+		case <-callbackEntered:
+			releaseCallback()
+			<-done
+			t.Fatal("recovery finalization triggered queued delete-retry callback")
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-done
+			t.Fatal("RecoverSessionJobs stalled on queued delete during finalization")
+		}
+		if recErr != nil {
+			t.Fatalf("RecoverSessionJobs: %v", recErr)
+		}
+		if len(recovered) != 1 || recovered[0].ID != "bg-cleanup" || recovered[0].Status != JobDone {
+			t.Fatalf("expected only finalized bg-cleanup, got %+v", recovered)
+		}
+		releaseCallback()
+		if err := e.CloseJobs(context.Background()); err != nil {
+			t.Fatalf("CloseJobs: %v", err)
+		}
+	})
+
+	t.Run("switch_session_then_recover_finalization", func(t *testing.T) {
+		root := t.TempDir()
+		sessionBase := t.TempDir()
+		outID := "sess-switch-recover-finalize"
+		outDir := filepath.Join(sessionBase, outID, "bash-output")
+		jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+		started := time.Now().Add(-time.Minute)
+		saveQueuedAndRecoverable(t, root, jobsDir, outID, started)
+
+		var failSync atomic.Bool
+		origSync := syncJobsRootDirFn
+		syncJobsRootDirFn = func(r *os.Root) error {
+			if failSync.Load() {
+				return errors.New("injected dir sync failure")
+			}
+			return origSync(r)
+		}
+		t.Cleanup(func() { syncJobsRootDirFn = origSync })
+
+		unblockCallback := make(chan struct{})
+		callbackEntered := make(chan struct{})
+		var releaseOnce, enterOnce sync.Once
+		releaseCallback := func() { releaseOnce.Do(func() { close(unblockCallback) }) }
+		t.Cleanup(releaseCallback)
+
+		e := &Executor{
+			Root:      root,
+			OutputDir: outDir,
+			OutputID:  outID,
+			JobsDir:   jobsDir,
+			stopAdoptedGroupAfterExit: func(processGroupProof) error {
+				return nil
+			},
+			Audit: func(entry AuditEntry) {
+				if entry.Args == "fg-queued" && strings.Contains(entry.Error, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+			OnNotice: func(n JobNotice) {
+				if n.JobID == "fg-queued" && strings.Contains(n.Message, "remove") {
+					enterOnce.Do(func() { close(callbackEntered) })
+					<-unblockCallback
+				}
+			},
+		}
+		e.queuePendingDelete(pendingJobDelete{
+			jobsDir:   jobsDir,
+			id:        "fg-queued",
+			started:   started,
+			sessionID: "sess-old",
+			audit:     e.Audit,
+		})
+		failSync.Store(true)
+
+		switchDone := make(chan struct{})
+		go func() {
+			defer close(switchDone)
+			e.SwitchSession(outID)
+		}()
+		select {
+		case <-switchDone:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-switchDone
+			t.Fatal("SwitchSession blocked on delete-retry callback")
+		}
+		select {
+		case <-callbackEntered:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			t.Fatal("timed out waiting for async delete retry callback")
+		}
+
+		// Allow bg-cleanup's finalized record save to succeed while fg-queued's
+		// remove callback remains blocked.
+		failSync.Store(false)
+		recDone := make(chan struct{})
+		var recovered []RecoveredJob
+		var recErr error
+		go func() {
+			defer close(recDone)
+			recovered, recErr = e.RecoverSessionJobs(outID, nil, nil, nil)
+		}()
+		select {
+		case <-recDone:
+		case <-time.After(3 * time.Second):
+			releaseCallback()
+			<-recDone
+			t.Fatal("RecoverSessionJobs blocked while delete-retry callback held")
+		}
+		if recErr != nil {
+			t.Fatalf("RecoverSessionJobs: %v", recErr)
+		}
+		if len(recovered) != 1 || recovered[0].ID != "bg-cleanup" || recovered[0].Status != JobDone {
+			t.Fatalf("expected only finalized bg-cleanup while fg-queued delete active, got %+v", recovered)
+		}
+
+		releaseCallback()
+		if err := e.CloseJobs(context.Background()); err != nil {
+			t.Fatalf("CloseJobs: %v", err)
+		}
+	})
+}
+
 var _ = errors.New
