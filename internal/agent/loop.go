@@ -932,6 +932,14 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 	var pending []pendingJob
 	c.progress = &turnProgress{ctx: ctx, jobs: make(map[string]bool)}
 	defer func() { c.progress = nil }()
+	emitPendingJobNotices := func() {
+		if c.Exec == nil {
+			return
+		}
+		for _, n := range c.Exec.DrainPendingNotices() {
+			c.emit(Event{Kind: EventNotice, JobID: n.JobID, Text: n.Message, Err: n.Err})
+		}
+	}
 	if c.Exec != nil {
 		sessID := ""
 		if c.Session != nil {
@@ -949,7 +957,11 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				c.emit(Event{Kind: EventError, Err: err, TerminalReason: TerminalError})
 				return "", total, err
 			}
+			for _, n := range c.Exec.DrainRecoveryNotices(sessID) {
+				c.emit(Event{Kind: EventNotice, JobID: n.JobID, Text: n.Message, Err: n.Err})
+			}
 		}
+		emitPendingJobNotices()
 	}
 	if err := c.reconcileJobDeliveries(); err != nil {
 		c.LastTerminalReason = TerminalError
@@ -1772,6 +1784,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				}
 			}
 			deliver(deliveries)
+			emitPendingJobNotices()
 			// A recorded stop acknowledgement must never outlive a missing
 			// target outcome after a partial batch write or crash. Provider
 			// replay groups tool replies first regardless of disk ordering.
@@ -1848,6 +1861,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 	if len(pending) > 0 {
 		msgs, _ = c.drainPending(ctx, msgs, pending)
 	}
+	emitPendingJobNotices()
 	if c.persistErr != nil {
 		return lastText, total, c.persistErr
 	}

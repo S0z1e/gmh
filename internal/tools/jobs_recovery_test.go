@@ -3,6 +3,8 @@ package tools
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3146,6 +3148,341 @@ func TestCrashRecoveryCloseJobsHonorsDeadlineWhenPersistBlocks(t *testing.T) {
 	unlocked = true
 	if ferr := exec1.CloseJobs(context.Background()); ferr != nil {
 		t.Fatalf("follow-up CloseJobs failed: %v", ferr)
+	}
+}
+
+func TestCrashRecoveryCorruptOversizedAndNonRegularRecordsDoNotBlockValidJob(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-corrupt-mixed"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	if err := os.MkdirAll(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	pid, pgid, startToken := spawnLiveSleepGroup(t, "exec sleep 30")
+	if err := savePersistedJob(jobsDir, PersistedJob{
+		ID:             "bg-1",
+		Started:        time.Now().Add(-time.Second),
+		Command:        "exec sleep 30",
+		Cwd:            root,
+		OutputID:       outID,
+		PID:            pid,
+		PGID:           pgid,
+		ProcessStarted: startToken,
+		Status:         JobRunning,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt JSON, oversized (>512 KiB), and non-regular (directory) entries.
+	if err := os.WriteFile(filepath.Join(jobsDir, "corrupt.json"), []byte(`{"id":`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(jobsDir, "oversized.json"), []byte(strings.Repeat("x", maxPersistedJobReadBytes+1024)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(jobsDir, "dir.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var audits []AuditEntry
+	exec2 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit:     func(e AuditEntry) { audits = append(audits, e) },
+	}
+	exec2.SwitchSession(outID)
+	defer exec2.CloseJobs(context.Background())
+
+	// Also ensure checkpoint fallback still participates alongside surviving disk record.
+	recovered, err := exec2.RecoverSessionJobs(outID, []checkpoint.Job{{
+		ID:      "bg-cp",
+		Started: time.Now().Add(-2 * time.Second),
+		Command: "echo cp",
+		Status:  checkpoint.Done,
+	}}, nil, nil)
+	if err != nil {
+		t.Fatalf("RecoverSessionJobs failed on corrupt/oversized/non-regular entries: %v", err)
+	}
+	if len(recovered) != 2 {
+		t.Fatalf("recovered len = %d, want 2: %+v", len(recovered), recovered)
+	}
+	var adoptedValid, recoveredCP bool
+	for _, rj := range recovered {
+		if rj.ID == "bg-1" && rj.Status == JobRunning && rj.Adopted {
+			adoptedValid = true
+		}
+		if rj.ID == "bg-cp" && rj.Status == JobDone {
+			recoveredCP = true
+		}
+	}
+	if !adoptedValid || !recoveredCP {
+		t.Fatalf("expected valid running job adopted and checkpoint job recovered, got %+v", recovered)
+	}
+
+	notices := exec2.DrainRecoveryNotices(outID)
+	if len(notices) != 3 {
+		t.Fatalf("DrainRecoveryNotices len = %d, want 3: %+v", len(notices), notices)
+	}
+	joined := ""
+	for _, n := range notices {
+		joined += n.Message + "\n"
+	}
+	for _, name := range []string{"corrupt.json", "oversized.json", "dir.json"} {
+		if !strings.Contains(joined, name) {
+			t.Fatalf("recovery notices missing %q: %q", name, joined)
+		}
+	}
+	if len(audits) != 3 {
+		t.Fatalf("expected 3 job_recovery_warning audit entries, got %+v", audits)
+	}
+	// Corrupt and oversized regular files should be quarantined out of jobsDir.
+	if _, err := os.Stat(filepath.Join(jobsDir, "corrupt.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupt.json to be quarantined, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(jobsDir, "oversized.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected oversized.json to be quarantined, stat err=%v", err)
+	}
+	qEntries, err := os.ReadDir(filepath.Join(jobsDir, persistedQuarantineDir))
+	if err != nil || len(qEntries) != 2 {
+		t.Fatalf("expected 2 quarantined files, got %+v, err=%v", qEntries, err)
+	}
+}
+
+func TestPersistRecordBounds200KiBHeredocCommandAndReopens(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-200k-heredoc"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	// Include <, >, & which standard json.Marshal expands 6x.
+	payload := strings.Repeat("<tag>&amp;value>\n", 12000) // ~216 KiB
+	cmd := "cat <<'EOF' >/dev/null\n" + payload + "EOF\nexec sleep 30"
+
+	exec1 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec1.SwitchSession(outID)
+	job, err := exec1.BashBackground(context.Background(), BashArgs{
+		Command:    cmd,
+		Background: true,
+	})
+	if err != nil {
+		t.Fatalf("BashBackground 200 KiB heredoc failed: %v", err)
+	}
+	t.Cleanup(func() {
+		job.Cancel()
+		_ = exec1.CloseJobs(context.Background())
+	})
+
+	recPath := filepath.Join(jobsDir, safeJobRecordName(job.ID, job.Started))
+	info, err := os.Stat(recPath)
+	if err != nil {
+		t.Fatalf("stat persisted record: %v", err)
+	}
+	if info.Size() > maxPersistedJobWriteBytes {
+		t.Fatalf("persisted record size %d exceeds writer cap %d", info.Size(), maxPersistedJobWriteBytes)
+	}
+
+	records, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("loadPersistedJobs = %+v, err=%v", records, err)
+	}
+	wantSum := sha256.Sum256([]byte(cmd))
+	if records[0].CommandSHA256 != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("CommandSHA256 = %q, want %q", records[0].CommandSHA256, hex.EncodeToString(wantSum[:]))
+	}
+	if len(records[0].Command) > maxPersistedCommandBytes {
+		t.Fatalf("persisted Command len = %d > %d", len(records[0].Command), maxPersistedCommandBytes)
+	}
+
+	// Simulate reopening in a fresh process: stop monitoring in exec1 without killing OS process.
+	// Use a dedicated subprocess via RecoverSessionJobs on a fresh executor.
+	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec2.SwitchSession(outID)
+	defer exec2.CloseJobs(context.Background())
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil || len(recovered) != 1 {
+		t.Fatalf("RecoverSessionJobs = %+v, err=%v", recovered, err)
+	}
+	if recovered[0].ID != job.ID || recovered[0].Status != JobRunning || !recovered[0].Adopted {
+		t.Fatalf("unexpected recovered job for 200 KiB heredoc: %+v", recovered[0])
+	}
+}
+
+func TestPersistFailureReportedAndRetriedOnNextStateChange(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-unwritable-jobsdir"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	// Place a regular file at jobsDir so MkdirAll / OpenRoot fails deterministically (even as root).
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+	if err := os.MkdirAll(filepath.Dir(jobsDir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jobsDir, []byte("not-a-dir"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture stderr to verify stderr reporting.
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	stderrDone := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(rPipe)
+		stderrDone <- string(b)
+	}()
+
+	var audits []AuditEntry
+	var notices []JobNotice
+	var noticeMu sync.Mutex
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		Audit: func(e AuditEntry) {
+			noticeMu.Lock()
+			audits = append(audits, e)
+			noticeMu.Unlock()
+		},
+		OnNotice: func(n JobNotice) {
+			noticeMu.Lock()
+			notices = append(notices, n)
+			noticeMu.Unlock()
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	job, err := exec1.BashBackground(context.Background(), BashArgs{
+		Command:    "exec sleep 30",
+		Background: true,
+	})
+	if err != nil {
+		_ = wPipe.Close()
+		os.Stderr = origStderr
+		t.Fatalf("BashBackground should continue when JobsDir is unwritable, got err=%v", err)
+	}
+	t.Cleanup(func() {
+		job.Cancel()
+		_ = exec1.CloseJobs(context.Background())
+	})
+
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	stderrText := <-stderrDone
+
+	if !strings.Contains(stderrText, "failed to save background job record "+job.ID) {
+		t.Fatalf("stderr missing persist error notice: %q", stderrText)
+	}
+	noticeMu.Lock()
+	gotAudits := append([]AuditEntry(nil), audits...)
+	gotNotices := append([]JobNotice(nil), notices...)
+	noticeMu.Unlock()
+	if len(gotNotices) == 0 || gotNotices[0].Kind != "job_persist_error" || gotNotices[0].JobID != job.ID {
+		t.Fatalf("expected OnNotice job_persist_error for %s, got %+v", job.ID, gotNotices)
+	}
+	foundPersistAudit := false
+	for _, a := range gotAudits {
+		if a.Kind == "job_persist_error" && strings.Contains(a.Error, job.ID) {
+			foundPersistAudit = true
+		}
+	}
+	if !foundPersistAudit {
+		t.Fatalf("expected job_persist_error in audit log, got %+v", gotAudits)
+	}
+
+	// Restore jobsDir to writable and trigger next state change: CancelErr + MarkDelivered.
+	if err := os.Remove(jobsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jobsDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := job.CancelErr(); err != nil {
+		t.Fatalf("CancelErr: %v", err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled job")
+	}
+	job.MarkDelivered()
+
+	records, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("expected retried persist after jobsDir recovered, got %+v, err=%v", records, err)
+	}
+	if records[0].ID != job.ID || records[0].Status != JobDone || !records[0].Delivered {
+		t.Fatalf("unexpected retried persisted job record: %+v", records[0])
+	}
+}
+
+func TestCrashInjectedBetweenStartAndFirstRunningPersist(t *testing.T) {
+	root := t.TempDir()
+	sessionBase := t.TempDir()
+	outID := "sess-start-crash"
+	outDir := filepath.Join(sessionBase, outID, "bash-output")
+	jobsDir := filepath.Join(sessionBase, outID, "bash-output-jobs")
+
+	var killedPID int
+	var startingOnDisk []PersistedJob
+	crashInjected := errors.New("simulated crash between Start and running persist")
+	exec1 := &Executor{
+		Root:      root,
+		OutputDir: outDir,
+		OutputID:  outID,
+		JobsDir:   jobsDir,
+		beforeJobPublish: func() {
+			recs, err := loadPersistedJobs(jobsDir)
+			if err == nil {
+				startingOnDisk = recs
+			}
+			// Simulate abrupt process crash right before registry publish and JobRunning persist.
+			panic(crashInjected)
+		},
+	}
+	exec1.SwitchSession(outID)
+
+	func() {
+		defer func() {
+			r := recover()
+			if r != crashInjected {
+				t.Fatalf("unexpected panic value: %v", r)
+			}
+		}()
+		_, _ = exec1.BashBackground(context.Background(), BashArgs{
+			Command:    "sleep 30",
+			Background: true,
+		})
+	}()
+	_ = killedPID
+
+	if len(startingOnDisk) != 1 || startingOnDisk[0].Status != JobStarting || startingOnDisk[0].ID != "bg-1" {
+		t.Fatalf("expected JobStarting record on disk between Start and running persist, got %+v", startingOnDisk)
+	}
+
+	// Reopen in a fresh Executor: the interrupted starting job must be explicitly recovered/reported.
+	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	exec2.SwitchSession(outID)
+	defer exec2.CloseJobs(context.Background())
+
+	recovered, err := exec2.RecoverSessionJobs(outID, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("RecoverSessionJobs after start-window crash failed: %v", err)
+	}
+	if len(recovered) != 1 {
+		t.Fatalf("recovered len = %d, want 1: %+v", len(recovered), recovered)
+	}
+	if recovered[0].ID != "bg-1" || recovered[0].Status != JobUnknown || !strings.Contains(recovered[0].Reason, "starting") {
+		t.Fatalf("expected explicit JobUnknown recovery for interrupted starting job, got %+v", recovered[0])
 	}
 }
 

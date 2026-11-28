@@ -67,6 +67,9 @@ type Executor struct {
 	// Audit receives one entry per bash execution and denylist denial
 	// (nil = no audit). Approval decisions are audited by the loop.
 	Audit func(AuditEntry)
+	// OnNotice receives non-fatal warnings such as job-record persistence
+	// failures and damaged recovery records.
+	OnNotice func(JobNotice)
 	// ImageInput is set from the selected model's config input: true
 	// only when the model declares "image". LoadImage and image
 	// reads refuse when it is false, so a text-only model never
@@ -117,6 +120,10 @@ type Executor struct {
 	jobsClosed        bool
 	activeBash        map[*bashRun]struct{}
 
+	noticeMu        sync.Mutex
+	recoveryNotices map[string][]JobNotice
+	pendingNotices  []JobNotice
+
 	outMu         sync.Mutex
 	outputBudgets map[string]*bashOutputBudget
 
@@ -138,6 +145,116 @@ type Executor struct {
 func (e *Executor) webfetchCache() *webfetchCache {
 	e.cacheOnce.Do(func() { e.fetchCache = &webfetchCache{entries: map[string]*webfetchCacheEntry{}} })
 	return e.fetchCache
+}
+
+// JobNotice describes a non-fatal warning from background job persistence or
+// recovery.
+type JobNotice struct {
+	Kind      string
+	SessionID string
+	JobID     string
+	Message   string
+	Err       error
+}
+
+func (e *Executor) emitNotice(n JobNotice, invID, callID string, forRecovery bool) {
+	if n.Message == "" {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "warning: %s\n", n.Message)
+	if e != nil && e.Audit != nil {
+		e.Audit(AuditEntry{
+			TS:           time.Now(),
+			Kind:         n.Kind,
+			Tool:         "bash",
+			Args:         n.JobID,
+			ExitCode:     -1,
+			Error:        n.Message,
+			ToolCallID:   callID,
+			InvocationID: invID,
+		})
+	}
+	if e == nil {
+		return
+	}
+	if forRecovery {
+		e.noticeMu.Lock()
+		if e.recoveryNotices == nil {
+			e.recoveryNotices = map[string][]JobNotice{}
+		}
+		e.recoveryNotices[n.SessionID] = append(e.recoveryNotices[n.SessionID], n)
+		e.noticeMu.Unlock()
+		return
+	}
+	if e.OnNotice != nil {
+		e.OnNotice(n)
+		return
+	}
+	e.noticeMu.Lock()
+	e.pendingNotices = append(e.pendingNotices, n)
+	e.noticeMu.Unlock()
+}
+
+func (e *Executor) reportPersistError(sessionID, jobID, invID, callID, op string, err error, forRecovery bool) {
+	if err == nil {
+		return
+	}
+	if op == "" {
+		op = "save"
+	}
+	msg := fmt.Sprintf("failed to %s background job record %s: %v (will retry on next state change)", op, jobID, err)
+	if jobID == "" {
+		msg = fmt.Sprintf("failed to %s background job record: %v (will retry on next state change)", op, err)
+	}
+	e.emitNotice(JobNotice{
+		Kind:      "job_persist_error",
+		SessionID: sessionID,
+		JobID:     jobID,
+		Message:   msg,
+		Err:       err,
+	}, invID, callID, forRecovery)
+}
+
+func (e *Executor) reportRecoveryWarning(sessionID, jobID, msg string, err error) {
+	if msg == "" {
+		return
+	}
+	e.emitNotice(JobNotice{
+		Kind:      "job_recovery_warning",
+		SessionID: sessionID,
+		JobID:     jobID,
+		Message:   msg,
+		Err:       err,
+	}, "", "", true)
+}
+
+// DrainRecoveryNotices returns and clears any warnings or persistence failures
+// observed while recovering jobs for sessionID.
+func (e *Executor) DrainRecoveryNotices(sessionID string) []JobNotice {
+	if e == nil {
+		return nil
+	}
+	e.noticeMu.Lock()
+	defer e.noticeMu.Unlock()
+	if len(e.recoveryNotices) == 0 {
+		return nil
+	}
+	out := e.recoveryNotices[sessionID]
+	delete(e.recoveryNotices, sessionID)
+	return out
+}
+
+// DrainPendingNotices returns and clears any runtime job notices buffered while
+// OnNotice was unset.
+func (e *Executor) DrainPendingNotices() []JobNotice {
+	if e == nil {
+		return nil
+	}
+	e.noticeMu.Lock()
+	defer e.noticeMu.Unlock()
+	out := e.pendingNotices
+	e.pendingNotices = nil
+	return out
 }
 
 func (e *Executor) audit(ctx context.Context, entry AuditEntry) {

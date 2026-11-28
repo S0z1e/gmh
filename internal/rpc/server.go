@@ -276,8 +276,10 @@ func (s *Server) run() error {
 		Mode: s.app.Cfg.ApprovalMode(), Root: s.app.Root,
 		Resumed: s.app.ResumedMessage != "", Messages: len(s.app.History),
 		ResumedMessage: s.app.ResumedMessage, RecoveredJobs: s.app.RecoveredJobs,
-		OrphanedJobs: s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
+		RecoveryNotices: s.app.RecoveryNotices,
+		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
 	})
+	s.emitPendingAppNotices()
 	go s.readLoop()
 	s.agentLoop()
 	s.doneOnce.Do(func() { close(s.done) })
@@ -1344,6 +1346,22 @@ func (s *Server) onEvent(ev agent.Event) {
 		s.writeEvent(Event{Type: "step_retry", Text: ev.Text})
 	case agent.EventStepDiscard:
 		s.writeEvent(Event{Type: "step_discard", Text: ev.Text})
+	case agent.EventNotice:
+		e := Event{Type: "notice", Text: ev.Text, Job: ev.JobID}
+		if ev.Err != nil {
+			e.Error = ev.Err.Error()
+		}
+		s.writeEvent(e)
+	}
+}
+
+func (s *Server) emitPendingAppNotices() {
+	for _, n := range s.app.DrainPendingNotices() {
+		e := Event{Type: "notice", Text: n.Message, Job: n.JobID}
+		if n.Err != nil {
+			e.Error = n.Err.Error()
+		}
+		s.writeEvent(e)
 	}
 }
 
@@ -1676,7 +1694,9 @@ func (s *Server) doControl(req Request) {
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n,
 			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
+			"recovery_notices": s.app.RecoveryNotices,
 		}, nil)
+		s.emitPendingAppNotices()
 	case "steal_session":
 		if req.Session == "" {
 			s.respond(req, nil, fmt.Errorf("steal_session needs {\"session\": id}"))
@@ -1695,7 +1715,9 @@ func (s *Server) doControl(req Request) {
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n, "stolen": true,
 			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
+			"recovery_notices": s.app.RecoveryNotices,
 		}, nil)
+		s.emitPendingAppNotices()
 	case "delete_session":
 		if req.Session == "" {
 			s.respond(req, nil, fmt.Errorf("delete_session needs {\"session\": id}"))

@@ -275,6 +275,7 @@ Events (stdout):
 - `stop_blocked` `{"text":"go test failed"}` — a plugin `stop` hook vetoed the turn end (see `docs/plugins.md`). The turn continues; the GUI should show the reason as a notice, not as a failure. After 8 consecutive vetoes the turn is allowed to end anyway.
 - `step_retry` `{"text":"LLM call failed (attempt 1/4): LLM API 403 Forbidden: ...; retrying in 2s"}` — a transient LLM failure is being retried; the turn continues. The GUI should show it as a notice, not as a failure.
 - `step_discard` `{"text":"LLM stream cut off after partial output (...); discarding the partial reply"}` — the stream was cut off after showing partial text/thinking, and the call is being replayed from scratch. The GUI must drop everything it showed for the current step (text and thinking deltas since the last `step_usage`) before the replay's deltas arrive, or the half-reply will be duplicated.
+- `notice` `{"text":"...","job":"bg-1","error":"..."}` — non-fatal operational warning (for example a background-job record persistence failure or a damaged job record quarantined/skipped during recovery). `job` and `error` are present when applicable; the GUI should show it as a notice without treating it as a turn failure.
 
 Transient LLM failures are retried, not fatal: a failed LLM call is
 retried up to 4 attempts in total (the first attempt plus up to 3

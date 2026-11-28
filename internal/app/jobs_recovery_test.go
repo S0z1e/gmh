@@ -393,3 +393,61 @@ func TestAppBackgroundMaxLifetimeConfiguration(t *testing.T) {
 	}
 	_ = a3.Close()
 }
+
+func TestAppReopenCorruptJobRecordAnd200KiBHeredoc(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	root := t.TempDir()
+	cfgJSON := `{"providers":{"mock":{"apiKey":"test","baseUrl":"https://example.invalid","api":"chat","model":"mock"}}}`
+	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfgJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	a1, err := Setup(Params{WorkspaceTrust: "trust", Root: root, Mode: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessID := a1.Store.ID
+	jobsDir := a1.Store.JobsDir()
+
+	// Start a background job with a 200 KiB heredoc containing <, >, &.
+	heredocCmd := "cat <<'EOF' >/dev/null\n" + strings.Repeat("<k>&v>\n", 30000) + "EOF\nprintf 'done\\n'"
+	job, err := a1.Cfg.Exec.BashBackground(context.Background(), tools.BashArgs{
+		Command:    heredocCmd,
+		Background: true,
+	})
+	if err != nil {
+		_ = a1.Close()
+		t.Fatalf("BashBackground: %v", err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		_ = a1.Close()
+		t.Fatal("timed out waiting for 200 KiB heredoc job")
+	}
+	if err := a1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Poison a second record file in JobsDir with corrupt JSON.
+	if err := os.WriteFile(filepath.Join(jobsDir, "damaged.json"), []byte("{not-json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	a2, err := Setup(Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", Resume: sessID})
+	if err != nil {
+		t.Fatalf("Setup(Resume) failed when JobsDir contained corrupt record + 200 KiB heredoc job: %v", err)
+	}
+	defer a2.Close()
+
+	if len(a2.RecoveredJobs) != 1 || a2.RecoveredJobs[0].ID != job.ID {
+		t.Fatalf("expected 1 recovered heredoc job, got %+v", a2.RecoveredJobs)
+	}
+	if len(a2.RecoveryNotices) != 1 || !strings.Contains(a2.RecoveryNotices[0], "damaged.json") {
+		t.Fatalf("expected RecoveryNotices to mention damaged.json, got %+v", a2.RecoveryNotices)
+	}
+	if !strings.Contains(a2.ResumedMessage, "damaged.json") {
+		t.Fatalf("ResumedMessage missing corrupt record notice: %q", a2.ResumedMessage)
+	}
+}

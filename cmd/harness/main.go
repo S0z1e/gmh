@@ -204,6 +204,10 @@ func main() {
 			fmt.Printf("… LLM call failed, retrying: %s\n", ev.Text)
 		case agent.EventStepDiscard:
 			fmt.Printf("… discarded partial reply, retrying: %s\n", ev.Text)
+		case agent.EventNotice:
+			if *printMode == "" {
+				fmt.Printf("warning: %s\n", ev.Text)
+			}
 		case agent.EventToolBackgrounded:
 			fmt.Printf("… bash running in background (%s)\n", ev.JobID)
 		case agent.EventBackgroundWait:

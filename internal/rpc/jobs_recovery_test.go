@@ -379,3 +379,87 @@ func TestRPCJobsQueryConcurrentWithSessionSwitches(t *testing.T) {
 	}
 	d.quit(t)
 }
+
+func TestRPCRecoveryNoticeAndUnwritableJobsDir(t *testing.T) {
+	// 1. Reopen a session whose JobsDir contains a corrupt record: ready + notice event surface it.
+	t.Run("corrupt job record emits notice on ready", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("OPENAI_API_KEY", "test-key")
+		root := t.TempDir()
+		cfg := `{"providers":{"mock":{"apiKey":"test","baseUrl":"https://example.invalid","api":"chat","model":"mock"}}}`
+		if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0600); err != nil {
+			t.Fatal(err)
+		}
+		store, err := session.Open("", session.OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessID := store.ID
+		if err := os.MkdirAll(store.JobsDir(), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(store.JobsDir(), "corrupt.json"), []byte("{bad"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_ = store.Close()
+
+		a, err := app.Setup(app.Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", Resume: sessID})
+		if err != nil {
+			t.Fatalf("Setup(Resume): %v", err)
+		}
+		defer a.Close()
+
+		d := startDriver(t, a, &app.Runner{App: a, Print: func(string, ...any) {}})
+		defer d.quit(t)
+
+		ready := d.waitFor("ready", 2*time.Second)
+		if rm, _ := ready["resumed_message"].(string); !strings.Contains(rm, "corrupt.json") {
+			t.Fatalf("ready.resumed_message missing corrupt.json: %q", rm)
+		}
+		notice := d.waitFor("notice", 2*time.Second)
+		if txt, _ := notice["text"].(string); !strings.Contains(txt, "corrupt.json") {
+			t.Fatalf("expected notice event for corrupt.json, got %v", notice)
+		}
+	})
+
+	// 2. Unwritable JobsDir during a turn emits RPC notice and lets the turn settle normally.
+	t.Run("unwritable jobs dir emits rpc notice and turn continues", func(t *testing.T) {
+		a, runner, _ := setupTestApp(t, "auto", []fakeStep{
+			{kind: "tool", tool: "bash", args: map[string]any{"command": "echo rpc-ok", "background": true}},
+			{kind: "text", text: "rpc done"},
+		})
+		jobsDir := a.Store.JobsDir()
+		if err := os.MkdirAll(filepath.Dir(jobsDir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(jobsDir, []byte("blocker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		d := startDriver(t, a, runner)
+		defer d.quit(t)
+		d.waitFor("ready", 2*time.Second)
+
+		d.send(map[string]any{"id": "p1", "type": "prompt", "message": "run bash"})
+		var sawPersistNotice bool
+		var settled map[string]any
+		deadline := time.Now().Add(5 * time.Second)
+		for settled == nil && time.Now().Before(deadline) {
+			ev := d.next(time.Until(deadline))
+			if ev["type"] == "notice" {
+				if txt, _ := ev["text"].(string); strings.Contains(txt, "failed to save background job record") {
+					sawPersistNotice = true
+				}
+			}
+			if ev["type"] == "agent_settled" {
+				settled = ev
+			}
+		}
+		if !sawPersistNotice {
+			t.Fatal("expected RPC notice event for failed background job record save")
+		}
+		if settled == nil || settled["reason"] != "end_turn" || settled["error"] != nil {
+			t.Fatalf("expected turn to settle cleanly, got %v", settled)
+		}
+	})
+}
