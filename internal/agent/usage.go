@@ -68,6 +68,23 @@ func persistErrIsQuarantine(err error) bool {
 	return isQuarantinedProviderUsage(err) || strings.Contains(text, session.ErrInvalidProviderUsage.Error()) || strings.Contains(text, "invalid or overflowing provider usage") || strings.Contains(text, "invalid provider usage counters")
 }
 
+// usageGateError is a persistence failure before any provider request.
+// Summarize returns it so a compaction callback does not invent usage.
+type usageGateError struct{ error }
+
+func (e *usageGateError) Unwrap() error { return e.error }
+
+func (c *Config) notePersistErr(err error) {
+	if err == nil {
+		return
+	}
+	if c.persistErr == nil {
+		c.persistErr = err
+		return
+	}
+	c.persistErr = errors.Join(c.persistErr, err)
+}
+
 // Preserve a valid measured subtotal if provider counters exceed the range of
 // a turn aggregate. The ledger separately records the attempt's coverage gap.
 func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
@@ -105,7 +122,9 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 			return nil
 		}
 		if err := c.Session.BeginUsageAttempt(trace.ID); err != nil {
-			c.persistErr = fmt.Errorf("save pending provider usage attempt: %w", err)
+			// Typed so Summarize can tell a pre-dispatch gate failure from a
+			// callback that ran and simply reported no usage.
+			c.persistErr = &usageGateError{fmt.Errorf("save pending provider usage attempt: %w", err)}
 			return c.persistErr
 		}
 		return nil
@@ -123,12 +142,7 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 			return
 		}
 		if err := c.Session.MarkUsageNotDispatched(id); err != nil {
-			noteErr := fmt.Errorf("record not-dispatched provider usage: %w", err)
-			if c.persistErr == nil {
-				c.persistErr = noteErr
-			} else {
-				c.persistErr = errors.Join(c.persistErr, noteErr)
-			}
+			c.notePersistErr(fmt.Errorf("record not-dispatched provider usage: %w", err))
 		}
 	})
 	return requestCtx

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
+	"minimalharness/internal/turnbudget"
 )
 
 func TestPersistenceGateFailureReconcilesNotDispatched(t *testing.T) {
@@ -149,5 +151,69 @@ func TestNotDispatchedWriteErrorIsReported(t *testing.T) {
 	}
 	if _, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "work"}}); err == nil || !strings.Contains(err.Error(), "record not-dispatched") {
 		t.Fatalf("not-dispatched write error was discarded: %v", err)
+	}
+}
+
+func TestInnerCompactionGateFailureLeavesNoUnknownUsage(t *testing.T) {
+	for _, point := range []string{"create", "sync", "close", "dirsync"} {
+		t.Run(point, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			c := budgetConfig(t, &turnbudget.Policy{MaxSessionTokens: capInt(100), StrictMetering: capBool(true)})
+			store, err := session.Open("inner-gate", session.OpenOptions{Workspace: c.Exec.Root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Session = store
+			c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+				t.Fatal("provider request left the process")
+				return nil, io.EOF
+			})
+			c.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+				var undo func()
+				undo = session.SetUsageBeginFaultForTest(func(got string) error {
+					if got != point {
+						return nil
+					}
+					undo()
+					return fmt.Errorf("injected usage begin failure at %s", point)
+				})
+				t.Cleanup(undo)
+				return c.Summarize(ctx, history, nil)
+			}
+			_, _, runErr := c.Compact(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+			if runErr == nil || !strings.Contains(runErr.Error(), "injected usage begin failure") {
+				t.Fatalf("inner gate failure was not reported: %v", runErr)
+			}
+			var gate *usageGateError
+			if !errors.As(runErr, &gate) {
+				t.Fatalf("pre-dispatch gate error did not survive compaction: %v", runErr)
+			}
+			if strings.Contains(runErr.Error(), "unreported") || strings.Contains(runErr.Error(), "lower bound") {
+				t.Fatalf("strict metering replaced the gate error: %v", runErr)
+			}
+			if c.usageAttempts != 0 {
+				t.Fatalf("suppressed inner attempt was recorded: %d", c.usageAttempts)
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			reopened, err := session.Open("inner-gate", session.OpenOptions{Workspace: c.Exec.Root, Existing: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			totals, err := reopened.UsageTotals()
+			if err != nil || totals.RecoveryGap || totals.Attempts != 0 || totals.UnreportedAttempts != 0 || !totals.TokenCountsComplete() {
+				t.Fatalf("inner gate failure left unknown usage: %+v %v", totals, err)
+			}
+			c.Session = reopened
+			_, cancel, err := c.startBudget(t.Context())
+			if err != nil {
+				t.Fatalf("strict budget did not start after a pre-dispatch gate failure: %v", err)
+			}
+			cancel()
+		})
 	}
 }
