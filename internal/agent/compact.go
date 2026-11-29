@@ -542,18 +542,6 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		callbackID := rand.Text()
 		if c.Session != nil {
 			if err := c.Session.BeginUsageAttempt(callbackID); err != nil {
-				// The marker may already exist. Record it as not-dispatched so the
-				// next load does not treat a request that never left as unknown usage.
-				// The callback has not run, so nothing was observed. A failure before
-				// the marker exists has nothing to reconcile.
-				var marker *session.ErrPendingUsageMarker
-				if errors.As(err, &marker) {
-					if noteErr := c.Session.MarkUsageNotDispatched(callbackID); noteErr != nil {
-						noteErr = fmt.Errorf("record not-dispatched compaction: %w", noteErr)
-						c.notePersistErr(noteErr)
-						err = errors.Join(err, noteErr)
-					}
-				}
 				return nil, llm.Usage{}, fmt.Errorf("save pending compaction: %w", err)
 			}
 		}
@@ -566,16 +554,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			measured = &usage
 		}
 		var inputErr *summaryInputError
-		var gateErr *usageGateError
-		// The callback error can be only the turn deadline. The stored gate
-		// error still means the summary request never left.
-		if usageGateFrom(c.persistErr) != nil {
-			gateErr = usageGateFrom(c.persistErr)
-		}
-		// The inner summary gate failed before HTTP. The callback's zero usage
-		// is not an attempt; recording one would replace the gate error with
-		// incomplete metering and leave unknown usage after reopen.
-		if !errors.As(err, &inputErr) && gateErr == nil && !errors.As(err, &gateErr) && c.usageAttempts == before {
+		if !errors.As(err, &inputErr) && c.usageAttempts == before {
 			// A total alone proves tokens, not an input/output price breakdown.
 			breakdownKnown := usage.PromptTokens != 0 || usage.CompletionTokens != 0
 			tokensKnown := breakdownKnown || usage.TotalTokens != 0
@@ -585,26 +564,15 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			}
 			c.recordAttempt("Compaction callback", 1, tr)
 		}
-		if c.Session != nil && (errors.As(err, &inputErr) || errors.As(err, &gateErr) || c.usageAttempts != before+1 || c.persistErr == nil) {
+		if c.Session != nil && (errors.As(err, &inputErr) || c.usageAttempts != before+1 || c.persistErr == nil) {
 			// Actual observed streams have their own pending markers. On a failed
 			// synthetic record retain this wrapper as evidence of the missing attempt.
-			// A pre-dispatch gate failure never left, so clear the wrapper instead.
-			if completeErr := c.Session.CompleteUsageScope(callbackID); completeErr != nil {
-				completeErr = fmt.Errorf("complete compaction scope: %w", completeErr)
-				c.notePersistErr(completeErr)
-				if err != nil {
-					err = errors.Join(err, completeErr)
-				}
+			if completeErr := c.Session.CompleteUsageScope(callbackID); completeErr != nil && c.persistErr == nil {
+				c.persistErr = fmt.Errorf("complete compaction scope: %w", completeErr)
 			}
 		}
 		if budgetErr := c.budgetError(); budgetErr != nil {
-			if gate := usageGateFrom(err); gate != nil {
-				err = errors.Join(err, budgetErr)
-			} else if gate := usageGateFrom(c.persistErr); gate != nil {
-				err = errors.Join(gate, budgetErr)
-			} else {
-				err = budgetErr
-			}
+			err = budgetErr
 		} else if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
 			err = c.persistErr
 		} else if c.persistErr != nil && err == nil {

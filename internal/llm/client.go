@@ -523,9 +523,6 @@ func (c *Client) doPostHeaders(ctx context.Context, body []byte, headers map[str
 		return nil, nil, err
 	}
 	if err := c.traceRequest(ctx, body); err != nil {
-		// Either order is safe: suppression clears the observer's trace, and
-		// the abort hook still receives the attempt id.
-		suppressRequestTrace(ctx)
 		abortRequestTrace(ctx)
 		return nil, nil, err
 	}
