@@ -112,11 +112,24 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 	})
 	// A gate failure happens before HTTP. Record that explicitly so the marker
 	// can later be reconciled as not-dispatched instead of unknown usage.
+	// Suppression still drops the attempt before the completed-attempt observer.
+	// A failure before the marker exists leaves no note: there is nothing to reconcile.
 	requestCtx = llm.WithRequestAbort(requestCtx, func(id string) {
 		if c.Session == nil || id == "" {
 			return
 		}
-		_ = c.Session.MarkUsageNotDispatched(id)
+		var marker *session.ErrPendingUsageMarker
+		if c.persistErr != nil && !errors.As(c.persistErr, &marker) {
+			return
+		}
+		if err := c.Session.MarkUsageNotDispatched(id); err != nil {
+			noteErr := fmt.Errorf("record not-dispatched provider usage: %w", err)
+			if c.persistErr == nil {
+				c.persistErr = noteErr
+			} else {
+				c.persistErr = errors.Join(c.persistErr, noteErr)
+			}
+		}
 	})
 	return requestCtx
 }

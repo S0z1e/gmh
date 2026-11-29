@@ -83,6 +83,9 @@ type traceKey struct{}
 type requestObservation struct {
 	trace   RequestTrace
 	started time.Time
+	// attemptID survives suppression. The abort hook needs it after the
+	// completed-attempt observer has been prevented from seeing the trace.
+	attemptID string
 	// Keep a wire total separately from totals derived from partial counters.
 	wireTotal *int
 }
@@ -141,10 +144,10 @@ func WithRequestAbort(ctx context.Context, abort func(id string)) context.Contex
 func abortRequestTrace(ctx context.Context) {
 	o, _ := ctx.Value(traceKey{}).(*requestObservation)
 	abort, _ := ctx.Value(requestAbortKey{}).(func(string))
-	if abort == nil || o == nil || o.trace.ID == "" {
+	if abort == nil || o == nil || o.attemptID == "" {
 		return
 	}
-	abort(o.trace.ID)
+	abort(o.attemptID)
 }
 
 // suppressRequestTrace drops a prepared attempt that never left the process,
@@ -201,11 +204,15 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	settings, _ := json.Marshal(fields)
 	t.SettingsHash = hashBytes(settings)
 	// Publish the id before the persistence gate. A later failure that happens
-	// before HTTP can then record the marker as not-dispatched.
+	// before HTTP can then record the marker as not-dispatched, even if
+	// suppression runs first and clears the trace the observer would see.
+	o.attemptID = t.ID
 	o.trace = t
 	if start, _ := ctx.Value(requestStartKey{}).(func(RequestTrace) error); start != nil {
 		if err := start(t); err != nil {
-			// The gate failed before dispatch. Do not observe this attempt.
+			// The gate failed before dispatch. Drop the attempt so the
+			// completed-attempt observer cannot record it as usage. The id
+			// stays on the observation for the abort hook.
 			o.trace = RequestTrace{}
 			return err
 		}

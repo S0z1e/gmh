@@ -542,6 +542,22 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		callbackID := rand.Text()
 		if c.Session != nil {
 			if err := c.Session.BeginUsageAttempt(callbackID); err != nil {
+				// The marker may already exist. Record it as not-dispatched so the
+				// next load does not treat a request that never left as unknown usage.
+				// The callback has not run, so nothing was observed. A failure before
+				// the marker exists has nothing to reconcile.
+				var marker *session.ErrPendingUsageMarker
+				if errors.As(err, &marker) {
+					if noteErr := c.Session.MarkUsageNotDispatched(callbackID); noteErr != nil {
+						noteErr = fmt.Errorf("record not-dispatched compaction: %w", noteErr)
+						if c.persistErr == nil {
+							c.persistErr = noteErr
+						} else {
+							c.persistErr = errors.Join(c.persistErr, noteErr)
+						}
+						err = errors.Join(err, noteErr)
+					}
+				}
 				return nil, llm.Usage{}, fmt.Errorf("save pending compaction: %w", err)
 			}
 		}
