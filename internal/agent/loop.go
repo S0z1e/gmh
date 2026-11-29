@@ -781,6 +781,15 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 			}
 		}
 		err = c.Client.Stream(requestCtx, apiMsgs, tools, wrappedText, wrappedDone, wrappedThinking)
+		// A pre-dispatch gate failure must stay visible. The turn deadline can
+		// also be exceeded while that gate is failing; returning only the budget
+		// error makes compaction record the attempt as unknown usage.
+		if gate := usageGateFrom(c.persistErr); gate != nil {
+			if budgetErr := c.budgetError(); budgetErr != nil {
+				return attempt, spent, errors.Join(gate, budgetErr)
+			}
+			return attempt, spent, gate
+		}
 		if budgetErr := c.budgetError(); budgetErr != nil {
 			return attempt, spent, budgetErr
 		}
