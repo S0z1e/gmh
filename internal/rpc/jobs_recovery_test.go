@@ -424,11 +424,12 @@ func TestRPCRecoveryNoticeAndUnwritableJobsDir(t *testing.T) {
 
 	// 2. Unwritable JobsDir during a turn emits RPC notice and lets the turn settle normally.
 	t.Run("unwritable jobs dir emits rpc notice and turn continues", func(t *testing.T) {
+		// One background bash, then a final answer. A later scripted bash is not a
+		// reliable second notice: if this job finishes around the final answer, the
+		// same turn keeps going and consumes those steps before the next prompt.
 		a, runner, _ := setupTestApp(t, "auto", []fakeStep{
 			{kind: "tool", tool: "bash", args: map[string]any{"command": "echo rpc-ok", "background": true}},
 			{kind: "text", text: "rpc done"},
-			{kind: "tool", tool: "bash", args: map[string]any{"command": "echo rpc-ok-2", "background": true}},
-			{kind: "text", text: "rpc done 2"},
 		})
 		jobsDir := a.Store.JobsDir()
 		if err := os.MkdirAll(filepath.Dir(jobsDir), 0700); err != nil {
@@ -452,6 +453,11 @@ func TestRPCRecoveryNoticeAndUnwritableJobsDir(t *testing.T) {
 				if txt, _ := ev["text"].(string); strings.Contains(txt, "failed to save background job record") {
 					sawPersistNotice = true
 				}
+				// The save failure is reported while this turn is active. Notices are
+				// session diagnostics and must not inherit its turn/request/step IDs.
+				if ev["turn_id"] != nil || ev["request_id"] != nil || ev["step_id"] != nil {
+					t.Fatalf("notice inherited turn/request/step IDs: %v", ev)
+				}
 			}
 			if ev["type"] == "agent_settled" {
 				settled = ev
@@ -462,27 +468,6 @@ func TestRPCRecoveryNoticeAndUnwritableJobsDir(t *testing.T) {
 		}
 		if settled == nil || settled["reason"] != "end_turn" || settled["error"] != nil {
 			t.Fatalf("expected turn to settle cleanly, got %v", settled)
-		}
-		// Even when emitted during a turn in the same session, notices must not
-		// inherit turn_id / request_id / step_id from the active turn.
-		d.send(map[string]any{"id": "p2", "type": "prompt", "message": "check again"})
-		var sawUnstampedNotice bool
-		settled2 := false
-		dl2 := time.Now().Add(5 * time.Second)
-		for !settled2 && time.Now().Before(dl2) {
-			ev := d.next(time.Until(dl2))
-			if ev["type"] == "notice" {
-				if ev["turn_id"] != nil || ev["request_id"] != nil || ev["step_id"] != nil {
-					t.Fatalf("notice inherited turn/request/step IDs: %v", ev)
-				}
-				sawUnstampedNotice = true
-			}
-			if ev["type"] == "agent_settled" {
-				settled2 = true
-			}
-		}
-		if !sawUnstampedNotice {
-			t.Fatal("expected notice on second turn")
 		}
 	})
 
