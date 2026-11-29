@@ -333,9 +333,9 @@ func (s *Store) readUsageJournalLocked() (usageJournalScan, error) {
 	return scanUsageJournal(f, nil)
 }
 
-// MarkUsageNotDispatched records that a pending marker was abandoned before
-// any provider request. It writes the note and leaves the marker in place until
-// reconciliation, so a crash cannot turn "about to dispatch" into a silent success.
+// MarkUsageNotDispatched records that a pending marker was removed before any
+// provider request. The marker file is left in place until reconciliation so a
+// crash cannot turn "about to dispatch" into a silent success.
 func (s *Store) MarkUsageNotDispatched(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

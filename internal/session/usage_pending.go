@@ -6,48 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 )
 
 const usagePendingPrefix = "usage-pending-"
-
-// usageBeginFaultHook, when set by tests, fails one durability step
-// inside BeginUsageAttempt. Production leaves it nil. The points are
-// "sync", "close", "dirsync", and "create".
-var usageBeginFaultHook func(point string) error
-
-// ErrPendingUsageMarker wraps a BeginUsageAttempt failure that happened
-// after the pending marker may already exist. Callers record that id as
-// not-dispatched. Failures before the marker is created are not wrapped.
-type ErrPendingUsageMarker struct {
-	Err error
-}
-
-func (e *ErrPendingUsageMarker) Error() string { return e.Err.Error() }
-func (e *ErrPendingUsageMarker) Unwrap() error { return e.Err }
-
-func pendingUsageMarkerErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	return &ErrPendingUsageMarker{Err: err}
-}
-
-func usageBeginFault(point string) error {
-	if !testing.Testing() || usageBeginFaultHook == nil {
-		return nil
-	}
-	return usageBeginFaultHook(point)
-}
-
-// SetUsageBeginFaultForTest installs fn for the duration of the returned
-// cleanup. Tests outside this package use it to fail Sync, Close, the
-// directory sync, or marker creation inside BeginUsageAttempt.
-func SetUsageBeginFaultForTest(fn func(point string) error) func() {
-	prev := usageBeginFaultHook
-	usageBeginFaultHook = fn
-	return func() { usageBeginFaultHook = prev }
-}
 
 // BeginUsageAttempt persists evidence before dispatch. An interrupted or failed
 // append can then never make the missing request disappear on a cold reopen.
@@ -88,34 +49,19 @@ func (s *Store) BeginUsageAttempt(id string) (beginErr error) {
 		return err
 	}
 	defer root.Close()
-	if fault := usageBeginFault("create"); fault != nil {
-		return fault
-	}
 	pending, err := root.OpenFile(usagePendingPrefix+id, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	err = pending.Sync()
-	if err == nil {
-		err = usageBeginFault("sync")
-	}
 	closeErr := pending.Close()
-	if closeErr == nil {
-		closeErr = usageBeginFault("close")
-	}
 	if err != nil {
-		return pendingUsageMarkerErr(err)
+		return err
 	}
 	if closeErr != nil {
-		return pendingUsageMarkerErr(closeErr)
+		return closeErr
 	}
-	if err := syncRecoveryDirectory(dir); err != nil {
-		return pendingUsageMarkerErr(err)
-	}
-	if err := usageBeginFault("dirsync"); err != nil {
-		return pendingUsageMarkerErr(err)
-	}
-	return nil
+	return syncRecoveryDirectory(dir)
 }
 
 func (s *Store) clearPendingUsageLocked(id string) error {
