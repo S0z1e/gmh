@@ -567,10 +567,15 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		}
 		var inputErr *summaryInputError
 		var gateErr *usageGateError
+		// The callback error can be only the turn deadline. The stored gate
+		// error still means the summary request never left.
+		if usageGateFrom(c.persistErr) != nil {
+			gateErr = usageGateFrom(c.persistErr)
+		}
 		// The inner summary gate failed before HTTP. The callback's zero usage
 		// is not an attempt; recording one would replace the gate error with
 		// incomplete metering and leave unknown usage after reopen.
-		if !errors.As(err, &inputErr) && !errors.As(err, &gateErr) && c.usageAttempts == before {
+		if !errors.As(err, &inputErr) && gateErr == nil && !errors.As(err, &gateErr) && c.usageAttempts == before {
 			// A total alone proves tokens, not an input/output price breakdown.
 			breakdownKnown := usage.PromptTokens != 0 || usage.CompletionTokens != 0
 			tokensKnown := breakdownKnown || usage.TotalTokens != 0
@@ -593,7 +598,13 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			}
 		}
 		if budgetErr := c.budgetError(); budgetErr != nil {
-			err = budgetErr
+			if gate := usageGateFrom(err); gate != nil {
+				err = errors.Join(err, budgetErr)
+			} else if gate := usageGateFrom(c.persistErr); gate != nil {
+				err = errors.Join(gate, budgetErr)
+			} else {
+				err = budgetErr
+			}
 		} else if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
 			err = c.persistErr
 		} else if c.persistErr != nil && err == nil {

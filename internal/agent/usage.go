@@ -85,6 +85,14 @@ func (c *Config) notePersistErr(err error) {
 	c.persistErr = errors.Join(c.persistErr, err)
 }
 
+func usageGateFrom(err error) *usageGateError {
+	var gate *usageGateError
+	if errors.As(err, &gate) {
+		return gate
+	}
+	return nil
+}
+
 // Preserve a valid measured subtotal if provider counters exceed the range of
 // a turn aggregate. The ledger separately records the attempt's coverage gap.
 func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {

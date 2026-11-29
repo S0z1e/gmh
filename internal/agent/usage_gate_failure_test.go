@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
@@ -216,4 +217,68 @@ func TestInnerCompactionGateFailureLeavesNoUnknownUsage(t *testing.T) {
 			cancel()
 		})
 	}
+}
+
+func TestAutomaticCompactionGateAfterDeadlineLeavesNoUnknownUsage(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	c := budgetConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(2), MaxSessionTokens: capInt(100), StrictMetering: capBool(true)})
+	store, err := session.Open("deadline-gate", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Session = store
+	c.ContextLimit = 10000
+	c.LastPromptTokens = 8000
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		t.Fatal("provider request left the process")
+		return nil, io.EOF
+	})
+	c.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+		var undo func()
+		undo = session.SetUsageBeginFaultForTest(func(got string) error {
+			if got != "sync" {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(3 * time.Second):
+			}
+			undo()
+			return fmt.Errorf("injected usage begin failure at sync")
+		})
+		t.Cleanup(undo)
+		return c.Summarize(ctx, history, nil)
+	}
+	history := []llm.Message{{Role: "user", Content: "work"}}
+	_, _, runErr := c.Run(t.Context(), history)
+	if runErr == nil || !strings.Contains(runErr.Error(), "injected usage begin failure") {
+		t.Fatalf("deadline replaced the gate error: %v", runErr)
+	}
+	var gate *usageGateError
+	if !errors.As(runErr, &gate) {
+		t.Fatalf("pre-dispatch gate error did not survive the deadline: %v", runErr)
+	}
+	if c.usageAttempts != 0 {
+		t.Fatalf("deadline recorded a synthetic compaction attempt: %d", c.usageAttempts)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := session.Open("deadline-gate", session.OpenOptions{Workspace: c.Exec.Root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	totals, err := reopened.UsageTotals()
+	if err != nil || totals.RecoveryGap || totals.Attempts != 0 || totals.UnreportedAttempts != 0 || !totals.TokenCountsComplete() {
+		t.Fatalf("deadline left unknown usage: %+v %v", totals, err)
+	}
+	c.Session = reopened
+	_, cancel, err := c.startBudget(t.Context())
+	if err != nil {
+		t.Fatalf("strict budget did not start after a pre-dispatch gate failure: %v", err)
+	}
+	cancel()
 }
