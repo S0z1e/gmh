@@ -452,6 +452,26 @@ func CanonicalSessionID(id string) (string, error) {
 	return canonicalSessionID(id)
 }
 
+// SameSessionFile reports whether a and b name one transcript. Case aliases
+// match only when the filesystem resolves them to the same file.
+func SameSessionFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if !strings.EqualFold(a, b) || ValidateSessionID(a) != nil || ValidateSessionID(b) != nil {
+		return false
+	}
+	left, errA := os.Stat(filepath.Join(Dir(), a+".jsonl"))
+	right, errB := os.Stat(filepath.Join(Dir(), b+".jsonl"))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(left, right)
+}
+
 // Filesystem aliases select the existing basename so recovery backups and
 // sidecars are found consistently on case-insensitive filesystems.
 func canonicalSessionID(id string) (string, error) {

@@ -542,7 +542,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		droppable := func(line keptLine) bool {
 			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
 		}
-		for keptBytes+incoming > replayLogByteCap && len(kept) > 0 {
+		for keptBytes+incoming+rotatedAllowance(keepConnection, oldest) > replayLogByteCap && len(kept) > 0 {
 			droppedOne := false
 			for i, line := range kept {
 				if !droppable(line) {
@@ -639,6 +639,24 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	l.rotated = true
 	l.bytes = written
 	return nil
+}
+
+// rotatedAllowance is the replay_rotated line that this pass will publish,
+// including one extra digit in case dropping the next line grows the cursor.
+func rotatedAllowance(conn string, through uint64) int64 {
+	n := 1
+	for probe := through; probe >= 10; probe /= 10 {
+		n++
+	}
+	n++
+	marker, err := json.Marshal(map[string]any{
+		"type": "replay_rotated", "connection_id": conn, "evicted_through": uint64(1),
+	})
+	if err != nil {
+		return 96
+	}
+	// The placeholder value is one digit. Replace that with the cursor width.
+	return int64(len(marker)-1+n) + 1
 }
 
 func syncReplayDirectory(path string) error {

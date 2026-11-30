@@ -187,12 +187,16 @@ type App struct {
 	// switch and persisted by the next runOnce with that snapshot.
 	pendingReminder string
 	// Writers with undelivered jobs remain owned across session switches.
-	retainedStores  map[*session.Store]struct{}
-	orphansMu       sync.Mutex
-	noticesMu       sync.Mutex
-	onEventFn       func(agent.Event)
-	pendingNotices  []tools.JobNotice
-	RecoveryNotices []string
+	retainedStores map[*session.Store]struct{}
+	orphansMu      sync.Mutex
+	// beforeSessionRelease runs after the next session is open and before the
+	// previous writer is closed. The RPC server commits the outgoing replay
+	// boundary there, while this process still holds the lease.
+	beforeSessionRelease func(oldID, newID string)
+	noticesMu            sync.Mutex
+	onEventFn            func(agent.Event)
+	pendingNotices       []tools.JobNotice
+	RecoveryNotices      []string
 	// CostCapNotice is a one-time, non-error notice for this session when
 	// the active model has rates and at least one dollar cap is disabled.
 	CostCapNotice string
@@ -1210,7 +1214,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 			a.Cfg.Exec.SwitchSession(store.ID)
 		}
 	}
-	a.retainOrClose(old)
+	a.releasePreviousSession(old, store.ID)
 	a.RefreshOrphanedJobs()
 	a.announceDisabledCostCap()
 	if fire {
@@ -1353,7 +1357,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		}
 	}
 	if old != store {
-		a.retainOrClose(old)
+		a.releasePreviousSession(old, store.ID)
 	}
 	a.RefreshOrphanedJobs()
 	a.announceDisabledCostCap()

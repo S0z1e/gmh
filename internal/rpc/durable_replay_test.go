@@ -1402,6 +1402,168 @@ func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.
 	}
 }
 
+func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 2
+	oldID := s.app.Store.ID
+	s.doControl(Request{ID: "ns", Type: "new_session"})
+	oldPath, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRaw, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(oldRaw, []byte(`"type":"replay_boundary"`)) || !bytes.Contains(newRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("new_session boundary missing\nold=%s\nnew=%s", oldRaw, newRaw)
+	}
+	if !bytes.Contains(newRaw, []byte(`"to_session":"`+s.app.Store.ID+`"`)) {
+		t.Fatalf("destination marker has no id: %s", newRaw)
+	}
+	out.Reset()
+}
+
+func TestRejectedResumeDoesNotSealTheActiveLog(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "stay"
+	s.doControl(Request{ID: "bad", Type: "resume_session", Session: "missing-session"})
+	if s.replayLog == nil || s.replayLogID != s.app.Store.ID {
+		t.Fatal("rejected resume closed the active replay log")
+	}
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("rejected resume wrote a boundary: %s", raw)
+	}
+	out.Reset()
+}
+
+func TestRenameOfARetainedSessionDoesNotTouchTheActiveLog(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "active"
+	retained, err := session.Open("held-session", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { retained.Close() })
+	if err := retained.Append(llm.Message{Role: "user", Content: "held"}); err != nil {
+		t.Fatal(err)
+	}
+	s.app.HoldStore(retained)
+	heldLog, err := openReplayLog("held-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := heldLog.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("held-session", []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"held","from_session":"earlier","to_session":"held-session"}`))
+	s.writeMu.Unlock()
+	activeID := s.app.Store.ID
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "held-session", New: "held-renamed"})
+	if s.replayLog == nil || s.replayLogID != activeID {
+		t.Fatalf("active replay handle = %v id %q, want the open log for %q", s.replayLog, s.replayLogID, activeID)
+	}
+	s.writeMu.Lock()
+	if len(s.pendingBoundaries["held-session"]) != 0 || len(s.pendingBoundaries["held-renamed"]) != 1 {
+		t.Fatalf("queue after rename old=%d new=%d", len(s.pendingBoundaries["held-session"]), len(s.pendingBoundaries["held-renamed"]))
+	}
+	s.recoverQueuedLogsLocked()
+	s.writeMu.Unlock()
+	activePath, err := replayLogPath(activeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRaw, err := os.ReadFile(activePath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if bytes.Contains(activeRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("renaming a retained session wrote into the active log: %s", activeRaw)
+	}
+	renamedPath, err := replayLogPath("held-renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamedRaw, err := os.ReadFile(renamedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(renamedRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("retained rename dropped its queued boundary: %s", renamedRaw)
+	}
+}
+
+func TestThirdCaseSpellingDoesNotSurviveRename(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	other, err := session.Open("mixed-queue", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	left, err := os.Stat(filepath.Join(session.Dir(), "mixed-queue.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, aliasErr := os.Stat(filepath.Join(session.Dir(), "Mixed-Queue.jsonl"))
+	if aliasErr != nil || !os.SameFile(left, alias) {
+		t.Skip("filesystem keeps this spelling distinct")
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("Mixed-Queue", []byte(`{"type":"replay_boundary","sequence":3,"connection_id":"c3"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "MIXED-QUEUE", New: "mixed-moved"})
+	s.writeMu.Lock()
+	leftBehind := len(s.pendingBoundaries["Mixed-Queue"])
+	moved := len(s.pendingBoundaries["mixed-moved"])
+	s.writeMu.Unlock()
+	if leftBehind != 0 || moved != 1 {
+		t.Fatalf("third spelling left=%d moved=%d", leftBehind, moved)
+	}
+}
+
 func TestOutgoingBoundaryFitsWhenTheLogIsNearTheCap(t *testing.T) {
 	s, _ := usageRegressionServer(t, false)
 	orig := replayLogByteCap
@@ -1421,7 +1583,7 @@ func TestOutgoingBoundaryFitsWhenTheLogIsNearTheCap(t *testing.T) {
 	s.connectionID = "switcher"
 	s.sequence = 1
 	oldID := s.app.Store.ID
-	s.sealReplayBoundaryLocked("later")
+	s.sealReplayBoundary("later")
 	path, err := replayLogPath(oldID)
 	if err != nil {
 		t.Fatal(err)
