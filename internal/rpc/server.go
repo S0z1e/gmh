@@ -150,6 +150,7 @@ type Server struct {
 	replayLog     *replayLog
 	replayLogID   string
 	boundReplayID string // last session this connection was bound to, even if the handle is closed
+	replayRename  bool   // the current rebind follows a rename, which moves one file
 	replayHealth  string // ok, capped, or failed; guarded by writeMu
 	replayPaused  bool
 	replayHold    [][]byte
@@ -1792,6 +1793,7 @@ func (s *Server) doControl(req Request) {
 		owned := s.app.Store != nil && s.app.Store.Owns(req.Name)
 		if owned {
 			s.pauseReplay()
+			s.replayRename = true
 		}
 		err := s.app.RenameSession(req.Name, req.New)
 		if owned {
@@ -1933,6 +1935,8 @@ func (s *Server) rebindReplayLog() {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.replayPaused = false
+	renamed := s.replayRename
+	s.replayRename = false
 	if s.app == nil || s.app.Store == nil {
 		s.replayHealth = replayHealthFailed
 		s.dropReplayHoldLocked()
@@ -1947,6 +1951,11 @@ func (s *Server) rebindReplayLog() {
 	if from == "" {
 		from = s.boundReplayID
 	}
+	if renamed {
+		// rename_session moved this one file. Reopening the old id would
+		// create an empty log beside the moved one.
+		from = ""
+	}
 	s.sequence++
 	seq := s.sequence
 	boundary, bErr := json.Marshal(map[string]any{
@@ -1955,14 +1964,20 @@ func (s *Server) rebindReplayLog() {
 	})
 	if s.replayLog != nil {
 		if bErr == nil && from != "" && from != id {
+			s.flushPendingGapLocked(nil)
 			s.writeBoundaryLocked(s.replayLog, boundary)
 		}
 		_ = s.replayLog.close()
 		s.replayLog = nil
 	} else if bErr == nil && from != "" && from != id {
 		if old, err := openReplayLog(from); err == nil {
+			s.replayLog = old
+			s.replayLogID = from
+			s.flushPendingGapLocked(nil)
 			s.writeBoundaryLocked(old, boundary)
 			_ = old.close()
+			s.replayLog = nil
+			s.replayLogID = ""
 		} else {
 			s.replayHealth = replayHealthFailed
 		}
@@ -2389,8 +2404,9 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 	}
 	s.flushPendingGapLocked(data)
 	if len(s.pendingGap) > 0 && !bytes.Equal(s.pendingGap, data) {
-		// The omission marker is not durable yet. Do not store a later event
-		// ahead of that hole, and do not report the log healthy.
+		// The omission marker is not durable yet. Remember this event too,
+		// and do not store it ahead of that hole.
+		s.noteOmittedLocked(data)
 		s.replayHealth = replayHealthFailed
 		return
 	}
