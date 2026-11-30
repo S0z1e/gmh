@@ -250,6 +250,37 @@ func (s State) HasUnenforcedCostCap() bool {
 	return s.CostCap == CostCapUnenforced || s.SessionCostCap == CostCapUnenforced
 }
 
+// Label reports the dollar-cap state for the resolved limits and the rates
+// available now. Callers that have not run a turn use this instead of copying
+// the enforcement fields.
+func Label(limits Limits, ratesAvailable bool) State {
+	turn := CostCapState(limits.CostUSD, ratesAvailable)
+	session := CostCapState(limits.SessionCostUSD, ratesAvailable)
+	state := State{
+		Limits:                 limits,
+		CostCap:                turn,
+		SessionCostCap:         session,
+		CostCapEnforced:        turn == CostCapEnforced,
+		SessionCostCapEnforced: session == CostCapEnforced,
+	}
+	if turn == CostCapUnenforced || session == CostCapUnenforced {
+		state.CostCapUnenforcedReason = "no configured rates; recorded cost is a lower bound"
+	}
+	return state
+}
+
+// WithCurrentRates keeps recorded usage and replaces only the dollar-cap
+// labels. A model switch must not keep claiming the previous model's rates.
+func (s State) WithCurrentRates(ratesAvailable bool) State {
+	labeled := Label(s.Limits, ratesAvailable)
+	s.CostCap = labeled.CostCap
+	s.SessionCostCap = labeled.SessionCostCap
+	s.CostCapEnforced = labeled.CostCapEnforced
+	s.SessionCostCapEnforced = labeled.SessionCostCapEnforced
+	s.CostCapUnenforcedReason = labeled.CostCapUnenforcedReason
+	return s
+}
+
 func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, error) {
 	limits, err := policy.Resolve()
 	if err != nil {
@@ -282,8 +313,8 @@ func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, erro
 		BaselineIncomplete:      baselineIncomplete,
 		CostCap:                 CostCapState(limits.CostUSD, ratesAvailable),
 		SessionCostCap:          CostCapState(limits.SessionCostUSD, ratesAvailable),
-		CostCapEnforced:         costEnforced && limits.CostUSD > 0,
-		SessionCostCapEnforced:  sessionCostEnforced && limits.SessionCostUSD > 0,
+		CostCapEnforced:         limits.CostUSD > 0 && ratesAvailable,
+		SessionCostCapEnforced:  limits.SessionCostUSD > 0 && ratesAvailable,
 		CostCapUnenforcedReason: unenforcedReason,
 		LowerBound:              baselineIncomplete,
 	}}

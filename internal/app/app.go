@@ -24,6 +24,7 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -542,7 +543,6 @@ func Setup(p Params) (*App, error) {
 		}
 	}
 	a.RefreshOrphanedJobs()
-	a.noteNoCostCap()
 	// -image attachments fail the run when a file cannot be loaded.
 	for _, p := range p.Images {
 		if _, err := a.AttachImage(p); err != nil {
@@ -556,6 +556,7 @@ func Setup(p Params) (*App, error) {
 			return nil, fmt.Errorf("-attach %q: %w", path, err)
 		}
 	}
+	a.noteNoCostCap()
 	setupComplete = true
 	return a, nil
 }
@@ -708,7 +709,7 @@ func (a *App) noteNoCostCap() bool {
 	if err != nil || limits.CostUSD > 0 || limits.SessionCostUSD > 0 {
 		return false
 	}
-	text := fmt.Sprintf("no cost cap configured for session %s; turn and session token caps still apply (max %d tokens/turn, %d tokens/session)", a.Store.ID, limits.Tokens, limits.SessionTokens)
+	text := noCostCapText(a.Store.ID, limits)
 	prior, err := a.Store.NoCostCapText()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not read no-cost-cap notice: %v\n", err)
@@ -733,6 +734,20 @@ func (a *App) announceNoCostCap() {
 		return
 	}
 	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, SessionID: a.Store.ID, Text: a.NoCostCapNotice})
+}
+
+func noCostCapText(sessionID string, limits turnbudget.Limits) string {
+	parts := []string{fmt.Sprintf("no cost cap configured for session %s", sessionID)}
+	if limits.Tokens > 0 {
+		parts = append(parts, fmt.Sprintf("turn token cap still applies (max %d tokens)", limits.Tokens))
+	}
+	if limits.SessionTokens > 0 {
+		parts = append(parts, fmt.Sprintf("session token cap still applies (max %d tokens)", limits.SessionTokens))
+	}
+	if limits.Tokens == 0 && limits.SessionTokens == 0 {
+		parts = append(parts, "token caps are also disabled")
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (a *App) RatesReady() bool {
@@ -1021,6 +1036,10 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		rates := ratesForModel(envRates, provName, mdl)
 		a.Rates = rates
 		a.Cfg.UsageRates = rates
+	}
+	if a.Cfg.LastTurnBudget != nil {
+		current := a.Cfg.LastTurnBudget.WithCurrentRates(a.RatesReady())
+		a.Cfg.LastTurnBudget = &current
 	}
 	a.announceNoCostCap()
 	return provName, mdl.ID, apiMode, nil

@@ -98,17 +98,11 @@ func (r *Runner) costCapLabels() string {
 	if r.App == nil || r.App.Cfg == nil {
 		return ""
 	}
-	var turn, session turnbudget.CostCap
-	if state := r.App.Cfg.LastTurnBudget; state != nil {
-		turn, session = state.CostCap, state.SessionCostCap
-	} else {
-		limits, err := r.App.Cfg.TurnBudget.Resolve()
-		if err != nil {
-			return ""
-		}
-		turn = turnbudget.CostCapState(limits.CostUSD, r.App.RatesReady())
-		session = turnbudget.CostCapState(limits.SessionCostUSD, r.App.RatesReady())
+	state := r.currentCostCap()
+	if state == nil {
+		return ""
 	}
+	turn, session := state.CostCap, state.SessionCostCap
 	if turn == "" {
 		turn = turnbudget.CostCapNone
 	}
@@ -116,6 +110,25 @@ func (r *Runner) costCapLabels() string {
 		session = turnbudget.CostCapNone
 	}
 	return fmt.Sprintf("cost cap: %s; session cost cap: %s", turn, session)
+}
+
+// currentCostCap is the label for the rates available now. A stored turn
+// snapshot is relabeled so a later model switch cannot keep a stale state.
+func (r *Runner) currentCostCap() *turnbudget.State {
+	if r.App == nil || r.App.Cfg == nil {
+		return nil
+	}
+	rates := r.App.RatesReady()
+	if state := r.App.Cfg.LastTurnBudget; state != nil {
+		current := state.WithCurrentRates(rates)
+		return &current
+	}
+	limits, err := r.App.Cfg.TurnBudget.Resolve()
+	if err != nil {
+		return nil
+	}
+	current := turnbudget.Label(limits, rates)
+	return &current
 }
 
 func (r *Runner) withCostCap(line string) string {
@@ -132,11 +145,8 @@ func (r *Runner) withCostCap(line string) string {
 // unenforcedCostNote says an active dollar cap was not priced. A recorded
 // subtotal must not be presented as if that cap was enforced.
 func (r *Runner) unenforcedCostNote() string {
-	if r.App == nil || r.App.Cfg == nil || r.App.Cfg.LastTurnBudget == nil {
-		return ""
-	}
-	state := r.App.Cfg.LastTurnBudget
-	if !state.HasUnenforcedCostCap() {
+	state := r.currentCostCap()
+	if state == nil || !state.HasUnenforcedCostCap() {
 		return ""
 	}
 	reason := state.CostCapUnenforcedReason

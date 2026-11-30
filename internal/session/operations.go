@@ -102,7 +102,7 @@ func prepareOperation(kind, oldID, newID string, m ArtifactManifest) (artifactOp
 			return name
 		}
 		suffix := name[len(oldID):]
-		if strings.HasPrefix(suffix, ".jsonl-torn-") || strings.HasPrefix(suffix, "-") {
+		if strings.HasPrefix(suffix, ".jsonl") || strings.HasPrefix(suffix, "-") {
 			return newID + suffix
 		}
 		return name
@@ -252,6 +252,10 @@ func validateOperation(op artifactOperation) error {
 		case "audit":
 			if m.From != op.OldID+"-audit.jsonl" {
 				return fmt.Errorf("invalid audit owner")
+			}
+		case "notice":
+			if m.From != op.OldID+"-no-cost-cap" {
+				return fmt.Errorf("invalid notice owner")
 			}
 		case "archive":
 			if !archives[strings.ToLower(m.From)] && !(strings.HasSuffix(m.From, ".jsonl") && (strings.HasPrefix(m.From, op.OldID+"-pre-compact-") || strings.HasPrefix(m.From, op.OldID+"-pre-rollback-"))) {

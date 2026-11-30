@@ -1994,15 +1994,20 @@ func (s *Server) feeLabel() string {
 // agent_settled. The one-time no-cap notice is a separate notice event,
 // not a field that repeats on every poll.
 type budgetLabel struct {
-	CostCap                 string             `json:"cost_cap"`
-	SessionCostCap          string             `json:"session_cost_cap"`
+	Started                 time.Time          `json:"started,omitzero"`
+	CostCap                 turnbudget.CostCap `json:"cost_cap"`
+	SessionCostCap          turnbudget.CostCap `json:"session_cost_cap"`
 	CostCapEnforced         bool               `json:"cost_cap_enforced"`
 	SessionCostCapEnforced  bool               `json:"session_cost_cap_enforced"`
 	CostCapUnenforcedReason string             `json:"cost_cap_unenforced_reason,omitempty"`
 	LowerBound              bool               `json:"lower_bound"`
 	CostComplete            bool               `json:"cost_complete"`
 	TokensComplete          bool               `json:"tokens_complete"`
+	SessionTokensComplete   bool               `json:"session_tokens_complete,omitempty"`
+	SessionCostComplete     bool               `json:"session_cost_complete,omitempty"`
 	BaselineIncomplete      bool               `json:"baseline_incomplete"`
+	UnmeteredAttempts       int                `json:"unmetered_attempts,omitempty"`
+	ToolCalls               int64              `json:"tool_calls,omitempty"`
 	Limits                  *turnbudget.Limits `json:"limits,omitempty"`
 	RecordedCostUSD         float64            `json:"recorded_cost_usd,omitempty"`
 	SessionRecordedCostUSD  float64            `json:"session_recorded_cost_usd,omitempty"`
@@ -2019,36 +2024,40 @@ func budgetStatus(st serverState) any {
 		return nil
 	}
 	if state != nil {
-		limits := state.Limits
+		current := state.WithCurrentRates(st.ratesReady)
+		limits := current.Limits
 		return &budgetLabel{
-			CostCap:                 string(state.CostCap),
-			SessionCostCap:          string(state.SessionCostCap),
-			CostCapEnforced:         state.CostCapEnforced,
-			SessionCostCapEnforced:  state.SessionCostCapEnforced,
-			CostCapUnenforcedReason: state.CostCapUnenforcedReason,
-			LowerBound:              state.LowerBound,
-			CostComplete:            state.CostComplete,
-			TokensComplete:          state.TokensComplete,
-			BaselineIncomplete:      state.BaselineIncomplete,
+			Started:                 current.Started,
+			CostCap:                 current.CostCap,
+			SessionCostCap:          current.SessionCostCap,
+			CostCapEnforced:         current.CostCapEnforced,
+			SessionCostCapEnforced:  current.SessionCostCapEnforced,
+			CostCapUnenforcedReason: current.CostCapUnenforcedReason,
+			LowerBound:              current.LowerBound,
+			CostComplete:            current.CostComplete,
+			TokensComplete:          current.TokensComplete,
+			SessionTokensComplete:   current.SessionTokensComplete,
+			SessionCostComplete:     current.SessionCostComplete,
+			BaselineIncomplete:      current.BaselineIncomplete,
+			UnmeteredAttempts:       current.UnmeteredAttempts,
+			ToolCalls:               current.ToolCalls,
 			Limits:                  &limits,
-			RecordedCostUSD:         state.RecordedCostUSD,
-			SessionRecordedCostUSD:  state.SessionRecordedCostUSD,
-			ReportedTokens:          state.ReportedTokens,
-			SessionReportedTokens:   state.SessionReportedTokens,
+			RecordedCostUSD:         current.RecordedCostUSD,
+			SessionRecordedCostUSD:  current.SessionRecordedCostUSD,
+			ReportedTokens:          current.ReportedTokens,
+			SessionReportedTokens:   current.SessionReportedTokens,
 		}
 	}
-	limits := st.policyLimits
-	label := &budgetLabel{
-		CostCap:                string(turnbudget.CostCapState(limits.CostUSD, st.ratesReady)),
-		SessionCostCap:         string(turnbudget.CostCapState(limits.SessionCostUSD, st.ratesReady)),
-		CostCapEnforced:        limits.CostUSD > 0 && st.ratesReady,
-		SessionCostCapEnforced: limits.SessionCostUSD > 0 && st.ratesReady,
-		Limits:                 &limits,
+	current := turnbudget.Label(st.policyLimits, st.ratesReady)
+	limits := current.Limits
+	return &budgetLabel{
+		CostCap:                 current.CostCap,
+		SessionCostCap:          current.SessionCostCap,
+		CostCapEnforced:         current.CostCapEnforced,
+		SessionCostCapEnforced:  current.SessionCostCapEnforced,
+		CostCapUnenforcedReason: current.CostCapUnenforcedReason,
+		Limits:                  &limits,
 	}
-	if (limits.CostUSD > 0 || limits.SessionCostUSD > 0) && !st.ratesReady {
-		label.CostCapUnenforcedReason = "no configured rates; recorded cost is a lower bound"
-	}
-	return label
 }
 
 func usageJSON(u llm.Usage) *UsageJSON {

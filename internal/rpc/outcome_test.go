@@ -73,12 +73,7 @@ func TestSettledMissingRatesDoesNotLookLikeAnEnforcedCap(t *testing.T) {
 }
 
 func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
-	a, runner, root := setupTestApp(t, "auto", nil, func(dir string) {
-		cfg := fmt.Sprintf(`{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "input": ["text", "image"], "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}]}}}`, "https://priced.example/v1")
-		if err := os.WriteFile(filepath.Join(dir, ".harness.json"), []byte(cfg), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	})
+	a, runner, root := setupTestApp(t, "auto", nil, func(dir string) { writePricedHarness(t, dir) })
 	if root == "" || !a.Rates.BudgetReady() {
 		t.Fatalf("priced model was not ready: %+v", a.Rates)
 	}
@@ -186,8 +181,14 @@ func TestNoCostCapNoticeFollowsModelAndSession(t *testing.T) {
 
 func TestGetStateLabelsCapsIndependentlyBeforeATurn(t *testing.T) {
 	a, runner, _ := setupTestApp(t, "auto", nil, func(dir string) {
-		cfg := fmt.Sprintf(`{"turnBudget":{"maxSessionCostUSD":1},"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}]}}}`, "https://priced.example/v1")
-		if err := os.WriteFile(filepath.Join(dir, ".harness.json"), []byte(cfg), 0o644); err != nil {
+		writePricedHarness(t, dir)
+		path := filepath.Join(dir, ".harness.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append([]byte(`{"turnBudget":{"maxSessionCostUSD":1},`), data[1:]...)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -206,8 +207,14 @@ func TestGetStateLabelsCapsIndependentlyBeforeATurn(t *testing.T) {
 func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
 	cost := 1.0
 	a, runner, _ := setupTestApp(t, "auto", nil, func(dir string) {
-		cfg := fmt.Sprintf(`{"turnBudget":{"maxCostUSD":1},"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}]}}}`, "https://priced.example/v1")
-		if err := os.WriteFile(filepath.Join(dir, ".harness.json"), []byte(cfg), 0o644); err != nil {
+		writePricedHarness(t, dir)
+		path := filepath.Join(dir, ".harness.json")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append([]byte(`{"turnBudget":{"maxCostUSD":1},`), data[1:]...)
+		if err := os.WriteFile(path, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -224,6 +231,73 @@ func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
 		t.Fatalf("notice appeared with a cap set: %v", data["budget"])
 	}
 	d.quit(t)
+}
+
+func TestSwitchModelRelabelsTheStoredCap(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "an answer"}})
+	cost := 1.0
+	a.Cfg.TurnBudget = &turnbudget.Policy{MaxCostUSD: &cost}
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "p", "type": "prompt", "message": "work"})
+	d.waitFor("response", 5*time.Second)
+	settled := d.waitFor("agent_settled", 10*time.Second)
+	budget, _ := settled["budget"].(map[string]any)
+	if budget["cost_cap"] != "unenforced" {
+		t.Fatalf("unpriced turn was not unenforced: %v", settled["budget"])
+	}
+	prov, ok := a.Config.Select("mock")
+	if !ok {
+		t.Fatal("mock provider missing")
+	}
+	prov.Models = append(prov.Models, config.Model{
+		ID: "priced", API: "chat",
+		Cost: &config.ModelCost{Input: f64(3), Output: f64(15), CacheRead: f64(0.3), CacheWrite: f64(3.75)},
+	})
+	a.Config.Providers["mock"] = prov
+	d.send(map[string]any{"id": "m1", "type": "set_model", "model": "priced"})
+	if resp := d.waitFor("response", 5*time.Second); resp["error"] != nil {
+		t.Fatalf("set_model failed: %v", resp)
+	}
+	d.send(map[string]any{"id": "state", "type": "get_state"})
+	state := d.waitFor("response", 5*time.Second)
+	data, _ := state["data"].(map[string]any)
+	label, _ := data["budget"].(map[string]any)
+	if label["cost_cap"] != "enforced" || label["recorded_cost_usd"] == nil && label["reported_tokens"] == nil {
+		t.Fatalf("model switch left the old enforcement label: %v", data["budget"])
+	}
+	d.quit(t)
+}
+
+func TestNoCostCapNoticeSurvivesRename(t *testing.T) {
+	a, _, root := setupTestApp(t, "auto", nil, func(dir string) {
+		writePricedHarness(t, dir)
+	})
+	if a.NoCostCapNotice == "" {
+		t.Fatal("priced session did not record the notice")
+	}
+	if err := a.RenameSession(a.Store.ID, "renamed-cap"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	again, err := app.Setup(app.Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", MaxSteps: 10, Resume: "renamed-cap"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = again.Close() })
+	if again.NoCostCapNotice != "" {
+		t.Fatalf("renamed session repeated the notice: %q", again.NoCostCapNotice)
+	}
+}
+
+func writePricedHarness(t *testing.T, dir string) {
+	t.Helper()
+	cfg := fmt.Sprintf(`{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "input": ["text", "image"], "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}]}}}`, "https://priced.example/v1")
+	if err := os.WriteFile(filepath.Join(dir, ".harness.json"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSettledStepCapCarriesIncompleteOutcome(t *testing.T) {
