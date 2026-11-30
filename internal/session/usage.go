@@ -99,6 +99,7 @@ type UsageTotals struct {
 	QuarantinedFile    string    `json:"quarantined_file,omitempty"`
 	LowerBoundAccepted bool      `json:"lower_bound_accepted,omitempty"`
 	accepted           acceptedBaseline
+	recent             []UsageAttempt
 	lastAcceptID       string
 	exactEstimateUSD   *big.Rat // replaced on each update so snapshots stay immutable
 }
@@ -172,6 +173,10 @@ func (t *UsageTotals) add(a UsageAttempt) error {
 		t.markLowerBoundAccepted()
 		t.lastAcceptID = a.ID
 		return nil
+	}
+	t.recent = append(t.recent, a)
+	if len(t.recent) > 8 {
+		t.recent = t.recent[len(t.recent)-8:]
 	}
 	cost, err := a.exactCost()
 	if err != nil {
@@ -782,6 +787,23 @@ func (s *Store) openUsageLocked(create bool) (*os.File, error) {
 // final attempt was lost, even after its invalid tail has been truncated.
 func (t UsageTotals) TokenCountsComplete() bool {
 	return !t.LegacyHistory && !t.RecoveryGap && !t.LowerBound && t.UnreportedAttempts == 0 && t.PartialAttempts == 0 && t.InvalidAttempts == 0
+}
+
+// TrailingUnmeteredAttempts walks the journal from the end and counts
+// attempts in a row that finished without complete usage. A reported attempt
+// ends the run. Requests rejected before inference and transient failures are
+// skipped: they keep the normal retry budget and do not reset the run.
+func (t UsageTotals) TrailingUnmeteredAttempts() int {
+	n := 0
+	for i := len(t.recent) - 1; i >= 0; i-- {
+		a := t.recent[i]
+		if a.InvalidUsage || (a.Request.Usage == nil && !a.Request.RejectedBeforeInference() && !a.Request.TransientFailure()) || (a.Request.Usage != nil && !a.Request.TokensComplete) {
+			n++
+			continue
+		}
+		break
+	}
+	return n
 }
 
 // LowerBoundTokensAccepted reports whether historical token metering gaps have

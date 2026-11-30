@@ -84,7 +84,18 @@
   the corresponding model rates. Anthropic also requires a cache-write rate.
   By default, missing usage leaves a metering gap. Token and dollar caps still
   stop at the recorded subtotal and label it a lower bound; they do not treat
-  that partial sum as a complete bill. An active dollar cap with no price
+  that partial sum as a complete bill. A provider that never reports usage is
+  not unbounded. Non-strict mode allows 2 completed provider attempts in a
+  row (`turnbudget.MaxConsecutiveUnmetered`) whose usage is missing or
+  malformed, then stops with `budget_unavailable`. A failed attempt that is
+  retried (a cut-off stream, a stall, a gateway error) stays on the ledger as
+  unknown usage but does not count toward that bound, so an outage keeps the
+  normal retry budget. The bound counts attempts, not turns,
+  so it holds for a whole session, and a later complete report resets it.
+  Missing and malformed usage follow that same rule in both modes, with the
+  default caps and with every cap set to 0. Strict mode stops on the first
+  incomplete attempt, including when the matching cap is 0. With no dollar
+  cap, a missing price is not itself a gap. An active dollar cap with no price
   schedule at all is not enforced: status, `/usage`, and the turn outcome say
   the cap is not enforced and must not present a zero subtotal as a met cap. A damaged usage journal, torn-tail backup, or unmatched
   pending marker keeps that gap until it is quarantined:
@@ -110,15 +121,19 @@
   baseline while still failing closed on any new gap), set
   `strictMetering: false` / disable the session cap, or start a new session.
   `harness usage-repair` prints the real state and never prints
-  `recovery gap cleared` while strict metering remains blocked. Exhaustion stops
+  `recovery gap cleared` while strict metering remains blocked. `--accept-lower-bound`
+  is the audited way to continue a strict session that has legacy history or a
+  past gap: it records the current lower bound as the baseline, and strict mode
+  then enforces caps against that baseline. It does not require `maxSessionTokens: 0`.
+  A new incomplete attempt after acceptance blocks strict mode again. Exhaustion stops
   with `budget_exceeded`. Both save an `incomplete` task outcome with the budget
   snapshot and send no extra grace call.
   Manual `/compact` uses the same turn token cap, dollar cap, and strict-metering
   setting as a model turn, plus the session caps. It does not apply the turn's
   wall-clock deadline. Negative, malformed, or overflowing provider usage is
-  recorded as unknown. That report does not end a non-strict turn unless an active
-  cap needs complete evidence; strict mode stops with `budget_unavailable` before
-  another provider attempt. A damaged journal is a different failure and still
+  the same kind of gap as usage that was never reported. Non-strict mode counts
+  it toward the 2-attempt bound; strict mode stops with `budget_unavailable`
+  before another provider attempt. A damaged journal is a different failure and still
   blocks accounting until it is quarantined. Unreported usage is recorded as
   unknown rather than zero. Ordinary UI usage totals remain separate from this
   per-attempt budget evidence.

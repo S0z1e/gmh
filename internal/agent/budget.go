@@ -46,9 +46,21 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 		return parent, func() {}, err
 	}
 	limits := b.State().Limits
-	if c.Session != nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+	if c.Session != nil {
 		totals, err := c.Session.UsageTotals()
-		if err != nil {
+		if err == nil && !limits.StrictMetering {
+			b.SeedConsecutiveUnmetered(sessionConsecutiveUnmetered(totals))
+		}
+		if limits.SessionTokens == 0 && limits.SessionCostUSD == 0 {
+			c.warnUnenforcedCostCap(b.State())
+			c.resources.tracker = b
+			c.LastTurnBudget = nil
+			if deadline, ok := b.Deadline(); ok {
+				ctx, cancel := context.WithDeadline(parent, deadline)
+				return ctx, cancel, nil
+			}
+			return parent, func() {}, nil
+		} else if err != nil {
 			unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: err.Error()}
 			if limits.SessionTokens == 0 {
 				unavail.Resource = "session_cost_usd"
@@ -118,6 +130,13 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 	return parent, func() {}, nil
 }
 
+// sessionConsecutiveUnmetered is the length of the journal's trailing run
+// of attempts that finished without complete usage. Transient failures and
+// requests rejected before inference are skipped, so retries keep their budget.
+func sessionConsecutiveUnmetered(totals session.UsageTotals) int {
+	return totals.TrailingUnmeteredAttempts()
+}
+
 func (c *Config) warnUnenforcedCostCap(state turnbudget.State) {
 	if c.resources != nil && c.resources.warned {
 		return
@@ -177,13 +196,14 @@ func (c *Config) canRequestForSteering() bool {
 	return r.failure == nil && (r.tracker == nil || r.tracker.CheckRequest(time.Now()) == nil)
 }
 
-func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete bool) {
+func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete, failed bool) {
 	r := c.resources
 	if r == nil || r.tracker == nil {
 		return
 	}
 	r.attempts++
 	var measured turnbudget.Usage
+	measured.FailedAttempt = failed
 	if usage != nil {
 		u := *usage
 		tokens := int64(u.TotalTokens)
@@ -194,11 +214,27 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 		}
 		measured.Tokens = &tokens
 		measured.TokensPartial = !tokensComplete
+		if !u.Valid() {
+			bad := int64(-1)
+			measured.Tokens = &bad
+			measured.TokensPartial = false
+			measured.FailedAttempt = false
+		}
 		if priceCountsComplete && (r.api != "anthropic" || r.rates.CacheWriteConfigured) && tokens >= 0 && tokens == int64(u.PromptTokens)+int64(u.CompletionTokens) {
 			if cost, known := r.rates.BudgetCost(u, started); known {
 				measured.ExactCostUSD = cost
 			}
 		}
+		if !tokensComplete && u.Valid() {
+			measured.FailedAttempt = true
+		}
+	} else if !tokensComplete {
+		measured.TokensPartial = true
+	}
+	// No active dollar cap means a missing price is not a metering gap.
+	// A malformed token count stays malformed; skipping the price must not hide it.
+	if measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) && r.tracker.State().Limits.CostUSD == 0 && r.tracker.State().Limits.SessionCostUSD == 0 {
+		measured.CostNotMetered = true
 	}
 	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {
 		r.failure = err

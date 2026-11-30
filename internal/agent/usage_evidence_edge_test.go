@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/turnbudget"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 func TestUsageRegressionInvalidNestedOnly(t *testing.T) {
 	c, s := usageRegressionConfig(t, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}],\"usage\":{\"completion_tokens_details\":{\"reasoning_tokens\":-1}}}\n\ndata: [DONE]\n\n")
+	c.TurnBudget = &turnbudget.Policy{StrictMetering: capBool(true)}
 	_, spent, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "hi"}})
 	got, loadErr := s.UsageTotals()
 	t.Logf("spent=%+v err=%v totals=%+v loadErr=%v", spent, err, got, loadErr)
@@ -34,6 +36,7 @@ func TestUsageRegressionMismatchedTotalPricing(t *testing.T) {
 
 func TestUsageRegressionInvalidNestedOnlyAllowsTools(t *testing.T) {
 	c, s := usageRegressionConfig(t, "unused")
+	c.TurnBudget = &turnbudget.Policy{StrictMetering: capBool(true)}
 	c.Tools = ToolDefs()
 	calls := 0
 	c.Client.HTTP.Transport = stoppedJobTransport(func(*http.Request) (*http.Response, error) {
