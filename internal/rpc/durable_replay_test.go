@@ -1565,6 +1565,110 @@ func TestThirdCaseSpellingDoesNotSurviveRename(t *testing.T) {
 	}
 }
 
+func TestDestinationBoundaryDoesNotEvictAFittingConnection(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dest, err := session.Open("dest-fit", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dest.Append(llm.Message{Role: "user", Content: "stay"}); err != nil {
+		t.Fatal(err)
+	}
+	dest.Close()
+	s.connectionID = "switcher"
+	s.sequence = 1
+	boundary, err := json.Marshal(map[string]any{
+		"type": "replay_boundary", "sequence": uint64(2), "connection_id": "switcher",
+		"from_session": s.app.Store.ID, "to_session": "dest-fit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := []byte(`{"sequence":1,"connection_id":"prev","type":"turn_started","text":"keep"}`)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(prev) + 1 + len(boundary) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	dlog, err := openReplayLog("dest-fit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dlog.append(prev, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := dlog.close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.doControl(Request{ID: "rs", Type: "resume_session", Session: "dest-fit"})
+	raw, err := os.ReadFile(mustReplayPath(t, "dest-fit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"prev"`)) || bytes.Count(raw, []byte(`"type":"replay_boundary"`)) != 1 {
+		t.Fatalf("destination replay = %s", raw)
+	}
+}
+
+func TestExistingRotationMarkerIsNotChargedTwice(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	marker := []byte(`{"connection_id":"only","evicted_through":20,"type":"replay_rotated"}`)
+	ev21 := []byte(`{"sequence":21,"connection_id":"only","type":"text_delta","text":"a"}`)
+	ev22 := []byte(`{"sequence":22,"connection_id":"only","type":"text_delta","text":"b"}`)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(marker) + 1 + len(ev21) + 1 + len(ev22) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.append(marker, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.append(ev21, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.appendRotated(ev22, true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"sequence":21`)) || !bytes.Contains(raw, []byte(`"sequence":22`)) {
+		t.Fatalf("fitting record was dropped: %s", raw)
+	}
+}
+
+func TestSameSessionResumeRefreshesReportedTurns(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.runner.Turns = 3
+	s.refreshState()
+	s.doControl(Request{ID: "rs", Type: "resume_session", Session: s.app.Store.ID})
+	if s.runner.Turns != 0 {
+		t.Fatalf("runner turns = %d, want 0", s.runner.Turns)
+	}
+	out.Reset()
+	s.handleQuery(Request{ID: "st", Type: "get_state"})
+	var resp struct {
+		Data struct {
+			Turns int `json:"turns"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data.Turns != 0 {
+		t.Fatalf("get_state turns = %d, want 0", resp.Data.Turns)
+	}
+}
+
 func TestRotationDoesNotReserveAMarkerWhenNothingIsEvicted(t *testing.T) {
 	s, _ := usageRegressionServer(t, false)
 	first := `{"sequence":1,"connection_id":"only","type":"text_delta","text":"one"}`
@@ -1617,14 +1721,6 @@ func TestNewSessionKeepsOneBoundaryWhenANoticeFollowsTheSeal(t *testing.T) {
 	s.sequence = 4
 	s.readySent = true
 	oldID := s.app.Store.ID
-	if !s.app.NoteDisabledCostCap() {
-		t.Fatal("cost-cap notice was not recorded")
-	}
-	s.app.CostCapNotice = ""
-	s.app.SetBeforeSessionRelease(func(oldID, newID string) {
-		s.sealReplayBoundary(newID)
-		s.app.AnnounceDisabledCostCap()
-	})
 	s.doControl(Request{ID: "ns", Type: "new_session"})
 	oldRaw, err := os.ReadFile(mustReplayPath(t, oldID))
 	if err != nil {

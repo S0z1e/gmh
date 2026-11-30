@@ -735,12 +735,6 @@ func (a *App) noteDisabledCostCap() bool {
 // announceDisabledCostCap emits the one-time notice when this session has
 // not shown it yet. Startup frontends print CostCapNotice themselves; later
 // model and session changes use the event so it is not repeated on polls.
-// AnnounceDisabledCostCap emits the one-time notice for the current session.
-func (a *App) AnnounceDisabledCostCap() { a.announceDisabledCostCap() }
-
-// NoteDisabledCostCap records the one-time notice when dollar caps are off.
-func (a *App) NoteDisabledCostCap() bool { return a.noteDisabledCostCap() }
-
 func (a *App) announceDisabledCostCap() {
 	if !a.noteDisabledCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
 		return

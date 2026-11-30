@@ -1164,13 +1164,15 @@ func (s *Server) replayStoreID() string {
 // release hook already did this when the switch succeeded; this covers a
 // switch whose hook was not installed and refreshes the reported session.
 func (s *Server) finishReplayHandoff(before string) {
+	storeID := s.replayStoreID()
 	s.writeMu.Lock()
-	pending := s.replayHandoff || s.replayLogID != s.replayStoreID()
+	pending := s.replayHandoff || (storeID != "" && s.replayLogID != storeID)
 	s.writeMu.Unlock()
-	if !pending && s.replayStoreID() == before {
-		return
+	if pending || storeID != before {
+		s.rebindReplayLog()
 	}
-	s.rebindReplayLog()
+	// Resume of the same session resets runner totals without rebinding.
+	// The reported state still has to match.
 	s.refreshState()
 }
 
@@ -2268,9 +2270,6 @@ func (s *Server) sealReplayBoundary(to string) {
 	}
 	s.queueBoundaryLocked(from, boundary)
 	s.sealedDestination = append([]byte(nil), boundary...)
-	if to != "" {
-		s.queueBoundaryLocked(to, boundary)
-	}
 	s.flushGapLocked(from, nil, false)
 	s.drainBoundariesLocked(from, false)
 	_ = s.replayLog.close()

@@ -546,6 +546,16 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 			allowance := int64(0)
 			if saw {
 				allowance = rotatedAllowance(keepConnection, oldest)
+				var have int64
+				for _, line := range kept {
+					if line.conn == keepConnection && line.typ == "replay_rotated" {
+						have += int64(len(line.data)) + 1
+					}
+				}
+				allowance -= have
+				if allowance < 0 {
+					allowance = 0
+				}
 			}
 			if keptBytes+incoming+allowance <= replayLogByteCap || len(kept) == 0 {
 				break
@@ -596,11 +606,30 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		}
 		if carried > oldest {
 			oldest = carried
-			saw = true
 		}
-		if saw && keptBytes+incoming+rotatedAllowance(keepConnection, oldest) > replayLogByteCap && len(kept) > 0 {
-			// The cursor grew after the last drop. Make room for the marker that
-			// records it, using the same order as the loop above.
+		// The file already has a marker for carried. Replacing it costs only the
+		// difference, and only after this pass actually dropped a line.
+		markerBytes := func(lines []keptLine) int64 {
+			var n int64
+			for _, line := range lines {
+				if line.conn == keepConnection && line.typ == "replay_rotated" {
+					n += int64(len(line.data)) + 1
+				}
+			}
+			return n
+		}
+		netAllowance := func(lines []keptLine, through uint64) int64 {
+			if !saw {
+				return 0
+			}
+			net := rotatedAllowance(keepConnection, through) - markerBytes(lines)
+			if net < 0 {
+				return 0
+			}
+			return net
+		}
+		for saw && len(kept) > 0 && keptBytes+incoming+netAllowance(kept, oldest) > replayLogByteCap {
+			droppedOne := false
 			for i, line := range kept {
 				if !droppable(line) {
 					continue
@@ -610,6 +639,25 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 				}
 				keptBytes -= int64(len(line.data)) + 1
 				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if droppedOne {
+				continue
+			}
+			for i, line := range kept {
+				if line.conn != keepConnection || line.typ == "replay_rotated" {
+					continue
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if !droppedOne {
 				break
 			}
 		}
