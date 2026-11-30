@@ -129,8 +129,16 @@
   with `budget_exceeded`. Both save an `incomplete` task outcome with the budget
   snapshot and send no extra grace call.
   Manual `/compact` uses the same turn token cap, dollar cap, and strict-metering
-  setting as a model turn, plus the session caps. It does not apply the turn's
-  wall-clock deadline. Negative, malformed, or overflowing provider usage is
+  setting as a model turn, plus the session caps, only when `turnBudget` is
+  omitted or sets none of those usage fields (duration, tool-call, and job
+  fields do not count). That omitted case is the default 2,000,000 turn and
+  10,000,000 session token caps. A policy that sets any usage field
+  (`maxTokens`, `maxSessionTokens`, `maxCostUSD`, `maxSessionCostUSD`, or
+  `strictMetering`) replaces the usage policy as a whole: each usage field it
+  omits is disabled, the same as an explicit zero, including a policy that sets
+  only `maxTokens` and therefore does not keep the default session token cap.
+  It does not apply the turn's wall-clock deadline, tool-call cap, or
+  concurrent-job cap. Negative, malformed, or overflowing provider usage is
   the same kind of gap as usage that was never reported. Non-strict mode counts
   it toward the 2-attempt bound; strict mode stops with `budget_unavailable`
   before another provider attempt. A damaged journal is a different failure and still

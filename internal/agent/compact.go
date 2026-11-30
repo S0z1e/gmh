@@ -471,16 +471,20 @@ func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Mess
 	return c.compactMessages(ctx, history, false)
 }
 
-// manualCompactionPolicy carries turn cost, token, and strict-metering limits
-// into /compact. Session caps already applied; omitting the turn-only fields
-// let a manual compaction spend past maxCostUSD and ignore strictMetering.
-// Duration stays disabled: compaction is one request, not a user turn.
+// manualCompactionPolicy is the budget for a manual /compact.
+// It keeps the turn token cap, dollar cap, and strict-metering setting, plus
+// both session caps. A nil policy, or a policy that only sets duration,
+// tool-call, or job fields, still gets the default token caps: those defaults
+// are what a model turn would use. An explicit zero stays disabled, and a
+// policy that sets only a dollar cap or strict metering does not invent the
+// default token caps the user left unset. Duration stays disabled: compaction
+// is one request, not a user turn.
 func manualCompactionPolicy(p *turnbudget.Policy) *turnbudget.Policy {
-	if p == nil || (p.MaxSessionTokens == nil && p.MaxSessionCostUSD == nil && p.MaxCostUSD == nil && p.MaxTokens == nil && p.StrictMetering == nil) {
-		return nil
-	}
 	var noDeadline int64
-	return &turnbudget.Policy{
+	if p == nil {
+		return &turnbudget.Policy{MaxDurationSeconds: &noDeadline}
+	}
+	policy := &turnbudget.Policy{
 		MaxDurationSeconds: &noDeadline,
 		MaxTokens:          p.MaxTokens,
 		MaxCostUSD:         p.MaxCostUSD,
@@ -488,6 +492,22 @@ func manualCompactionPolicy(p *turnbudget.Policy) *turnbudget.Policy {
 		MaxSessionCostUSD:  p.MaxSessionCostUSD,
 		StrictMetering:     p.StrictMetering,
 	}
+	// A policy that names no usage field is the same as a nil policy: the
+	// default turn and session token caps still apply. Naming a dollar cap
+	// or strict metering without a token field disables that token cap,
+	// because an omitted field would otherwise resolve to the default.
+	if p.MaxTokens == nil && p.MaxSessionTokens == nil && p.MaxCostUSD == nil && p.MaxSessionCostUSD == nil && p.StrictMetering == nil {
+		return policy
+	}
+	if p.MaxTokens == nil {
+		zero := int64(0)
+		policy.MaxTokens = &zero
+	}
+	if p.MaxSessionTokens == nil {
+		zero := int64(0)
+		policy.MaxSessionTokens = &zero
+	}
+	return policy
 }
 
 func (c *Config) compactMessages(ctx context.Context, msgs []llm.Message, keepTask bool) ([]llm.Message, llm.Usage, error) {
@@ -585,19 +605,27 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			}
 			c.recordAttempt("Compaction callback", 1, tr)
 		}
-		if c.Session != nil && (errors.As(err, &inputErr) || errors.As(err, &gateErr) || c.usageAttempts != before+1 || c.persistErr == nil) {
+		if c.Session != nil && (errors.As(err, &inputErr) || errors.As(err, &gateErr) || c.usageAttempts != before+1 || c.persistErr == nil || persistErrIsQuarantine(c.persistErr)) {
+			// A quarantined report is already in the journal. The wrapper marker
+			// still has to be cleared, or reopen treats it as an unmatched attempt.
 			// Actual observed streams have their own pending markers. On a failed
 			// synthetic record retain this wrapper as evidence of the missing attempt.
 			// A pre-dispatch gate failure never left, so clear the wrapper instead.
 			if completeErr := c.Session.CompleteUsageScope(callbackID); completeErr != nil {
 				completeErr = fmt.Errorf("complete compaction scope: %w", completeErr)
-				c.notePersistErr(completeErr)
+				// A quarantine must not keep this latched. The marker is still
+				// there, so the storage error is what the caller has to see.
+				c.noteStorageErr(completeErr)
 				if err != nil {
 					err = errors.Join(err, completeErr)
 				}
 			}
 		}
-		if budgetErr := c.budgetError(); budgetErr != nil {
+		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) && usageGateFrom(c.persistErr) == nil {
+			// The callback records its own attempt. A journal failure there is
+			// the result, even when the tracker also stopped on the missing report.
+			err = c.persistErr
+		} else if budgetErr := c.budgetError(); budgetErr != nil {
 			if gate := usageGateFrom(err); gate != nil {
 				err = errors.Join(err, budgetErr)
 			} else if gate := usageGateFrom(c.persistErr); gate != nil {
@@ -605,8 +633,6 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			} else {
 				err = budgetErr
 			}
-		} else if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
-			err = c.persistErr
 		} else if c.persistErr != nil && err == nil {
 			err = c.persistErr
 		}
