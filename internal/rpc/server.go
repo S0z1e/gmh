@@ -259,6 +259,7 @@ func (s *Server) run() error {
 	}
 	applyApprovalTimeout(s)
 	s.connectionID = rand.Text()
+	s.boundReplayID = s.app.Store.ID
 	if log, err := openReplayLog(s.app.Store.ID); err != nil {
 		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
 		s.replayHealth = replayHealthFailed
@@ -270,6 +271,7 @@ func (s *Server) run() error {
 	}
 	defer func() {
 		s.writeMu.Lock()
+		s.recoverQueuedLogsLocked()
 		if s.replayLog != nil {
 			_ = s.replayLog.close()
 			s.replayLog = nil
@@ -333,9 +335,20 @@ func (s *Server) run() error {
 	return errors.Join(closeErr, outputErr, inputErr)
 }
 
+type replayOmission struct {
+	seq  uint64
+	conn string
+}
+
 type replayGap struct {
 	payload []byte
-	seqs    []uint64
+	items   []replayOmission
+}
+
+type replayPendingView struct {
+	sessionFailed bool
+	connSeen      bool
+	seqs          []uint64
 }
 
 func (s *Server) startReplay(req Request) {
@@ -858,6 +871,7 @@ func (s *Server) handleReplay(req Request) {
 		sessionID = liveSession
 	}
 	history, evicted, skipped, capAt, durable, replayLog, err := s.replaySourcePrepareLocked(sessionID, connectionID, liveSession)
+	pending := s.pendingViewLocked(sessionID, connectionID)
 	liveSequence := s.sequence
 	outputOpen := s.outputOpen()
 	s.writeMu.Unlock()
@@ -868,23 +882,28 @@ func (s *Server) handleReplay(req Request) {
 		var fileHealth string
 		history, evicted, capAt, skipped, fileHealth, err = loadReplayLogChecked(sessionID, connectionID)
 		pendingApprovals = []string{}
+		if errors.Is(err, errReplayLogUnknown) && pending.connSeen {
+			err = nil
+			history = nil
+			evicted = 0
+			capAt = 0
+			skipped = nil
+			fileHealth = replayHealthFailed
+		}
 		if fileHealth != "" && replayLog == "" {
 			replayLog = fileHealth
 		}
-		s.writeMu.Lock()
-		if g := s.replayGaps[sessionID]; g != nil {
+		if pending.sessionFailed {
 			replayLog = replayHealthFailed
-			for _, seq := range g.seqs {
+		}
+		for _, seq := range pending.seqs {
+			if !slices.Contains(skipped, seq) {
 				skipped = append(skipped, seq)
-				if seq > evicted {
-					evicted = seq
-				}
+			}
+			if seq > evicted {
+				evicted = seq
 			}
 		}
-		if len(s.pendingBoundaries[sessionID]) > 0 {
-			replayLog = replayHealthFailed
-		}
-		s.writeMu.Unlock()
 	}
 	if err != nil {
 		s.respond(req, nil, err)
@@ -957,6 +976,76 @@ func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64
 		health = replayHealthCapped
 	}
 	return events, evicted, capAt, oversized, health, nil
+}
+
+func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
+	var view replayPendingView
+	if g := s.replayGaps[sessionID]; g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
+		view.sessionFailed = true
+		for _, item := range g.items {
+			if item.conn == conn {
+				view.connSeen = true
+				if item.seq > 0 {
+					view.seqs = append(view.seqs, item.seq)
+				}
+			}
+		}
+	}
+	for _, boundary := range s.pendingBoundaries[sessionID] {
+		view.sessionFailed = true
+		var head struct {
+			ConnectionID string `json:"connection_id"`
+		}
+		if json.Unmarshal(boundary, &head) == nil && head.ConnectionID == conn {
+			view.connSeen = true
+		}
+	}
+	return view
+}
+
+func (s *Server) recoverQueuedLogsLocked() {
+	ids := map[string]bool{}
+	for id, queued := range s.pendingBoundaries {
+		if len(queued) > 0 {
+			ids[id] = true
+		}
+	}
+	for id, g := range s.replayGaps {
+		if g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
+			ids[id] = true
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	savedLog, savedID, savedHealth := s.replayLog, s.replayLogID, s.replayHealth
+	for id := range ids {
+		var log *replayLog
+		closeAfter := false
+		if id == savedID && savedLog != nil {
+			log = savedLog
+		} else {
+			var err error
+			log, err = openReplayLog(id)
+			if err != nil {
+				continue
+			}
+			closeAfter = true
+		}
+		s.replayLog = log
+		s.replayLogID = id
+		s.drainBoundariesLocked(id)
+		s.flushGapLocked(id, nil)
+		if closeAfter {
+			_ = log.close()
+		}
+	}
+	s.replayLog = savedLog
+	s.replayLogID = savedID
+	s.replayHealth = savedHealth
+	if savedLog != nil && savedID != "" {
+		s.noteOpenHealthLocked()
+	}
 }
 
 func capCovers(after, capAt uint64) bool {
@@ -1982,6 +2071,10 @@ func (s *Server) rebindReplayLog() {
 				delete(s.replayGaps, oldID)
 			}
 		}
+		if len(s.pendingBoundaries[oldID]) > 0 && oldID != "" && oldID != id {
+			s.pendingBoundaries[id] = append(s.pendingBoundaries[id], s.pendingBoundaries[oldID]...)
+			delete(s.pendingBoundaries, oldID)
+		}
 		from = ""
 	}
 	s.sequence++
@@ -2029,6 +2122,7 @@ func (s *Server) rebindReplayLog() {
 	s.boundReplayID = id
 	s.drainBoundariesLocked(id)
 	s.noteOpenHealthLocked()
+	s.recoverQueuedLogsLocked()
 	s.flushReplayHoldLocked()
 }
 
@@ -2474,15 +2568,22 @@ func (s *Server) noteOmittedForLocked(id string, data []byte) {
 		g.payload = append([]byte(nil), data...)
 	}
 	seq := replayLineSequence(data, 0)
+	conn := s.connectionID
+	var head struct {
+		ConnectionID string `json:"connection_id"`
+	}
+	if json.Unmarshal(data, &head) == nil && head.ConnectionID != "" {
+		conn = head.ConnectionID
+	}
 	if seq == 0 {
 		return
 	}
-	for _, have := range g.seqs {
-		if have == seq {
+	for _, have := range g.items {
+		if have.seq == seq && have.conn == conn {
 			return
 		}
 	}
-	g.seqs = append(g.seqs, seq)
+	g.items = append(g.items, replayOmission{seq: seq, conn: conn})
 }
 
 func (s *Server) flushGapLocked(id string, next []byte) bool {
@@ -2500,15 +2601,19 @@ func (s *Server) flushGapLocked(id string, next []byte) bool {
 	if json.Unmarshal(g.payload, &head) == nil && head.ConnectionID != "" {
 		conn = head.ConnectionID
 	}
-	seqs := append([]uint64(nil), g.seqs...)
+	seqs := g.items
 	if len(seqs) == 0 {
 		if seq := replayLineSequence(g.payload, 0); seq > 0 {
-			seqs = []uint64{seq}
+			seqs = []replayOmission{{seq: seq, conn: conn}}
 		}
 	}
-	for _, seq := range seqs {
+	for _, item := range seqs {
+		who := item.conn
+		if who == "" {
+			who = conn
+		}
 		marker, err := json.Marshal(map[string]any{
-			"type": "replay_omitted", "sequence": seq, "connection_id": conn,
+			"type": "replay_omitted", "sequence": item.seq, "connection_id": who,
 		})
 		if err != nil {
 			return false
@@ -2603,6 +2708,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 		delete(s.replayGaps, s.replayLogID)
 	}
 	s.noteOpenHealthLocked()
+	s.recoverQueuedLogsLocked()
 }
 
 func (s *Server) noteReplayWriteErrorLocked(err error) {
