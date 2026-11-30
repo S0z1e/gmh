@@ -68,6 +68,31 @@ func persistErrIsQuarantine(err error) bool {
 	return isQuarantinedProviderUsage(err) || strings.Contains(text, session.ErrInvalidProviderUsage.Error()) || strings.Contains(text, "invalid or overflowing provider usage") || strings.Contains(text, "invalid provider usage counters")
 }
 
+// usageGateError is a persistence failure before any provider request.
+// Summarize returns it so a compaction callback does not invent usage.
+type usageGateError struct{ error }
+
+func (e *usageGateError) Unwrap() error { return e.error }
+
+func (c *Config) notePersistErr(err error) {
+	if err == nil {
+		return
+	}
+	if c.persistErr == nil {
+		c.persistErr = err
+		return
+	}
+	c.persistErr = errors.Join(c.persistErr, err)
+}
+
+func usageGateFrom(err error) *usageGateError {
+	var gate *usageGateError
+	if errors.As(err, &gate) {
+		return gate
+	}
+	return nil
+}
+
 // Preserve a valid measured subtotal if provider counters exceed the range of
 // a turn aggregate. The ledger separately records the attempt's coverage gap.
 func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
@@ -105,18 +130,28 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 			return nil
 		}
 		if err := c.Session.BeginUsageAttempt(trace.ID); err != nil {
-			c.persistErr = fmt.Errorf("save pending provider usage attempt: %w", err)
+			// Typed so Summarize can tell a pre-dispatch gate failure from a
+			// callback that ran and simply reported no usage.
+			c.persistErr = &usageGateError{fmt.Errorf("save pending provider usage attempt: %w", err)}
 			return c.persistErr
 		}
 		return nil
 	})
 	// A gate failure happens before HTTP. Record that explicitly so the marker
 	// can later be reconciled as not-dispatched instead of unknown usage.
+	// Suppression still drops the attempt before the completed-attempt observer.
+	// A failure before the marker exists leaves no note: there is nothing to reconcile.
 	requestCtx = llm.WithRequestAbort(requestCtx, func(id string) {
 		if c.Session == nil || id == "" {
 			return
 		}
-		_ = c.Session.MarkUsageNotDispatched(id)
+		var marker *session.ErrPendingUsageMarker
+		if c.persistErr != nil && !errors.As(c.persistErr, &marker) {
+			return
+		}
+		if err := c.Session.MarkUsageNotDispatched(id); err != nil {
+			c.notePersistErr(fmt.Errorf("record not-dispatched provider usage: %w", err))
+		}
 	})
 	return requestCtx
 }
