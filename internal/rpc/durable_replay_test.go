@@ -1646,6 +1646,48 @@ func TestExistingRotationMarkerIsNotChargedTwice(t *testing.T) {
 	}
 }
 
+func TestOneEvictionLeavesTheNextFittingEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	marker, err := replayRotatedMarker("only", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := replayRotatedMarker("only", 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := func(seq int) []byte {
+		return []byte(fmt.Sprintf(`{"sequence":%d,"connection_id":"only","type":"text_delta","text":"x"}`, seq))
+	}
+	ev21, ev22, ev23 := line(21), line(22), line(23)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(replaced) + 1 + len(ev22) + 1 + len(ev23) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	for _, row := range [][]byte{marker, ev21, ev22} {
+		if err := log.append(row, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.appendRotated(ev23, true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"evicted_through":21`)) || !bytes.Contains(raw, []byte(`"sequence":22`)) || !bytes.Contains(raw, []byte(`"sequence":23`)) {
+		t.Fatalf("one eviction did not leave the fitting window: %s", raw)
+	}
+	if bytes.Contains(raw, []byte(`"sequence":21`)) || bytes.Contains(raw, []byte(`"evicted_through":22`)) {
+		t.Fatalf("rotation dropped a record that still fit: %s", raw)
+	}
+}
+
 func TestSameSessionResumeRefreshesReportedTurns(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	s.runner.Turns = 3

@@ -509,6 +509,25 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	}
 	var kept []keptLine
 	var keptBytes int64
+	// rotationSlack is the extra bytes a replacement replay_rotated line needs.
+	// An existing marker is counted once, and nothing is reserved until a line
+	// of this connection has actually been dropped.
+	rotationSlack := func(through uint64, replacing bool) int64 {
+		if !replacing {
+			return 0
+		}
+		var have int64
+		for _, line := range kept {
+			if line.conn == keepConnection && line.typ == "replay_rotated" {
+				have += int64(len(line.data)) + 1
+			}
+		}
+		net := replayRotatedLineBytes(keepConnection, through) - have
+		if net < 0 {
+			return 0
+		}
+		return net
+	}
 	reader = bufio.NewReaderSize(l.file, 64*1024)
 	for {
 		line, _, isTorn, tooLong, err := readReplayLine(reader)
@@ -543,21 +562,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
 		}
 		for {
-			allowance := int64(0)
-			if saw {
-				allowance = rotatedAllowance(keepConnection, oldest)
-				var have int64
-				for _, line := range kept {
-					if line.conn == keepConnection && line.typ == "replay_rotated" {
-						have += int64(len(line.data)) + 1
-					}
-				}
-				allowance -= have
-				if allowance < 0 {
-					allowance = 0
-				}
-			}
-			if keptBytes+incoming+allowance <= replayLogByteCap || len(kept) == 0 {
+			if keptBytes+incoming+rotationSlack(oldest, saw) <= replayLogByteCap || len(kept) == 0 {
 				break
 			}
 			droppedOne := false
@@ -607,28 +612,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		if carried > oldest {
 			oldest = carried
 		}
-		// The file already has a marker for carried. Replacing it costs only the
-		// difference, and only after this pass actually dropped a line.
-		markerBytes := func(lines []keptLine) int64 {
-			var n int64
-			for _, line := range lines {
-				if line.conn == keepConnection && line.typ == "replay_rotated" {
-					n += int64(len(line.data)) + 1
-				}
-			}
-			return n
-		}
-		netAllowance := func(lines []keptLine, through uint64) int64 {
-			if !saw {
-				return 0
-			}
-			net := rotatedAllowance(keepConnection, through) - markerBytes(lines)
-			if net < 0 {
-				return 0
-			}
-			return net
-		}
-		for saw && len(kept) > 0 && keptBytes+incoming+netAllowance(kept, oldest) > replayLogByteCap {
+		for saw && len(kept) > 0 && keptBytes+incoming+rotationSlack(oldest, true) > replayLogByteCap {
 			droppedOne := false
 			for i, line := range kept {
 				if !droppable(line) {
@@ -671,9 +655,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 				filtered = append(filtered, line)
 			}
 			kept = filtered
-			marker, mErr := json.Marshal(map[string]any{
-				"type": "replay_rotated", "connection_id": keepConnection, "evicted_through": oldest,
-			})
+			marker, mErr := replayRotatedMarker(keepConnection, oldest)
 			if mErr != nil {
 				return mErr
 			}
@@ -711,22 +693,18 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	return nil
 }
 
-// rotatedAllowance is the replay_rotated line that this pass will publish,
-// including one extra digit in case dropping the next line grows the cursor.
-func rotatedAllowance(conn string, through uint64) int64 {
-	n := 1
-	for probe := through; probe >= 10; probe /= 10 {
-		n++
-	}
-	n++
-	marker, err := json.Marshal(map[string]any{
-		"type": "replay_rotated", "connection_id": conn, "evicted_through": uint64(1),
+func replayRotatedMarker(conn string, through uint64) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"type": "replay_rotated", "connection_id": conn, "evicted_through": through,
 	})
+}
+
+func replayRotatedLineBytes(conn string, through uint64) int64 {
+	marker, err := replayRotatedMarker(conn, through)
 	if err != nil {
 		return 96
 	}
-	// The placeholder value is one digit. Replace that with the cursor width.
-	return int64(len(marker)-1+n) + 1
+	return int64(len(marker)) + 1
 }
 
 func syncReplayDirectory(path string) error {
