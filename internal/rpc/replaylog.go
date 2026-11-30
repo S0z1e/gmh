@@ -9,18 +9,33 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"time"
 
 	"minimalharness/internal/session"
 )
 
-// replayLog appends encoded events for one RPC connection so a later process
+// replayLog appends encoded events for one RPC session so a later process
 // can resume from after_sequence. The file lives next to the session transcript.
+// Past the per-session byte bound the oldest connections are dropped so the
+// latest ones stay replayable after a restart.
 type replayLog struct {
-	path  string
-	file  *os.File
-	bytes int64
-	full  bool
+	path       string
+	file       *os.File
+	bytes      int64
+	health     string // ok, capped, or failed
+	failWrites int    // tests: the next N appends fail before touching the file
+	// rotated is set after an atomic rename. The open handle still refers to
+	// the previous inode, so the next append must reopen the published path.
+	rotated bool
 }
+
+const (
+	replayHealthOK     = "ok"
+	replayHealthCapped = "capped"
+	replayHealthFailed = "failed"
+)
 
 func replayLogPath(sessionID string) (string, error) {
 	if err := session.ValidateSessionID(sessionID); err != nil {
@@ -34,56 +49,55 @@ const maxReplayLogBytes int64 = 64 << 20
 // Tests lower this. Production stays at 64 MiB.
 var replayLogByteCap = maxReplayLogBytes
 
-func openReplayFile(sessionID string, flags int) (*os.File, func(), error) {
+// replayLogRetention is how long an unreferenced replay file survives
+// prune_artifacts. Tests shorten it.
+var replayLogRetention = 7 * 24 * time.Hour
+
+func openReplayFile(sessionID string, flags int) (*os.File, error) {
 	if err := session.ValidateSessionID(sessionID); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	parent, err := os.OpenRoot(session.Dir())
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer parent.Close()
 	observed, err := parent.Lstat("rpc-replay")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if observed.Mode()&os.ModeSymlink != 0 || !observed.IsDir() {
-		return nil, nil, fmt.Errorf("rpc replay directory must not be an alias")
+		return nil, fmt.Errorf("rpc replay directory must not be an alias")
 	}
 	dir, err := parent.OpenRoot("rpc-replay")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer dir.Close()
 	opened, err := dir.Stat(".")
 	if err != nil || !os.SameFile(observed, opened) {
-		return nil, nil, fmt.Errorf("rpc replay directory changed while opening")
+		return nil, fmt.Errorf("rpc replay directory changed while opening")
 	}
 	name := sessionID + ".jsonl"
 	f, err := dir.OpenFile(name, flags, 0600)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	named, nameErr := dir.Lstat(name)
 	actual, statErr := f.Stat()
 	if statErr != nil || nameErr != nil || named.Mode()&os.ModeSymlink != 0 || !named.Mode().IsRegular() || !os.SameFile(actual, named) {
 		f.Close()
-		return nil, nil, fmt.Errorf("rpc replay log must be a regular, unaliased file")
+		return nil, fmt.Errorf("rpc replay log must be a regular, unaliased file")
 	}
 	if err := f.Chmod(0600); err != nil {
 		f.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	if err := checkReplayLinks(f); err != nil {
 		f.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	unlock, err := lockReplay(f)
-	if err != nil {
-		f.Close()
-		return nil, nil, err
-	}
-	return f, unlock, nil
+	return f, nil
 }
 
 func replayDirectory() (string, error) {
@@ -122,6 +136,16 @@ func ensureReplayDirectory() (string, error) {
 }
 
 func openReplayLog(sessionID string) (*replayLog, error) {
+	return openReplayLogFlags(sessionID, os.O_CREATE|os.O_RDWR)
+}
+
+// openReplayLogExisting refuses to create the file. Recovery uses it so a
+// rename or delete that lands before the open cannot be undone by O_CREATE.
+func openReplayLogExisting(sessionID string) (*replayLog, error) {
+	return openReplayLogFlags(sessionID, os.O_RDWR)
+}
+
+func openReplayLogFlags(sessionID string, flags int) (*replayLog, error) {
 	path, err := replayLogPath(sessionID)
 	if err != nil {
 		return nil, err
@@ -129,138 +153,572 @@ func openReplayLog(sessionID string) (*replayLog, error) {
 	if _, err := ensureReplayDirectory(); err != nil {
 		return nil, err
 	}
-	f, unlock, err := openReplayFile(sessionID, os.O_CREATE|os.O_RDWR|os.O_APPEND)
+	f, err := openReplayFile(sessionID, flags)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
-		unlock()
 		f.Close()
 		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		unlock()
 		f.Close()
 		return nil, err
 	}
 	size := info.Size()
-	if size > 0 {
-		if _, err := f.Seek(-1, io.SeekEnd); err != nil {
-			unlock()
-			f.Close()
-			return nil, err
-		}
-		var last [1]byte
-		if _, err := io.ReadFull(f, last[:]); err != nil {
-			unlock()
-			f.Close()
-			return nil, err
-		}
-		if last[0] != '\n' {
-			if _, err := f.Write([]byte{'\n'}); err != nil {
-				unlock()
-				f.Close()
-				return nil, err
-			}
-			size++
-		}
-	}
-	unlock()
-	return &replayLog{path: path, file: f, bytes: size, full: replayFileFull(f, size)}, nil
+	// A crash mid-write leaves a torn tail. Leave it torn: the reader ignores a
+	// final line without LF. Terminating it here would turn garbage into a
+	// complete line that cannot be attributed to a connection.
+	return &replayLog{path: path, file: f, bytes: size, health: replayHealthOK}, nil
 }
 
-func replayFileFull(f *os.File, size int64) bool {
-	if size >= replayLogByteCap-256 || tailReplayCapped(f) {
-		return true
-	}
-	return false
-}
-
-func tailReplayCapped(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil || info.Size() == 0 {
-		return false
-	}
-	n := info.Size()
-	if n > 512 {
-		n = 512
-	}
-	buf := make([]byte, n)
-	if _, err := f.ReadAt(buf, info.Size()-n); err != nil {
-		return false
-	}
-	line := buf
-	if i := bytes.LastIndex(buf, []byte("\n")); i >= 0 && i < len(buf)-1 {
-		line = buf[i+1:]
-	} else if i == len(buf)-1 {
-		buf = bytes.TrimRight(buf, "\n")
-		if j := bytes.LastIndex(buf, []byte("\n")); j >= 0 {
-			line = buf[j+1:]
-		} else {
-			line = buf
+func (l *replayLog) status() string {
+	if l == nil || l.file == nil {
+		if l != nil && l.health == replayHealthFailed {
+			return replayHealthFailed
 		}
+		return replayHealthFailed
 	}
-	var head struct {
-		Type string `json:"type"`
+	if l.health == "" {
+		return replayHealthOK
 	}
-	return json.Unmarshal(bytes.TrimSpace(line), &head) == nil && head.Type == "replay_capped"
+	return l.health
 }
 
 func (l *replayLog) append(data []byte, syncWrite bool) error {
-	return l.appendLimited(data, syncWrite, false)
+	return l.appendLine(data, syncWrite, false)
 }
 
-func (l *replayLog) appendCap(data []byte) error {
-	if l == nil || l.file == nil {
-		return errors.New("replay log is closed")
-	}
-	if l.full {
-		return errReplayLogFull
-	}
-	err := l.appendLimited(data, true, true)
-	if err == nil || errors.Is(err, errReplayLogFull) {
-		l.full = true
-	}
-	return err
+// appendRotated writes data, dropping the oldest connections when the
+// per-session bound would be exceeded. The latest connection is never dropped
+// to make room for itself.
+func (l *replayLog) appendRotated(data []byte, syncWrite bool, keepConnection string) error {
+	return l.appendLine(data, syncWrite, true, keepConnection)
 }
 
-func (l *replayLog) appendLimited(data []byte, syncWrite, capMarker bool) error {
-	if l == nil || l.file == nil {
+// appendPreserving appends data without rotating another connection out of the
+// file. A recovery write belongs to an older process, so the newest connection
+// already stored stays readable even when the line itself does not fit.
+func (l *replayLog) appendPreserving(data []byte, syncWrite bool) error {
+	return l.appendLine(data, syncWrite, false)
+}
+
+func lockSidecar(sessionID string) (func(), error) {
+	dir, err := replayDirectory()
+	if err != nil {
+		return nil, err
+	}
+	lockPath := filepath.Join(dir, "."+sessionID+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockReplay(f)
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		f.Close()
+	}, nil
+}
+
+func (l *replayLog) ensureCurrentLocked() error {
+	if l.file == nil {
 		return errors.New("replay log is closed")
 	}
-	if l.full {
-		return errReplayLogFull
+	info, err := l.file.Stat()
+	if err != nil {
+		return err
+	}
+	named, err := os.Stat(l.path)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(info, named) {
+		l.bytes = named.Size()
+		return nil
+	}
+	return l.reopenPublishedLocked()
+}
+
+func (l *replayLog) appendLine(data []byte, syncWrite, rotate bool, keep ...string) error {
+	if l != nil && l.failWrites > 0 {
+		l.failWrites--
+		return errors.New("replay log write failed")
+	}
+	if l == nil || l.file == nil {
+		return errors.New("replay log is closed")
 	}
 	line := append(append([]byte(nil), data...), '\n')
-	limit := replayLogByteCap - 256
-	if capMarker {
-		limit = replayLogByteCap
-	}
-	unlock, err := lockReplay(l.file)
+	// The lock lives on a sidecar, not the log inode, so a rename does not
+	// leave another writer appending to the replaced file.
+	unlock, err := lockSidecar(strings.TrimSuffix(filepath.Base(l.path), ".jsonl"))
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := l.ensureCurrentLocked(); err != nil {
+		return err
+	}
 	info, err := l.file.Stat()
 	if err != nil {
 		return err
 	}
 	l.bytes = info.Size()
+	limit := replayLogByteCap
+	if rotate && (l.rotated || l.bytes+int64(len(line))+256 > limit) {
+		if l.rotated {
+			if err := l.reopenPublishedLocked(); err != nil {
+				return err
+			}
+			info, err = l.file.Stat()
+			if err != nil {
+				return err
+			}
+			l.bytes = info.Size()
+			if l.bytes+int64(len(line)) <= limit {
+				return l.writeLineLocked(line, syncWrite)
+			}
+		}
+		keepID := ""
+		if len(keep) > 0 {
+			keepID = keep[0]
+		}
+		if err := l.rotateLocked(int64(len(line)), keepID); err != nil {
+			return err
+		}
+		if l.rotated {
+			if err := l.reopenPublishedLocked(); err != nil {
+				return err
+			}
+		}
+		info, err = l.file.Stat()
+		if err != nil {
+			return err
+		}
+		l.bytes = info.Size()
+	}
 	if l.bytes+int64(len(line)) > limit {
+		// One event can be larger than the free space even after the oldest
+		// connections are gone. That event is not stored. Later events that do
+		// fit are still written, so the log is not sealed.
 		return errReplayLogFull
+	}
+	return l.writeLineLocked(line, syncWrite)
+}
+
+func (l *replayLog) writeLineLocked(line []byte, syncWrite bool) error {
+	// A torn tail is not a record. Truncate back to the last complete line
+	// before extending, or the next event is spliced onto the garbage and
+	// neither line can be parsed.
+	if l.bytes > 0 {
+		var last [1]byte
+		if _, err := l.file.ReadAt(last[:], l.bytes-1); err != nil {
+			return err
+		}
+		if last[0] != '\n' {
+			var back int64 = 1
+			chunk := make([]byte, 1)
+			for back < l.bytes && back < int64(maxOutputFrameBytes) {
+				if _, err := l.file.ReadAt(chunk, l.bytes-1-back); err != nil {
+					return err
+				}
+				if chunk[0] == '\n' {
+					break
+				}
+				back++
+			}
+			cut := l.bytes - back
+			if chunk[0] != '\n' {
+				cut = 0
+			}
+			if err := l.file.Truncate(cut); err != nil {
+				return err
+			}
+			l.bytes = cut
+		}
+	}
+	// Stat, not SeekEnd: a torn tail makes the logical offset shorter than the
+	// file, and seeking there would splice the next event onto the garbage.
+	if _, err := l.file.Seek(l.bytes, io.SeekStart); err != nil {
+		return err
+	}
+	if already, err := l.tailMatchesLocked(line); err != nil {
+		return err
+	} else if already {
+		if !syncWrite {
+			return nil
+		}
+		return l.file.Sync()
 	}
 	if _, err := l.file.Write(line); err != nil {
 		return err
 	}
 	l.bytes += int64(len(line))
+	if l.health == "" {
+		l.health = replayHealthOK
+	}
 	if !syncWrite {
 		return nil
 	}
 	return l.file.Sync()
 }
 
+func (l *replayLog) tailMatchesLocked(line []byte) (bool, error) {
+	if int64(len(line)) > l.bytes {
+		return false, nil
+	}
+	buf := make([]byte, len(line))
+	if _, err := l.file.ReadAt(buf, l.bytes-int64(len(line))); err != nil {
+		return false, err
+	}
+	return bytes.Equal(buf, line), nil
+}
+
+func (l *replayLog) reopenPublishedLocked() error {
+	sessionID := strings.TrimSuffix(filepath.Base(l.path), ".jsonl")
+	old := l.file
+	next, err := openReplayFile(sessionID, os.O_RDWR)
+	if err != nil {
+		return err
+	}
+	l.file = next
+	l.rotated = false
+	l.bytes = 0
+	if info, err := next.Stat(); err == nil {
+		l.bytes = info.Size()
+	}
+	if old != nil && old != next {
+		_ = old.Close()
+	}
+	return nil
+}
+
+// rotateLocked rewrites the file without the oldest connections until the
+// incoming line fits, or until only the connection being written remains.
+// The file lock is already held. The replacement is synced and then swapped
+// into the directory name before the previous inode is discarded.
+type replayHead struct {
+	Sequence       uint64 `json:"sequence"`
+	EvictedThrough uint64 `json:"evicted_through"`
+	ConnectionID   string `json:"connection_id"`
+	Type           string `json:"type"`
+}
+
+func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
+	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	reader := bufio.NewReaderSize(l.file, 64*1024)
+	type connSpan struct {
+		id    string
+		order int
+		bytes int64
+	}
+	spans := map[string]*connSpan{}
+	var next int
+	var torn bool
+	for {
+		line, _, isTorn, tooLong, err := readReplayLine(reader)
+		if isTorn {
+			torn = true
+			break
+		}
+		if tooLong {
+			continue
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		n := int64(len(line)) + 1
+		if len(line) == 0 {
+			continue
+		}
+		var head replayHead
+		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" {
+			// The copy drops a line with no connection. Leave it out of the
+			// bytes that still have to fit.
+			continue
+		}
+		span, ok := spans[head.ConnectionID]
+		if !ok {
+			next++
+			span = &connSpan{id: head.ConnectionID, order: next}
+			spans[head.ConnectionID] = span
+		}
+		span.bytes += n
+	}
+	if torn {
+		// The torn tail is not a stored event. Dropping it is safe and keeps
+		// the next append from sitting after garbage.
+	}
+	dropped := map[string]bool{}
+	var attributable int64
+	for _, span := range spans {
+		attributable += span.bytes
+	}
+	// remaining is what the copy will keep before it drops connections.
+	// Lines with no connection id are not in that total, and the copy drops
+	// them, so they must not be subtracted again.
+	remaining := attributable
+	ordered := make([]*connSpan, 0, len(spans))
+	for _, span := range spans {
+		ordered = append(ordered, span)
+	}
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].order < ordered[j].order })
+	for _, span := range ordered {
+		if remaining+incoming <= replayLogByteCap {
+			break
+		}
+		if span.id == keepConnection {
+			continue
+		}
+		dropped[span.id] = true
+		remaining -= span.bytes
+	}
+	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(l.path), ".replay-rotate-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		return err
+	}
+	type keptLine struct {
+		conn    string
+		seq     uint64
+		through uint64
+		typ     string
+		data    []byte
+	}
+	var kept []keptLine
+	var keptBytes int64
+	// rotationSlack is the extra bytes a replacement replay_rotated line needs.
+	// An existing marker is counted once, and nothing is reserved until a line
+	// of this connection has actually been dropped.
+	rotationSlack := func(through uint64, replacing bool) int64 {
+		if !replacing {
+			return 0
+		}
+		var have int64
+		for _, line := range kept {
+			if line.conn == keepConnection && line.typ == "replay_rotated" {
+				have += int64(len(line.data)) + 1
+			}
+		}
+		net := replayRotatedLineBytes(keepConnection, through) - have
+		if net < 0 {
+			return 0
+		}
+		return net
+	}
+	reader = bufio.NewReaderSize(l.file, 64*1024)
+	for {
+		line, _, isTorn, tooLong, err := readReplayLine(reader)
+		if isTorn {
+			break
+		}
+		if tooLong {
+			continue
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if len(line) == 0 {
+			continue
+		}
+		var head replayHead
+		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" || dropped[head.ConnectionID] {
+			continue
+		}
+		copied := append([]byte(nil), line...)
+		kept = append(kept, keptLine{conn: head.ConnectionID, seq: head.Sequence, data: copied, typ: head.Type, through: head.EvictedThrough})
+		keptBytes += int64(len(copied)) + 1
+	}
+	if keepConnection != "" {
+		var oldest uint64
+		var carried uint64
+		var saw bool
+		droppable := func(line keptLine) bool {
+			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
+		}
+		for {
+			if keptBytes+incoming+rotationSlack(oldest, saw) <= replayLogByteCap || len(kept) == 0 {
+				break
+			}
+			droppedOne := false
+			for i, line := range kept {
+				if !droppable(line) {
+					continue
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+					saw = true
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if droppedOne {
+				continue
+			}
+			// Non-critical lines are gone. Drop the oldest critical line of this
+			// connection so the newest critical event still fits.
+			for i, line := range kept {
+				if line.conn != keepConnection || line.typ == "replay_rotated" {
+					continue
+				}
+				if line.through > carried {
+					carried = line.through
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+					saw = true
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if !droppedOne {
+				break
+			}
+		}
+		for _, line := range kept {
+			if line.conn == keepConnection && line.through > carried {
+				carried = line.through
+			}
+		}
+		if carried > oldest {
+			oldest = carried
+		}
+		for saw && len(kept) > 0 && keptBytes+incoming+rotationSlack(oldest, true) > replayLogByteCap {
+			droppedOne := false
+			for i, line := range kept {
+				if !droppable(line) {
+					continue
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if droppedOne {
+				continue
+			}
+			for i, line := range kept {
+				if line.conn != keepConnection || line.typ == "replay_rotated" {
+					continue
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				droppedOne = true
+				break
+			}
+			if !droppedOne {
+				break
+			}
+		}
+		if saw {
+			filtered := kept[:0]
+			for _, line := range kept {
+				if line.conn == keepConnection && line.typ == "replay_rotated" {
+					keptBytes -= int64(len(line.data)) + 1
+					continue
+				}
+				filtered = append(filtered, line)
+			}
+			kept = filtered
+			marker, mErr := replayRotatedMarker(keepConnection, oldest)
+			if mErr != nil {
+				return mErr
+			}
+			kept = append([]keptLine{{conn: keepConnection, data: marker, typ: "replay_rotated", through: oldest}}, kept...)
+			keptBytes += int64(len(marker)) + 1
+		}
+	}
+	var written int64
+	for _, line := range kept {
+		if _, err := tmp.Write(append(line.data, '\n')); err != nil {
+			return err
+		}
+		written += int64(len(line.data)) + 1
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	// The replacement is already synced. Swap the directory entry before
+	// touching the live inode, so a crash or a failed copy cannot erase the
+	// previous generation. The exclusive lock stays on this handle until the
+	// caller reopens the published file.
+	if err := publishReplayFile(tmpName, l.path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := syncReplayDirectory(filepath.Dir(l.path)); err != nil {
+		return err
+	}
+	l.rotated = true
+	l.bytes = written
+	return nil
+}
+
+func replayRotatedMarker(conn string, through uint64) ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"type": "replay_rotated", "connection_id": conn, "evicted_through": through,
+	})
+}
+
+func replayRotatedLineBytes(conn string, through uint64) int64 {
+	marker, err := replayRotatedMarker(conn, through)
+	if err != nil {
+		return 96
+	}
+	return int64(len(marker)) + 1
+}
+
+func syncReplayDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
 var errReplayLogFull = errors.New("rpc replay log is full")
+
+var errReplayLogUnknown = errors.New("unknown connection_id")
 
 func (l *replayLog) close() error {
 	if l == nil || l.file == nil {
@@ -274,70 +732,109 @@ func (l *replayLog) close() error {
 // loadReplayLog reads a connection's durable events. A truncated final line is
 // ignored so a crash mid-write does not drop the prefix. Events larger than
 // maxReplayEventSize are reported as gaps and do not erase earlier records.
-func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicted, capAt uint64, oversized []uint64, err error) {
+// An unreadable line is not attributed to the requested connection. When the
+// connection never appears, known is false and the caller returns an error
+// instead of a false truncation.
+func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicted, capAt uint64, oversized []uint64, known bool, err error) {
 	if err := session.ValidateSessionID(sessionID); err != nil {
-		return nil, 0, 0, nil, err
+		return nil, 0, 0, nil, false, err
 	}
 	if _, err := replayDirectory(); err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, 0, nil, nil
+			return nil, 0, 0, nil, false, nil
 		}
-		return nil, 0, 0, nil, err
+		return nil, 0, 0, nil, false, err
 	}
-	// O_RDWR: Windows LockFileEx rejects a read-only handle.
-	f, unlock, err := openReplayFile(sessionID, os.O_RDWR)
+	// O_RDWR: Windows sharing rules match the writers. The bytes are copied
+	// under the sidecar lock, then parsed after the lock is released so an
+	// append is not stuck behind JSON decoding.
+	f, err := openReplayFile(sessionID, os.O_RDWR)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, 0, nil, nil
+			return nil, 0, 0, nil, false, nil
 		}
-		return nil, 0, 0, nil, err
+		return nil, 0, 0, nil, false, err
 	}
 	defer f.Close()
-	defer unlock()
-	info, statErr := f.Stat()
-	fileFull := statErr == nil && info.Size() >= replayLogByteCap-256
-	var sealed bool
-	reader := bufio.NewReaderSize(f, 64*1024)
+	unlock, err := lockSidecar(sessionID)
+	if err != nil {
+		return nil, 0, 0, nil, false, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		unlock()
+		return nil, 0, 0, nil, false, err
+	}
+	size := info.Size()
+	unlock()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, 0, nil, false, err
+	}
+	snapshot, err := io.ReadAll(io.LimitReader(f, size))
+	if err != nil {
+		return nil, 0, 0, nil, false, err
+	}
+	reader := bufio.NewReaderSize(bytes.NewReader(snapshot), 64*1024)
 	var stored int
 	var last uint64
+	var sawConnection bool
 	for {
-		line, torn, tooLong, err := readReplayLine(reader)
+		line, _, torn, tooLong, err := readReplayLine(reader)
 		if torn {
 			break
 		}
 		if tooLong {
-			gapAfter(&evicted, last)
+			// Cannot attribute this span. Leave other connections' cursors alone.
 			continue
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return events, evicted, capAt, oversized, err
+			return events, evicted, capAt, oversized, sawConnection, err
 		}
 		if len(line) == 0 {
 			continue
 		}
-		var head struct {
-			Sequence     uint64 `json:"sequence"`
-			ConnectionID string `json:"connection_id"`
-			Type         string `json:"type"`
-		}
+		var head replayHead
 		if err := json.Unmarshal(line, &head); err != nil {
-			gapAfter(&evicted, last)
+			continue
+		}
+		if head.Type == "replay_rotated" {
+			if head.ConnectionID == connectionID {
+				sawConnection = true
+				through := head.EvictedThrough
+				if through == 0 {
+					through = head.Sequence
+				}
+				raiseEvicted(&evicted, through)
+			}
+			continue
+		}
+		if head.Type == "replay_boundary" {
+			if head.ConnectionID == connectionID {
+				sawConnection = true
+				if head.Sequence > last {
+					last = head.Sequence
+				}
+				copied := append([]byte(nil), line...)
+				events = append(events, replayEvent{sequence: head.Sequence, data: copied, critical: true})
+			}
 			continue
 		}
 		if head.Type == "replay_capped" {
-			if head.ConnectionID == connectionID && head.Sequence > capAt {
-				capAt = head.Sequence
-			} else if head.ConnectionID != connectionID {
-				sealed = true
+			if head.ConnectionID == connectionID {
+				sawConnection = true
+				if head.Sequence > capAt {
+					capAt = head.Sequence
+				}
 			}
 			continue
 		}
 		if head.ConnectionID != connectionID || head.Sequence == 0 {
 			continue
 		}
+		sawConnection = true
 		if head.Sequence > last {
 			last = head.Sequence
 		}
@@ -351,10 +848,11 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 		events, stored, dropped = admitReplayEvent(events, stored, replayEvent{sequence: head.Sequence, data: copied, critical: criticalReplayType(copied)})
 		raiseEvicted(&evicted, dropped)
 	}
-	if capAt == 0 && last == 0 && (fileFull || sealed) {
-		capAt = 1
+	if !sawConnection {
+		// The file may contain other connections. This id is still unknown.
+		return nil, 0, 0, nil, false, nil
 	}
-	return events, evicted, capAt, oversized, nil
+	return events, evicted, capAt, oversized, true, nil
 }
 
 func raiseEvicted(evicted *uint64, seq uint64) {
@@ -363,24 +861,15 @@ func raiseEvicted(evicted *uint64, seq uint64) {
 	}
 }
 
-func gapAfter(evicted *uint64, last uint64) {
-	if last == 0 {
-		raiseEvicted(evicted, 1)
-		return
-	}
-	if last == ^uint64(0) {
-		raiseEvicted(evicted, last)
-		return
-	}
-	raiseEvicted(evicted, last+1)
-}
-
 // readReplayLine returns one LF-terminated record. A final line without LF is
-// torn and ignored. A line longer than the frame limit is discarded.
-func readReplayLine(r *bufio.Reader) (line []byte, torn, tooLong bool, err error) {
+// torn and ignored. A line longer than the frame limit is discarded. n is the
+// number of bytes consumed, including the delimiter.
+func readReplayLine(r *bufio.Reader) (line []byte, n int, torn, tooLong bool, err error) {
 	var buf []byte
+	var consumed int
 	for {
 		part, readErr := r.ReadSlice('\n')
+		consumed += len(part)
 		if len(buf)+len(part) > maxOutputFrameBytes {
 			tooLong = true
 		}
@@ -389,22 +878,101 @@ func readReplayLine(r *bufio.Reader) (line []byte, torn, tooLong bool, err error
 		}
 		if readErr == nil {
 			if tooLong {
-				return nil, false, true, nil
+				return nil, consumed, false, true, nil
 			}
-			return bytes.TrimRight(buf, "\r\n"), false, false, nil
+			return bytes.TrimRight(buf, "\r\n"), consumed, false, false, nil
 		}
 		if errors.Is(readErr, bufio.ErrBufferFull) {
 			continue
 		}
 		if errors.Is(readErr, io.EOF) {
 			if tooLong {
-				return nil, false, true, nil
+				return nil, consumed, false, true, nil
 			}
 			if len(part) == 0 && len(buf) == 0 {
-				return nil, false, false, io.EOF
+				return nil, 0, false, false, io.EOF
 			}
-			return nil, true, false, nil
+			return nil, consumed, true, false, nil
 		}
-		return nil, false, false, readErr
+		return nil, consumed, false, false, readErr
 	}
+}
+
+// pruneReplayLogs removes replay files that are older than replayLogRetention
+// and do not belong to a session that still has a transcript. It also drops
+// the oldest files when the directory exceeds twice the per-session bound.
+func pruneReplayLogs(now time.Time) (deleted int, reclaimed int64, err error) {
+	dir, err := replayDirectory()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return 0, 0, err
+	}
+	type replayFile struct {
+		name    string
+		size    int64
+		mod     time.Time
+		session string
+	}
+	var files []replayFile
+	var total int64
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return deleted, reclaimed, err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		id := entry.Name()[:len(entry.Name())-len(".jsonl")]
+		if session.ValidateSessionID(id) != nil {
+			continue
+		}
+		files = append(files, replayFile{name: entry.Name(), size: info.Size(), mod: info.ModTime(), session: id})
+		total += info.Size()
+	}
+	live := map[string]bool{}
+	sessions, listErr := session.SessionIDs()
+	if listErr != nil {
+		return deleted, reclaimed, listErr
+	}
+	for _, id := range sessions {
+		live[id] = true
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].mod.Before(files[j].mod) })
+	bound := replayLogByteCap * 2
+	for _, file := range files {
+		age := !file.mod.After(now.Add(-replayLogRetention))
+		orphan := !live[file.session]
+		over := total > bound
+		if !((age && orphan) || (over && orphan)) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, file.name)); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return deleted, reclaimed, err
+		}
+		deleted++
+		reclaimed += file.size
+		total -= file.size
+	}
+	return deleted, reclaimed, nil
 }

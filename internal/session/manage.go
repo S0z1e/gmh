@@ -75,6 +75,28 @@ func activeSessionEntries(dir string, entries []os.DirEntry) ([]string, map[stri
 	return ids, headers, nil
 }
 
+// SessionIDs returns every active session id. Unlike List, it is not capped
+// at the GUI page size and it fails when a transcript cannot be classified.
+func SessionIDs() ([]string, error) {
+	unlock, err := lockManagement()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if _, err := recoverOperations(); err != nil {
+		return nil, err
+	}
+	entries, err := artifactEntries()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	ids, _, err := activeSessionEntries(Dir(), entries)
+	return ids, err
+}
+
 // WorkspaceSession describes an active (non-archive) session bound to a workspace.
 type WorkspaceSession struct {
 	ID        string

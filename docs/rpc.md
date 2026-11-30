@@ -12,7 +12,7 @@ harness --rpc -root /path/to/project -mode suggest
 ```
 
 The first line on stdout is a `ready` event:
-`{"type":"ready","protocol":1,"session":"<id>","model":"...","api":"chat","mode":"suggest","root":"...","resumed":false,"messages":0}` (when resumed with recovered background jobs, `ready`, `resume_session`, and `steal_session` may also include `resumed_message` and `recovered_jobs`; when other unsupervised sessions in the same workspace have live background jobs, `ready` and `jobs` also include `orphaned_jobs` and `orphaned_jobs_notice`).
+`{"type":"ready","protocol":1,"session":"<id>","model":"...","api":"chat","mode":"suggest","root":"...","resumed":false,"messages":0,"replay_log":"ok"}` (when resumed with recovered background jobs, `ready`, `resume_session`, and `steal_session` may also include `resumed_message` and `recovered_jobs`; when other unsupervised sessions in the same workspace have live background jobs, `ready` and `jobs` also include `orphaned_jobs` and `orphaned_jobs_notice`). `replay_log` is `ok`, `capped`, or `failed`.
 
 All responses and events carry a strictly increasing `sequence` for the
 connection. Events carry `connection_id` and, when applicable, `session`,
@@ -37,18 +37,34 @@ Replay is durable for the life of the session file's directory
 (`~/.minimal-harness/sessions/rpc-replay/<session>.jsonl`), keyed by
 `connection_id`, `session`, and `sequence`. It survives a process restart.
 The in-memory window, and the durable log when it is read back, keeps
-2,048 events or 16 MiB. The file itself stops growing at 64 MiB and writes one capped marker at the
-sequence that could not be stored. Events before that sequence stay readable.
-A cursor that has consumed every event before that marker is `truncated`,
-because the marker sequence itself was not stored. Earlier cursors stay
-contiguous unless an older event was evicted or skipped. One
+2,048 events or 16 MiB. The file itself stays within 64 MiB by dropping the
+oldest connections first (a `replay_rotated` marker names the connection and the
+sequence evicted through, so only that connection reports the gap). The latest
+connection stays replayable after a restart, including when it is the only
+connection and has to keep a recent window of its own events. A single event
+that cannot fit
+even after that rotation is not stored; `replay_log` becomes `capped` until a
+later event fits. `ready`, `get_state`, and each replay page report
+`replay_log` as `ok`, `capped`, or `failed` for the log that page reads. A failed write is retried by
+reopening the log; a retry does not append a line that is already the file tail.
+A line that does not parse is not attributed to any
+connection, so it does not mark another connection `truncated`. An unknown
+`connection_id` is an error. `new_session`, `resume_session`, and `steal_session`
+write a `replay_boundary` marker in the old file and the new file.
+`rename_session` moves the same file, so the history stays one log and does not
+get a second boundary. `prune_artifacts` also removes replay files that are older than
+seven days and no longer belong to a live session, and drops the oldest
+unreferenced files when the directory exceeds 128 MiB. Pruning stops if it
+cannot tell which transcripts still exist. One
 event larger than the per-event cap is skipped by itself
 (`skipped_sequences`); earlier events stay. `text_delta` and
 `thinking_delta` coalesce under backpressure. When the window is full,
 non-critical events are dropped before `turn_started`, `tool_start`,
-`tool_end`, `approval_request`, and `agent_settled`. If the window is
+`tool_end`, `approval_request`, `continuation_request`, `question_request`,
+and `agent_settled`. If the window is
 already full of those lifecycle events, the oldest one is dropped so the
-newest one is kept. `output_open` reports whether this process can still
+newest one is kept. `continuation_request` and `question_request` are fsynced,
+the same as `approval_request`. `output_open` reports whether this process can still
 write stdout. It stays true on a healthy process that is only reading an
 older connection's log.
 
@@ -125,10 +141,10 @@ echoed in the response):
   `current_run_usage_complete`, `context_window` and `max_tokens` (the
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
-  compact trigger uses).
+  compact trigger uses), and `replay_log` (`ok`, `capped`, or `failed`).
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
   returns buffered events after that sequence in order, with `connection_id`,
-  `session`, `oldest_sequence`, `latest_sequence`, `output_open`,
+  `session`, `oldest_sequence`, `latest_sequence`, `output_open`, `replay_log`,
   `skipped_sequences`, and `pending_approvals`. Omit `connection_id` to use the
   live connection. Set `connection_id` (and `resume_session` when the process
   was restarted onto another session) to read that connection's durable log,
@@ -187,7 +203,7 @@ echoed in the response):
 - `rename_session` `{"name":"old","new":"new"}` → `{"renamed":true,"from":"old","to":"new"}`. Same rename as `/rename` in the REPL.
 - `resume_session` `{"session":"..."}` → `{"session":"...","messages":N}`. Same switch as `/resume` in the REPL; `get_state` reports the new session at once. When another process holds the writer the error is `session is already open for writing` and the session is not taken. Use `steal_session` for that.
 - `steal_session` `{"session":"...","rebind":false}` → `{"session":"...","messages":N,"stolen":true}`. The request is the confirmation. The lock is taken and the session reopened as one handoff, matching `harness --resume <id> --steal` and `/steal <id>`. A live owner is terminated only when its host, heartbeat and process identity are proven and the heartbeat is stale. Unproven identity, including a Windows PID whose query fails, is refused. A PID that does not exist is a dead owner and may be taken. `rebind` adopts a legacy transcript or moves the session, the same consent as `--rebind-session`.
-- `prune_artifacts` → `{"deleted_blobs":N,"reclaimed_bytes":N}`. Reclaims unreferenced image blobs older than seven days after scanning session history, archives and recovery records.
+- `prune_artifacts` → `{"deleted_blobs":N,"reclaimed_bytes":N,"deleted_replay_logs":N}`. Reclaims unreferenced image blobs older than seven days after scanning session history, archives and recovery records. Also removes aged or oversized replay logs that no longer belong to a live session; `reclaimed_bytes` includes those files.
 - `delete_session` `{"session":"..."}` → `{"deleted":true,"session":"..."}`. Removes another session's owned transcript, archives, audit, recovery records and unshared output family. The current session cannot be deleted (resume or start another one first); an unknown id is an error.
 - `set_tool_mode` `{"mode":"plan"|"default"}` → `{"tool_mode":"plan"}`. First-class switch of the loop's tool set (read-only plan mode, or back to the full default set): the same effect as the plan plugin's `/plan` / `/execute`, but it works even when the project has no plan plugin. An unknown or missing mode is an error; switching to the current mode is a no-op. `get_state` and `agent_settled` report the new mode at once. The mode is session-only: a new or resumed session resets it to default.
 - `set_approval_mode` `{"mode":"ask-for-approval"|"approve-for-me"|"full-access"}`
