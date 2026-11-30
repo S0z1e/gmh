@@ -1953,8 +1953,11 @@ func (s *Server) rebindReplayLog() {
 		from = s.boundReplayID
 	}
 	if renamed {
-		// rename_session moved this one file. Reopening the old id would
-		// create an empty log beside the moved one.
+		// rename_session moved this one file, including any omission that
+		// was still waiting to be written there.
+		if s.pendingGapID != "" && (s.pendingGapID == s.replayLogID || s.pendingGapID == s.boundReplayID) {
+			s.pendingGapID = id
+		}
 		from = ""
 	}
 	s.sequence++
@@ -2400,15 +2403,19 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			s.retryReplayLogLocked()
 		}
 		if s.replayLog == nil || s.replayLogID == "" {
-			s.noteOmittedLocked(data)
+			if s.pendingGapID == "" || s.pendingGapID == s.boundReplayID {
+				s.noteOmittedLocked(data)
+			}
 			s.replayHealth = replayHealthFailed
 			return
 		}
 	}
 	s.flushPendingGapLocked(data)
-	if len(s.pendingGap) > 0 && !bytes.Equal(s.pendingGap, data) {
-		// The omission marker is not durable yet. Remember this event too,
-		// and do not store it ahead of that hole.
+	gapHere := len(s.pendingGap) > 0 && (s.pendingGapID == "" || s.pendingGapID == s.replayLogID)
+	if gapHere && !bytes.Equal(s.pendingGap, data) {
+		// The omission marker for this session is not durable yet. Remember
+		// this event too, and do not store it ahead of that hole. A gap that
+		// belongs to another session does not block this log.
 		s.noteOmittedLocked(data)
 		s.replayHealth = replayHealthFailed
 		return
