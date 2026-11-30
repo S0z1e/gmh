@@ -57,9 +57,9 @@ cp config.example.json ~/.minimal-harness/config.json
 }
 ```
 
-`maxCostUSD` and `maxSessionCostUSD` of `0` mean no dollar cap. The token
-fields above are the defaults. `cost` is USD per million tokens. See
-[usage](docs/usage.md).
+`maxCostUSD` and `maxSessionCostUSD` of `0`, like omitting them, mean no
+dollar cap. A positive number is a cap. The token fields above are the
+defaults. `cost` is USD per million tokens. See [usage](docs/usage.md).
 
 Then run it in the project you want it to work in:
 

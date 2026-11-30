@@ -183,13 +183,12 @@ type State struct {
 	SessionCostComplete    bool      `json:"session_cost_complete,omitempty"`
 	BaselineIncomplete     bool      `json:"baseline_incomplete,omitempty"`
 	UnmeteredAttempts      int       `json:"unmetered_attempts,omitempty"`
-	// CostCap is "none" when no turn dollar cap is configured, "enforced"
-	// when an active cap has pricing evidence, and "unenforced" when an
-	// active cap cannot be priced. Zero-dollar policies stay enforced:
-	// there is no cap to bypass.
-	CostCap string `json:"cost_cap"`
+	// CostCap is None when no turn dollar cap is configured (omitted or
+	// explicit zero: both disable the cap), Enforced when an active cap
+	// has pricing evidence, and Unenforced when an active cap cannot be priced.
+	CostCap CostCap `json:"cost_cap"`
 	// SessionCostCap is the same label for the cumulative dollar cap.
-	SessionCostCap string `json:"session_cost_cap"`
+	SessionCostCap CostCap `json:"session_cost_cap"`
 	// CostCapEnforced is false when an active dollar cap cannot be priced.
 	// RecordedCostUSD is then a lower bound, not evidence the cap was met.
 	// It is also false when no turn dollar cap is configured; use CostCap
@@ -221,17 +220,34 @@ type Tracker struct {
 	strictLowerBoundCost   bool
 }
 
-// costCapState is "none" when no dollar cap is configured, "enforced"
-// when an active cap can be priced, and "unenforced" otherwise. An
-// explicit zero stays enforced: there is no cap to bypass.
-func costCapState(limit float64, enforced bool) string {
+// CostCap is the user-visible dollar-cap label.
+type CostCap string
+
+const (
+	// CostCapNone means the dollar limit is disabled. An omitted policy
+	// and an explicit zero both resolve to that.
+	CostCapNone CostCap = "none"
+	// CostCapEnforced means a positive dollar cap can be priced.
+	CostCapEnforced CostCap = "enforced"
+	// CostCapUnenforced means a positive dollar cap has no pricing evidence.
+	CostCapUnenforced CostCap = "unenforced"
+)
+
+// CostCapState reports none for a disabled limit. A positive limit is
+// enforced only when rates are available.
+func CostCapState(limit float64, ratesAvailable bool) CostCap {
 	if limit == 0 {
-		return "none"
+		return CostCapNone
 	}
-	if enforced {
-		return "enforced"
+	if ratesAvailable {
+		return CostCapEnforced
 	}
-	return "unenforced"
+	return CostCapUnenforced
+}
+
+// HasUnenforcedCostCap reports whether either active dollar cap lacks pricing.
+func (s State) HasUnenforcedCostCap() bool {
+	return s.CostCap == CostCapUnenforced || s.SessionCostCap == CostCapUnenforced
 }
 
 func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, error) {
@@ -264,8 +280,8 @@ func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, erro
 		SessionTokensComplete:   true,
 		SessionCostComplete:     costComplete,
 		BaselineIncomplete:      baselineIncomplete,
-		CostCap:                 costCapState(limits.CostUSD, costEnforced),
-		SessionCostCap:          costCapState(limits.SessionCostUSD, sessionCostEnforced),
+		CostCap:                 CostCapState(limits.CostUSD, ratesAvailable),
+		SessionCostCap:          CostCapState(limits.SessionCostUSD, ratesAvailable),
 		CostCapEnforced:         costEnforced && limits.CostUSD > 0,
 		SessionCostCapEnforced:  sessionCostEnforced && limits.SessionCostUSD > 0,
 		CostCapUnenforcedReason: unenforcedReason,

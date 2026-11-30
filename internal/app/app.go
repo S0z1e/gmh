@@ -24,7 +24,6 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -695,35 +694,48 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 // noteNoCostCap records a non-blocking notice when this session's model
 // has a usable price schedule and neither dollar cap is configured.
 // It is stored on the session and shown at most once, including across
-// resume of the same session.
-func (a *App) noteNoCostCap() {
-	if a == nil || a.Cfg == nil || a.Store == nil || !a.ratesReady() {
-		return
+// resume of the same session. The in-memory notice is set only when this
+// call is the one that records it.
+func (a *App) noteNoCostCap() bool {
+	if a == nil {
+		return false
 	}
-	limits, err := (*turnbudget.Policy)(nil).Resolve()
-	if a.Cfg.TurnBudget != nil {
-		limits, err = a.Cfg.TurnBudget.Resolve()
+	a.NoCostCapNotice = ""
+	if a.Cfg == nil || a.Store == nil || !a.RatesReady() {
+		return false
 	}
+	limits, err := a.Cfg.TurnBudget.Resolve()
 	if err != nil || limits.CostUSD > 0 || limits.SessionCostUSD > 0 {
-		return
+		return false
 	}
 	text := fmt.Sprintf("no cost cap configured for session %s; turn and session token caps still apply (max %d tokens/turn, %d tokens/session)", a.Store.ID, limits.Tokens, limits.SessionTokens)
-	prior, err := a.Store.Noted("no-cost-cap")
+	prior, err := a.Store.NoCostCapText()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not read no-cost-cap notice: %v\n", err)
-		return
+		return false
 	}
 	if prior != "" {
-		return
+		return false
 	}
-	if err := a.Store.NoteOnce("no-cost-cap", text); err != nil {
+	if err := a.Store.RecordNoCostCap(text); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not record no-cost-cap notice: %v\n", err)
-		return
+		return false
 	}
 	a.NoCostCapNotice = text
+	return true
 }
 
-func (a *App) ratesReady() bool {
+// announceNoCostCap emits the one-time notice when this session has not
+// shown it yet. Startup frontends print NoCostCapNotice themselves; later
+// model and session changes use the event so it is not repeated on polls.
+func (a *App) announceNoCostCap() {
+	if !a.noteNoCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
+		return
+	}
+	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, SessionID: a.Store.ID, Text: a.NoCostCapNotice})
+}
+
+func (a *App) RatesReady() bool {
 	if a.Cfg == nil || a.Cfg.Client == nil {
 		return false
 	}
@@ -1010,6 +1022,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		a.Rates = rates
 		a.Cfg.UsageRates = rates
 	}
+	a.announceNoCostCap()
 	return provName, mdl.ID, apiMode, nil
 }
 
@@ -1151,6 +1164,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	}
 	a.retainOrClose(old)
 	a.RefreshOrphanedJobs()
+	a.announceNoCostCap()
 	if fire {
 		a.fireSessionEvents(oldID, store.ID)
 	}
@@ -1294,6 +1308,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		a.retainOrClose(old)
 	}
 	a.RefreshOrphanedJobs()
+	a.announceNoCostCap()
 	a.fireSessionEvents(oldID, store.ID)
 	return history, nil
 }

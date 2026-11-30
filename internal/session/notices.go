@@ -1,69 +1,46 @@
 package session
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 
 	"minimalharness/internal/privatefile"
 )
 
-// NoteOnce records text under key for this session. A key already recorded
-// is left unchanged, so a later open of the same session does not repeat it.
-func (s *Store) NoteOnce(key, text string) error {
-	if s == nil || key == "" {
+// RecordNoCostCap stores the one-time no-cost-cap notice for this session.
+// A session that already has one keeps the original text.
+func (s *Store) RecordNoCostCap(text string) error {
+	if s == nil || text == "" {
 		return nil
 	}
-	path := s.noticesPath()
-	notes, err := readNotices(path)
-	if err != nil {
+	path := s.noCostCapPath()
+	if _, err := os.Lstat(path); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
 		return err
 	}
-	if _, ok := notes[key]; ok {
-		return nil
-	}
-	notes[key] = text
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	data, err := json.Marshal(notes)
-	if err != nil {
-		return err
-	}
-	return privatefile.Write(path, append(data, '\n'))
+	return privatefile.Write(path, []byte(text))
 }
 
-// Noted returns the text recorded for key, or "" when the key was never noted.
-func (s *Store) Noted(key string) (string, error) {
-	if s == nil || key == "" {
+// NoCostCapText returns the notice already recorded for this session.
+func (s *Store) NoCostCapText() (string, error) {
+	if s == nil {
 		return "", nil
 	}
-	notes, err := readNotices(s.noticesPath())
+	data, err := os.ReadFile(s.noCostCapPath())
+	if os.IsNotExist(err) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
-	return notes[key], nil
+	return string(data), nil
 }
 
-func (s *Store) noticesPath() string {
+func (s *Store) noCostCapPath() string {
 	ext := filepath.Ext(s.Path)
-	return s.Path[:len(s.Path)-len(ext)] + "-notices.json"
-}
-
-func readNotices(path string) (map[string]string, error) {
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return map[string]string{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	notes := map[string]string{}
-	if len(data) == 0 {
-		return notes, nil
-	}
-	if err := json.Unmarshal(data, &notes); err != nil {
-		return nil, err
-	}
-	return notes, nil
+	return s.Path[:len(s.Path)-len(ext)] + "-no-cost-cap"
 }

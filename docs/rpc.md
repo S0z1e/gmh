@@ -346,16 +346,16 @@ are never executed. History messages may carry `kind`, `tool_error` and
 Turn budgets also settle with `reason: "budget_exceeded"` or
 `reason: "budget_unavailable"`, `outcome: "incomplete"`, and an error.
 `agent_settled.budget`, `get_state.budget` and `usage.budget` are the same
-object, not the raw turn snapshot. Each of `cost_cap` and `session_cost_cap`
-is `"none"` (no dollar cap configured), `"enforced"` (an active cap has
-pricing evidence) or `"unenforced"` (an active cap lacked pricing or usage
-evidence). `cost_cap_enforced: false` alone does not mean a configured cap
-was skipped: with `cost_cap: "none"` there was no cap. `limits` is the
-resolved turn budget, including token and dollar caps. `lower_bound: true`
+object, not the raw turn snapshot. `cost_cap` and `session_cost_cap` are
+independent. Each is `"none"` when that dollar cap is disabled (omitted or
+explicit zero), `"enforced"` when a positive cap has pricing evidence, or
+`"unenforced"` when a positive cap lacked pricing. `cost_cap_enforced: false`
+alone does not mean a configured cap was skipped: with `cost_cap: "none"`
+there was no cap. `limits` is included before a turn has run. `lower_bound: true`
 means non-strict enforcement used a recorded subtotal that can be below real
 spend. Neither `unenforced` nor `lower_bound` is a successful or complete cap.
-`no_cost_cap_notice` is present only on the first report for a session whose
-model has rates and no dollar cap; it is not an error and is not repeated
-after resume.
+A session whose model has rates and no dollar cap also emits one `notice`
+event. Later `get_state` and `usage` polls do not repeat it, and resume of
+that session does not emit it again. It is not an error.
 A resource deadline is not a user abort. Expired approval/question/continuation requests no
 longer accept replies; the client should dismiss pending prompts on settlement.

@@ -85,12 +85,17 @@ func TestInvalidLimitsAndMissingRates(t *testing.T) {
 	if err != nil || sessionOnly.State().SessionCostCapEnforced || sessionOnly.State().CostCapEnforced == false && sessionOnly.State().Limits.CostUSD != 0 {
 		t.Fatalf("session cap enforcement=%+v err=%v", sessionOnly.State(), err)
 	}
-	if sessionOnly.State().CostCap != "none" || sessionOnly.State().CostCapEnforced || sessionOnly.State().SessionCostCap != "unenforced" || sessionOnly.State().SessionCostCapEnforced {
+	if sessionOnly.State().CostCap != CostCapNone || sessionOnly.State().CostCapEnforced || sessionOnly.State().SessionCostCap != CostCapUnenforced || sessionOnly.State().SessionCostCapEnforced || !sessionOnly.State().HasUnenforcedCostCap() {
 		t.Fatalf("session-only gap marked the turn cap: %+v", sessionOnly.State())
 	}
 	none, err := New(nil, time.Now(), true)
-	if err != nil || none.State().CostCap != "none" || none.State().SessionCostCap != "none" || none.State().CostCapEnforced || none.State().SessionCostCapEnforced {
+	if err != nil || none.State().CostCap != CostCapNone || none.State().SessionCostCap != CostCapNone || none.State().CostCapEnforced || none.State().SessionCostCapEnforced || none.State().HasUnenforcedCostCap() {
 		t.Fatalf("unset dollar cap looked enforced: %+v err=%v", none.State(), err)
+	}
+	zero := 0.0
+	explicit, err := New(&Policy{MaxCostUSD: &zero, MaxSessionCostUSD: &zero}, time.Now(), true)
+	if err != nil || explicit.State().CostCap != CostCapNone || explicit.State().SessionCostCap != CostCapNone {
+		t.Fatalf("explicit zero was not a disabled cap: %+v err=%v", explicit.State(), err)
 	}
 	_, err = New(&Policy{MaxCostUSD: dollars(1), StrictMetering: boolPtr(true)}, time.Now(), false)
 	unavailable(t, err, "cost_usd")

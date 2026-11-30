@@ -8,9 +8,12 @@ import (
 	"time"
 
 	"minimalharness/internal/app"
+	"minimalharness/internal/config"
 	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
 )
+
+func f64(v float64) *float64 { return &v }
 
 func TestSettledBudgetStopsWithIncompleteOutcome(t *testing.T) {
 	for _, approval := range []bool{false, true} {
@@ -91,16 +94,25 @@ func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
 	if label["cost_cap"] != "none" || label["session_cost_cap"] != "none" || label["cost_cap_enforced"] == true {
 		t.Fatalf("get_state reported no cap as enforced: %v", data["budget"])
 	}
-	notice, _ := label["no_cost_cap_notice"].(string)
-	if notice == "" || label["limits"] == nil {
-		t.Fatalf("get_state omitted the no-cost-cap notice or limits: %v", data["budget"])
+	if label["limits"] == nil {
+		t.Fatalf("get_state omitted limits: %v", data["budget"])
+	}
+	notice := d.waitFor("notice", 5*time.Second)
+	text, _ := notice["text"].(string)
+	if text == "" || notice["error"] != nil {
+		t.Fatalf("missing one-time notice: %v", notice)
 	}
 	d.send(map[string]any{"id": "usage", "type": "usage"})
 	usage := d.waitFor("response", 5*time.Second)
 	usageData, _ := usage["data"].(map[string]any)
 	usageBudget, _ := usageData["budget"].(map[string]any)
-	if usageBudget["cost_cap"] != "none" || usageBudget["no_cost_cap_notice"] != notice || usageBudget["limits"] == nil {
-		t.Fatalf("usage budget differed from get_state: %v", usageData["budget"])
+	if usageBudget["cost_cap"] != "none" || usageBudget["session_cost_cap"] != "none" || usageBudget["limits"] == nil || usageBudget["no_cost_cap_notice"] != nil {
+		t.Fatalf("usage repeated the notice or hid the none state: %v", usageData["budget"])
+	}
+	for _, pending := range d.pending {
+		if pending["type"] == "notice" {
+			t.Fatalf("notice repeated before the next query: %v", pending)
+		}
 	}
 	sessionID := a.Store.ID
 	workspace := a.Root
@@ -121,10 +133,74 @@ func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
 	state2 := d2.waitFor("response", 5*time.Second)
 	data2, _ := state2["data"].(map[string]any)
 	label2, _ := data2["budget"].(map[string]any)
-	if label2["cost_cap"] != "none" || label2["no_cost_cap_notice"] != nil {
-		t.Fatalf("resumed session repeated the notice: %v", data2["budget"])
+	if label2["cost_cap"] != "none" || label2["session_cost_cap"] != "none" || label2["limits"] == nil {
+		t.Fatalf("resumed session hid the none state: %v", data2["budget"])
+	}
+	for _, pending := range d2.pending {
+		if pending["type"] == "notice" {
+			t.Fatalf("resumed session repeated the notice: %v", pending)
+		}
 	}
 	d2.quit(t)
+}
+
+func TestNoCostCapNoticeFollowsModelAndSession(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", nil)
+	if a.NoCostCapNotice != "" {
+		t.Fatal("unpriced model announced a no-cost-cap notice")
+	}
+	prov, ok := a.Config.Select("mock")
+	if !ok {
+		t.Fatal("mock provider missing")
+	}
+	prov.Models = append(prov.Models, config.Model{
+		ID: "priced", API: "chat",
+		Cost: &config.ModelCost{Input: f64(3), Output: f64(15), CacheRead: f64(0.3), CacheWrite: f64(3.75)},
+	})
+	a.Config.Providers["mock"] = prov
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "m1", "type": "set_model", "model": "priced"})
+	resp := d.waitFor("response", 5*time.Second)
+	if resp["error"] != nil {
+		t.Fatalf("set_model failed: %v", resp)
+	}
+	notice := d.waitFor("notice", 5*time.Second)
+	if notice["text"] == "" || notice["error"] != nil {
+		t.Fatalf("switching to a priced model did not notice: %v", notice)
+	}
+	old := a.Store.ID
+	d.send(map[string]any{"id": "n1", "type": "new_session"})
+	created := d.waitFor("response", 5*time.Second)
+	createdData, _ := created["data"].(map[string]any)
+	if created["error"] != nil || createdData["session"] == old {
+		t.Fatalf("new_session did not start a session: %v", created)
+	}
+	again := d.waitFor("notice", 5*time.Second)
+	text, _ := again["text"].(string)
+	if text == "" || text == notice["text"] {
+		t.Fatalf("new session did not get its own notice: old=%v new=%v", notice, again)
+	}
+	d.quit(t)
+}
+
+func TestGetStateLabelsCapsIndependentlyBeforeATurn(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", nil, func(dir string) {
+		cfg := fmt.Sprintf(`{"turnBudget":{"maxSessionCostUSD":1},"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}]}}}`, "https://priced.example/v1")
+		if err := os.WriteFile(filepath.Join(dir, ".harness.json"), []byte(cfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	})
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "state", "type": "get_state"})
+	state := d.waitFor("response", 5*time.Second)
+	data, _ := state["data"].(map[string]any)
+	label, _ := data["budget"].(map[string]any)
+	if label["cost_cap"] != "none" || label["session_cost_cap"] != "enforced" || label["limits"] == nil {
+		t.Fatalf("pre-turn labels were not independent: %v", data["budget"])
+	}
+	d.quit(t)
 }
 
 func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
