@@ -157,8 +157,8 @@ type Server struct {
 	skippedSeqs       []uint64 // oversized events omitted individually, guarded by writeMu
 	replayGaps        map[string]*replayGap
 	pendingBoundaries map[string][][]byte
-	sealedBoundary    uint64 // sequence of a switch marker written before the lease was released
-	sealedFor         []byte // destination copy of that marker; to_session is filled in when the id is known
+	replayHandoff     bool   // a switch marker was committed and the destination copy is not bound yet
+	sealedDestination []byte // that destination copy; to_session is filled in when the id is known
 	replayWG          sync.WaitGroup
 	replayMu          sync.Mutex
 	replayClosed      bool
@@ -1120,6 +1120,60 @@ func (s *Server) clearReplayQueueLocked(id string) {
 // case-sensitive volume two ids that differ only by case are different
 // sessions, so a case alias is included only when it is the same transcript.
 // The caller holds writeMu.
+func (s *Server) replayQueueKeysFor(ids ...string) []string {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	seen := map[string]bool{}
+	var keys []string
+	for _, id := range ids {
+		for _, key := range s.replayQueueKeysLocked(id) {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func (s *Server) moveReplayQueues(keys []string, to string) {
+	if canonical, err := session.CanonicalSessionID(to); err == nil && canonical != "" {
+		to = canonical
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	seen := map[string]bool{}
+	for _, key := range keys {
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		s.moveReplayQueueLocked(key, to)
+	}
+}
+
+func (s *Server) replayStoreID() string {
+	if s.app == nil || s.app.Store == nil {
+		return ""
+	}
+	return s.app.Store.ID
+}
+
+// finishReplayHandoff binds the destination before any later event. The
+// release hook already did this when the switch succeeded; this covers a
+// switch whose hook was not installed and refreshes the reported session.
+func (s *Server) finishReplayHandoff(before string) {
+	s.writeMu.Lock()
+	pending := s.replayHandoff || s.replayLogID != s.replayStoreID()
+	s.writeMu.Unlock()
+	if !pending && s.replayStoreID() == before {
+		return
+	}
+	s.rebindReplayLog()
+	s.refreshState()
+}
+
 func (s *Server) replayQueueKeysLocked(id string) []string {
 	if id == "" {
 		return nil
@@ -1945,15 +1999,15 @@ func (s *Server) doControl(req Request) {
 		s.refreshState()
 		s.respond(req, map[string]any{"rolled_back": n, "dropped": dropped, "messages": len(s.app.History), "archive": archive}, nil)
 	case "new_session":
+		before := s.replayStoreID()
 		s.armReplayHandoff()
 		id, err := s.runner.ResetSession()
 		s.disarmReplayHandoff()
+		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
-		s.rebindReplayLog()
-		s.refreshState()
 		s.respond(req, map[string]any{"session": id}, nil)
 	case "skill":
 		body, ok := s.findSkill(req.Name)
@@ -2005,12 +2059,7 @@ func (s *Server) doControl(req Request) {
 		if canonical, canonErr := session.CanonicalSessionID(req.Name); canonErr == nil && canonical != "" {
 			sourceID = canonical
 		}
-		s.writeMu.Lock()
-		queueKeys := append([]string(nil), s.replayQueueKeysLocked(sourceID)...)
-		for _, key := range s.replayQueueKeysLocked(req.Name) {
-			queueKeys = append(queueKeys, key)
-		}
-		s.writeMu.Unlock()
+		queueKeys := s.replayQueueKeysFor(sourceID, req.Name)
 		current := s.app.Store != nil && s.app.Store.Owns(req.Name)
 		if current {
 			// The current file is renamed in place. There is no second session, so
@@ -2020,21 +2069,10 @@ func (s *Server) doControl(req Request) {
 			s.replayRename = true
 		}
 		err := s.app.RenameSession(req.Name, req.New)
-		if err == nil && !current {
-			to := req.New
-			if canonical, canonErr := session.CanonicalSessionID(req.New); canonErr == nil && canonical != "" {
-				to = canonical
-			}
-			s.writeMu.Lock()
-			seen := map[string]bool{}
-			for _, key := range queueKeys {
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				s.moveReplayQueueLocked(key, to)
-			}
-			s.writeMu.Unlock()
+		if err == nil {
+			// Active and inactive renames both keep every captured queue, including
+			// a third case spelling. The active rebind then drains the moved queue.
+			s.moveReplayQueues(queueKeys, req.New)
 		}
 		if current {
 			s.refreshState()
@@ -2051,15 +2089,15 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("resume_session needs {\"session\": id}"))
 			return
 		}
+		before := s.replayStoreID()
 		s.armReplayHandoff()
 		n, err := s.runner.ResumeSession(req.Session)
 		s.disarmReplayHandoff()
+		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
-		s.rebindReplayLog()
-		s.refreshState()
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n,
 			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
@@ -2074,15 +2112,15 @@ func (s *Server) doControl(req Request) {
 		// The request itself is the confirmation: the lock is taken and the
 		// session reopened together. A resume that finds the session busy
 		// returns ErrSessionBusy and does not steal.
+		before := s.replayStoreID()
 		s.armReplayHandoff()
 		n, err := s.runner.StealSession(req.Session, req.Rebind)
 		s.disarmReplayHandoff()
+		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
-		s.rebindReplayLog()
-		s.refreshState()
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n, "stolen": true,
 			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
@@ -2102,12 +2140,7 @@ func (s *Server) doControl(req Request) {
 		if canonical, canonErr := session.CanonicalSessionID(req.Session); canonErr == nil && canonical != "" {
 			deletedID = canonical
 		}
-		s.writeMu.Lock()
-		queueKeys := append([]string(nil), s.replayQueueKeysLocked(deletedID)...)
-		for _, key := range s.replayQueueKeysLocked(req.Session) {
-			queueKeys = append(queueKeys, key)
-		}
-		s.writeMu.Unlock()
+		queueKeys := s.replayQueueKeysFor(deletedID, req.Session)
 		if err := session.DeleteSession(req.Session); err != nil {
 			s.respond(req, nil, err)
 			return
@@ -2204,6 +2237,7 @@ func (s *Server) armReplayHandoff() {
 	}
 	s.app.SetBeforeSessionRelease(func(oldID, newID string) {
 		s.sealReplayBoundary(newID)
+		s.rebindReplayLog()
 	})
 }
 
@@ -2224,7 +2258,7 @@ func (s *Server) sealReplayBoundary(to string) {
 	}
 	from := s.replayLogID
 	s.sequence++
-	s.sealedBoundary = s.sequence
+	s.replayHandoff = true
 	boundary, err := json.Marshal(map[string]any{
 		"type": "replay_boundary", "sequence": s.sequence, "connection_id": s.connectionID,
 		"from_session": from, "to_session": to,
@@ -2233,7 +2267,7 @@ func (s *Server) sealReplayBoundary(to string) {
 		return
 	}
 	s.queueBoundaryLocked(from, boundary)
-	s.sealedFor = append([]byte(nil), boundary...)
+	s.sealedDestination = append([]byte(nil), boundary...)
 	if to != "" {
 		s.queueBoundaryLocked(to, boundary)
 	}
@@ -2265,7 +2299,8 @@ func (s *Server) rebindReplayLog() {
 		from = s.boundReplayID
 	}
 	if renamed {
-		// The file moved, so an omission still waiting for it moves too.
+		// The file moved. Queues captured before the rename already followed it;
+		// this also covers a key that was stored only under the live id.
 		oldID := s.replayLogID
 		if oldID == "" {
 			oldID = s.boundReplayID
@@ -2273,23 +2308,24 @@ func (s *Server) rebindReplayLog() {
 		s.moveReplayQueueLocked(oldID, id)
 		from = ""
 	}
-	if s.sealedBoundary > 0 && s.sealedBoundary == s.sequence {
+	if s.replayHandoff {
 		// sealReplayBoundary already wrote the source copy. The destination copy
 		// is kept aside, because that drain removed it from the source queue.
-		if len(s.sealedFor) > 0 {
+		// A notice emitted before this rebind does not cancel the handoff.
+		if len(s.sealedDestination) > 0 {
 			var fields map[string]any
-			if json.Unmarshal(s.sealedFor, &fields) == nil {
+			if json.Unmarshal(s.sealedDestination, &fields) == nil {
 				if fields["to_session"] == "" {
 					fields["to_session"] = id
 					if rewritten, mErr := json.Marshal(fields); mErr == nil {
-						s.sealedFor = rewritten
+						s.sealedDestination = rewritten
 					}
 				}
-				s.queueBoundaryLocked(id, s.sealedFor)
+				s.queueBoundaryLocked(id, s.sealedDestination)
 			}
-			s.sealedFor = nil
+			s.sealedDestination = nil
 		}
-		s.sealedBoundary = 0
+		s.replayHandoff = false
 		from = ""
 	}
 	s.sequence++

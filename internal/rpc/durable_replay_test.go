@@ -21,6 +21,7 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 )
 
 func TestOversizedReplayEventPreservesEarlierHistory(t *testing.T) {
@@ -1562,6 +1563,96 @@ func TestThirdCaseSpellingDoesNotSurviveRename(t *testing.T) {
 	if leftBehind != 0 || moved != 1 {
 		t.Fatalf("third spelling left=%d moved=%d", leftBehind, moved)
 	}
+}
+
+func TestRotationDoesNotReserveAMarkerWhenNothingIsEvicted(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	first := `{"sequence":1,"connection_id":"only","type":"text_delta","text":"one"}`
+	second := `{"sequence":2,"connection_id":"only","type":"text_delta","text":"two"}`
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(first) + 1 + len(second) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.appendRotated([]byte(first), true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.appendRotated([]byte(second), true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"type":"replay_rotated"`)) || !bytes.Contains(raw, []byte(`"text":"one"`)) || !bytes.Contains(raw, []byte(`"text":"two"`)) {
+		t.Fatalf("exact fit invented a gap: %s", raw)
+	}
+}
+
+func TestNewSessionKeepsOneBoundaryWhenANoticeFollowsTheSeal(t *testing.T) {
+	s, out := usageRegressionServer(t, true)
+	s.app.Rates.Complete = true
+	s.app.Cfg.UsageRates = s.app.Rates
+	zero := 0.0
+	s.app.Cfg.TurnBudget = &turnbudget.Policy{MaxCostUSD: &zero, MaxSessionCostUSD: &zero}
+	if !s.app.RatesReady() {
+		t.Fatal("rates are not ready")
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 4
+	s.readySent = true
+	oldID := s.app.Store.ID
+	if !s.app.NoteDisabledCostCap() {
+		t.Fatal("cost-cap notice was not recorded")
+	}
+	s.app.CostCapNotice = ""
+	s.app.SetBeforeSessionRelease(func(oldID, newID string) {
+		s.sealReplayBoundary(newID)
+		s.app.AnnounceDisabledCostCap()
+	})
+	s.doControl(Request{ID: "ns", Type: "new_session"})
+	oldRaw, err := os.ReadFile(mustReplayPath(t, oldID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(oldRaw, []byte(`"type":"replay_boundary"`)) != 1 || bytes.Count(newRaw, []byte(`"type":"replay_boundary"`)) != 1 {
+		t.Fatalf("boundary copies\nold=%s\nnew=%s", oldRaw, newRaw)
+	}
+	if !bytes.Contains(newRaw, []byte(`"type":"notice"`)) {
+		t.Fatalf("destination missed the notice: %s", newRaw)
+	}
+	if bytes.Contains(oldRaw, []byte(`"type":"replay_omitted"`)) {
+		t.Fatalf("old log recorded the new session's notice as an omission: %s", oldRaw)
+	}
+	out.Reset()
+}
+
+func mustReplayPath(t *testing.T, id string) string {
+	t.Helper()
+	path, err := replayLogPath(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestOutgoingBoundaryFitsWhenTheLogIsNearTheCap(t *testing.T) {

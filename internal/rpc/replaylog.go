@@ -542,7 +542,14 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		droppable := func(line keptLine) bool {
 			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
 		}
-		for keptBytes+incoming+rotatedAllowance(keepConnection, oldest) > replayLogByteCap && len(kept) > 0 {
+		for {
+			allowance := int64(0)
+			if saw {
+				allowance = rotatedAllowance(keepConnection, oldest)
+			}
+			if keptBytes+incoming+allowance <= replayLogByteCap || len(kept) == 0 {
+				break
+			}
 			droppedOne := false
 			for i, line := range kept {
 				if !droppable(line) {
@@ -590,6 +597,21 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		if carried > oldest {
 			oldest = carried
 			saw = true
+		}
+		if saw && keptBytes+incoming+rotatedAllowance(keepConnection, oldest) > replayLogByteCap && len(kept) > 0 {
+			// The cursor grew after the last drop. Make room for the marker that
+			// records it, using the same order as the loop above.
+			for i, line := range kept {
+				if !droppable(line) {
+					continue
+				}
+				if line.seq > oldest {
+					oldest = line.seq
+				}
+				keptBytes -= int64(len(line.data)) + 1
+				kept = append(kept[:i], kept[i+1:]...)
+				break
+			}
 		}
 		if saw {
 			filtered := kept[:0]
