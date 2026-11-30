@@ -12,6 +12,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -152,6 +153,7 @@ type Server struct {
 	replayPaused bool
 	replayHold   [][]byte
 	skippedSeqs  []uint64 // oversized events omitted individually, guarded by writeMu
+	pendingGap   []byte   // an event whose durable write failed, guarded by writeMu
 	inputErr     error
 	state        serverState
 
@@ -1924,7 +1926,7 @@ func (s *Server) rebindReplayLog() {
 	})
 	if s.replayLog != nil {
 		if bErr == nil && from != "" && from != id {
-			if err := s.replayLog.append(boundary, true); err != nil {
+			if err := s.replayLog.appendRotated(boundary, true, s.connectionID); err != nil {
 				fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
 				s.noteReplayWriteErrorLocked(err)
 			}
@@ -1944,7 +1946,7 @@ func (s *Server) rebindReplayLog() {
 	s.replayLogID = id
 	s.replayHealth = log.status()
 	if bErr == nil && from != "" && from != id {
-		if err := log.append(boundary, true); err != nil {
+		if err := log.appendRotated(boundary, true, s.connectionID); err != nil {
 			fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
 			s.noteReplayWriteErrorLocked(err)
 		}
@@ -2363,11 +2365,31 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 				return
 			}
 			s.noteReplayWriteErrorLocked(err)
+			s.pendingGap = append([]byte(nil), data...)
 			_ = s.replayLog.close()
 			s.replayLog = nil
 			s.replayLogID = ""
 			s.replayHealth = replayHealthFailed
 			return
+		}
+		if len(s.pendingGap) > 0 && !bytes.Equal(s.pendingGap, data) {
+			seq := replayLineSequence(s.pendingGap, 0)
+			conn := s.connectionID
+			var head struct {
+				ConnectionID string `json:"connection_id"`
+			}
+			if json.Unmarshal(s.pendingGap, &head) == nil && head.ConnectionID != "" {
+				conn = head.ConnectionID
+			}
+			marker, mErr := json.Marshal(map[string]any{
+				"type": "replay_omitted", "sequence": seq, "connection_id": conn,
+			})
+			if mErr == nil {
+				_ = s.replayLog.appendRotated(marker, true, conn)
+			}
+			s.pendingGap = nil
+		} else {
+			s.pendingGap = nil
 		}
 		// Retried successfully. The failure stays visible until a later append
 		// succeeds with no error, so get_state can report it.
