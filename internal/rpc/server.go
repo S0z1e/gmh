@@ -138,27 +138,29 @@ type Server struct {
 	in     io.Reader
 	out    io.Writer
 
-	mu           sync.Mutex // guards state, never output I/O
-	writeMu      sync.Mutex // orders frames, independent from state
-	output       *protocolOutput
-	outputFailed bool
-	sequence     uint64
-	connectionID string
-	eventHistory []replayEvent // replay history and its size, guarded by writeMu
-	replayBytes  int
-	evictedSeq   uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
-	replayLog    *replayLog
-	replayLogID  string
-	replayHealth string // ok, capped, or failed; guarded by writeMu
-	replayPaused bool
-	replayHold   [][]byte
-	skippedSeqs  []uint64 // oversized events omitted individually, guarded by writeMu
-	pendingGap   []byte   // an event whose durable write failed, guarded by writeMu
-	replayWG     sync.WaitGroup
-	replayMu     sync.Mutex
-	replayClosed bool
-	inputErr     error
-	state        serverState
+	mu            sync.Mutex // guards state, never output I/O
+	writeMu       sync.Mutex // orders frames, independent from state
+	output        *protocolOutput
+	outputFailed  bool
+	sequence      uint64
+	connectionID  string
+	eventHistory  []replayEvent // replay history and its size, guarded by writeMu
+	replayBytes   int
+	evictedSeq    uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
+	replayLog     *replayLog
+	replayLogID   string
+	boundReplayID string // last session this connection was bound to, even if the handle is closed
+	replayHealth  string // ok, capped, or failed; guarded by writeMu
+	replayPaused  bool
+	replayHold    [][]byte
+	skippedSeqs   []uint64 // oversized events omitted individually, guarded by writeMu
+	pendingGap    []byte   // an event whose durable write failed, guarded by writeMu
+	omittedSeqs   []uint64 // sequences withheld while that marker is pending
+	replayWG      sync.WaitGroup
+	replayMu      sync.Mutex
+	replayClosed  bool
+	inputErr      error
+	state         serverState
 
 	// Coalesce high-frequency streaming deltas only when output is under backpressure.
 	deltaPending bool
@@ -262,6 +264,7 @@ func (s *Server) run() error {
 	} else {
 		s.replayLog = log
 		s.replayLogID = s.app.Store.ID
+		s.boundReplayID = s.app.Store.ID
 		s.replayHealth = log.status()
 	}
 	defer func() {
@@ -1941,6 +1944,9 @@ func (s *Server) rebindReplayLog() {
 		return
 	}
 	from := s.replayLogID
+	if from == "" {
+		from = s.boundReplayID
+	}
 	s.sequence++
 	seq := s.sequence
 	boundary, bErr := json.Marshal(map[string]any{
@@ -1953,6 +1959,13 @@ func (s *Server) rebindReplayLog() {
 		}
 		_ = s.replayLog.close()
 		s.replayLog = nil
+	} else if bErr == nil && from != "" && from != id {
+		if old, err := openReplayLog(from); err == nil {
+			s.writeBoundaryLocked(old, boundary)
+			_ = old.close()
+		} else {
+			s.replayHealth = replayHealthFailed
+		}
 	}
 	s.replayLogID = ""
 	boundaryFailed := s.replayHealth == replayHealthFailed
@@ -1965,6 +1978,7 @@ func (s *Server) rebindReplayLog() {
 	}
 	s.replayLog = log
 	s.replayLogID = id
+	s.boundReplayID = id
 	if !boundaryFailed {
 		s.replayHealth = log.status()
 	}
@@ -2368,9 +2382,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			s.retryReplayLogLocked()
 		}
 		if s.replayLog == nil || s.replayLogID == "" {
-			if len(s.pendingGap) == 0 {
-				s.pendingGap = append([]byte(nil), data...)
-			}
+			s.noteOmittedLocked(data)
 			s.replayHealth = replayHealthFailed
 			return
 		}
@@ -2402,9 +2414,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 		s.replayLog = nil
 		s.replayLogID = ""
 		if !s.retryReplayLogLocked() {
-			if len(s.pendingGap) == 0 {
-				s.pendingGap = append([]byte(nil), data...)
-			}
+			s.noteOmittedLocked(data)
 			s.replayHealth = replayHealthFailed
 			return
 		}
@@ -2415,9 +2425,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 				return
 			}
 			s.noteReplayWriteErrorLocked(err)
-			if len(s.pendingGap) == 0 {
-				s.pendingGap = append([]byte(nil), data...)
-			}
+			s.noteOmittedLocked(data)
 			_ = s.replayLog.close()
 			s.replayLog = nil
 			s.replayLogID = ""
@@ -2442,14 +2450,25 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 	s.replayHealth = replayHealthFailed
 }
 
+func (s *Server) noteOmittedLocked(data []byte) {
+	if len(s.pendingGap) == 0 {
+		s.pendingGap = append([]byte(nil), data...)
+	}
+	seq := replayLineSequence(data, 0)
+	if seq == 0 {
+		return
+	}
+	for _, have := range s.omittedSeqs {
+		if have == seq {
+			return
+		}
+	}
+	s.omittedSeqs = append(s.omittedSeqs, seq)
+}
+
 func (s *Server) flushPendingGapLocked(next []byte) {
 	if len(s.pendingGap) == 0 || bytes.Equal(s.pendingGap, next) || s.replayLog == nil {
 		return
-	}
-	seq := replayLineSequence(s.pendingGap, 0)
-	nextSeq := replayLineSequence(next, 0)
-	if nextSeq > seq {
-		seq = nextSeq - 1
 	}
 	conn := s.connectionID
 	var head struct {
@@ -2458,16 +2477,25 @@ func (s *Server) flushPendingGapLocked(next []byte) {
 	if json.Unmarshal(s.pendingGap, &head) == nil && head.ConnectionID != "" {
 		conn = head.ConnectionID
 	}
-	marker, err := json.Marshal(map[string]any{
-		"type": "replay_omitted", "sequence": seq, "connection_id": conn,
-	})
-	if err != nil {
-		return
+	seqs := append([]uint64(nil), s.omittedSeqs...)
+	if len(seqs) == 0 {
+		if seq := replayLineSequence(s.pendingGap, 0); seq > 0 {
+			seqs = []uint64{seq}
+		}
 	}
-	if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
-		return
+	for _, seq := range seqs {
+		marker, err := json.Marshal(map[string]any{
+			"type": "replay_omitted", "sequence": seq, "connection_id": conn,
+		})
+		if err != nil {
+			return
+		}
+		if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
+			return
+		}
 	}
 	s.pendingGap = nil
+	s.omittedSeqs = nil
 }
 
 func (s *Server) noteReplayWriteErrorLocked(err error) {
@@ -2498,6 +2526,7 @@ func (s *Server) retryReplayLogLocked() bool {
 	}
 	s.replayLog = log
 	s.replayLogID = id
+	s.boundReplayID = id
 	s.replayHealth = log.status()
 	return true
 }
