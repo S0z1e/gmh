@@ -1402,4 +1402,69 @@ func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.
 	}
 }
 
+func TestCaseAliasRenameAndDeleteMoveTheQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	for _, id := range []string{"mixed-queue", "alias-gone"} {
+		other, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+			t.Fatal(err)
+		}
+		other.Close()
+	}
+	boundary := []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"c1","from_session":"mixed-queue","to_session":"elsewhere"}`)
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("mixed-queue", boundary)
+	s.queueBoundaryLocked("alias-gone", []byte(`{"type":"replay_boundary","sequence":1,"connection_id":"c-gone"}`))
+	s.writeMu.Unlock()
+
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "MIXED-QUEUE", New: "mixed-renamed"})
+	s.writeMu.Lock()
+	left := len(s.pendingBoundaries["mixed-queue"]) + len(s.pendingBoundaries["MIXED-QUEUE"])
+	moved := len(s.pendingBoundaries["mixed-renamed"])
+	s.writeMu.Unlock()
+	if left != 0 || moved != 1 {
+		t.Fatalf("case-alias rename left=%d moved=%d", left, moved)
+	}
+
+	s.doControl(Request{ID: "del", Type: "delete_session", Session: "ALIAS-GONE"})
+	s.writeMu.Lock()
+	gone := len(s.pendingBoundaries["alias-gone"]) + len(s.pendingBoundaries["ALIAS-GONE"])
+	s.writeMu.Unlock()
+	if gone != 0 {
+		t.Fatalf("case-alias delete left %d queued boundaries", gone)
+	}
+}
+
+func TestRecoveryCreatesTheBoundaryForALiveSessionWithoutAReplayFile(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	other, err := session.Open("live-unlogged", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "stay"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	boundary := []byte(`{"type":"replay_boundary","sequence":3,"connection_id":"c-live","from_session":"live-unlogged","to_session":"next"}`)
+	s.queueBoundaryLocked("live-unlogged", boundary)
+	s.recoverQueuedLogsLocked()
+	path, err := replayLogPath("live-unlogged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("live session did not receive its boundary: %s", raw)
+	}
+	if len(s.pendingBoundaries["live-unlogged"]) != 0 {
+		t.Fatal("boundary stayed queued after the live session accepted it")
+	}
+}
+
 func (w *blockingWriter) Close() error { w.unblock(); return nil }

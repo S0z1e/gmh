@@ -136,6 +136,16 @@ func ensureReplayDirectory() (string, error) {
 }
 
 func openReplayLog(sessionID string) (*replayLog, error) {
+	return openReplayLogFlags(sessionID, os.O_CREATE|os.O_RDWR)
+}
+
+// openReplayLogExisting refuses to create the file. Recovery uses it so a
+// rename or delete that lands before the open cannot be undone by O_CREATE.
+func openReplayLogExisting(sessionID string) (*replayLog, error) {
+	return openReplayLogFlags(sessionID, os.O_RDWR)
+}
+
+func openReplayLogFlags(sessionID string, flags int) (*replayLog, error) {
 	path, err := replayLogPath(sessionID)
 	if err != nil {
 		return nil, err
@@ -143,7 +153,7 @@ func openReplayLog(sessionID string) (*replayLog, error) {
 	if _, err := ensureReplayDirectory(); err != nil {
 		return nil, err
 	}
-	f, err := openReplayFile(sessionID, os.O_CREATE|os.O_RDWR)
+	f, err := openReplayFile(sessionID, flags)
 	if err != nil {
 		return nil, err
 	}

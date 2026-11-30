@@ -1005,6 +1005,22 @@ func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
 	return view
 }
 
+func replaySessionLive(id string) bool {
+	if err := session.ValidateSessionID(id); err != nil {
+		return false
+	}
+	ids, err := session.SessionIDs()
+	if err != nil {
+		return false
+	}
+	for _, have := range ids {
+		if have == id {
+			return true
+		}
+	}
+	return false
+}
+
 func replayFileExists(sessionID string) bool {
 	path, err := replayLogPath(sessionID)
 	if err != nil {
@@ -1040,12 +1056,17 @@ func (s *Server) recoverQueuedLogsLocked() {
 		if own {
 			log = savedLog
 		} else {
-			if !replayFileExists(id) {
-				// Opening would create a file that rename or delete already removed.
+			var err error
+			// Never create a path that rename or delete already removed. A session
+			// that still exists may get its first file, because the boundary has
+			// nowhere else to go.
+			if replayFileExists(id) {
+				log, err = openReplayLogExisting(id)
+			} else if replaySessionLive(id) {
+				log, err = openReplayLog(id)
+			} else {
 				continue
 			}
-			var err error
-			log, err = openReplayLog(id)
 			if err != nil {
 				continue
 			}
@@ -1092,8 +1113,34 @@ func (s *Server) clearReplayQueueLocked(id string) {
 	if id == "" {
 		return
 	}
-	delete(s.replayGaps, id)
-	delete(s.pendingBoundaries, id)
+	for _, key := range s.replayQueueKeysLocked(id) {
+		delete(s.replayGaps, key)
+		delete(s.pendingBoundaries, key)
+	}
+}
+
+// replayQueueKeysLocked returns every queued id that names the same session,
+// including a case alias. The caller holds writeMu.
+func (s *Server) replayQueueKeysLocked(id string) []string {
+	if id == "" {
+		return nil
+	}
+	keys := []string{id}
+	seen := map[string]bool{id: true}
+	consider := func(key string) {
+		if key == "" || seen[key] || !strings.EqualFold(key, id) {
+			return
+		}
+		seen[key] = true
+		keys = append(keys, key)
+	}
+	for key := range s.replayGaps {
+		consider(key)
+	}
+	for key := range s.pendingBoundaries {
+		consider(key)
+	}
+	return keys
 }
 
 func capCovers(after, capAt uint64) bool {
@@ -1953,8 +2000,16 @@ func (s *Server) doControl(req Request) {
 		}
 		err := s.app.RenameSession(req.Name, req.New)
 		if err == nil && !owned {
+			// The queue is keyed by the id this process stored, which may differ in
+			// case from the request. Move every alias onto the name now on disk.
+			to := req.New
+			if canonical, canonErr := session.CanonicalSessionID(req.New); canonErr == nil && canonical != "" {
+				to = canonical
+			}
 			s.writeMu.Lock()
-			s.moveReplayQueueLocked(req.Name, req.New)
+			for _, key := range s.replayQueueKeysLocked(req.Name) {
+				s.moveReplayQueueLocked(key, to)
+			}
 			s.writeMu.Unlock()
 		}
 		if owned {
@@ -2136,17 +2191,19 @@ func (s *Server) rebindReplayLog() {
 	}
 	if s.replayLog != nil && from != "" && from != id {
 		s.replayLogID = from
-		s.flushGapLocked(from, nil, false)
-		s.drainBoundariesLocked(from, false)
+		// The session writer was released before this rebind. Another process may
+		// already have resumed the file, so this drain must not rotate it.
+		s.flushGapLocked(from, nil, true)
+		s.drainBoundariesLocked(from, true)
 		_ = s.replayLog.close()
 		s.replayLog = nil
 		s.replayLogID = ""
 	} else if from != "" && from != id && len(s.pendingBoundaries[from]) > 0 {
-		if old, err := openReplayLog(from); err == nil {
+		if old, err := openReplayLogExisting(from); err == nil {
 			s.replayLog = old
 			s.replayLogID = from
-			s.flushGapLocked(from, nil, false)
-			s.drainBoundariesLocked(from, false)
+			s.flushGapLocked(from, nil, true)
+			s.drainBoundariesLocked(from, true)
 			_ = old.close()
 			s.replayLog = nil
 			s.replayLogID = ""

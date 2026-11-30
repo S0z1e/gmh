@@ -380,6 +380,12 @@ func artifactEntries() ([]os.DirEntry, error) {
 	}
 }
 
+// CanonicalSessionID returns the transcript basename for id. A case alias
+// resolves to the name already on disk; an unknown id is returned unchanged.
+func CanonicalSessionID(id string) (string, error) {
+	return canonicalSessionID(id)
+}
+
 // Filesystem aliases select the existing basename so recovery backups and
 // sidecars are found consistently on case-insensitive filesystems.
 func canonicalSessionID(id string) (string, error) {
