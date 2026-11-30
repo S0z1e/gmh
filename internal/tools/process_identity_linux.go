@@ -697,6 +697,12 @@ func collectAndVerifyLinuxCandidates(proof *processGroupProof, id ProcessIdentit
 		}
 		meta, merr := inspectLinuxProcMetaFn(pid)
 		if merr != nil {
+			if isFDLimitErr(merr) {
+				// One unread /proc entry can hide a live member. Keep scanning
+				// the rest, but never report the group as fully cleaned.
+				handleErr = merr
+				continue
+			}
 			if isProcessAccessError(merr) {
 				if pid == id.PID || proof.KnownMembers[pid] != "" {
 					handleErr = merr
@@ -1239,6 +1245,8 @@ func stopAdoptedProcessGroupAfterExitPass(proof *processGroupProof, id ProcessId
 
 	if handleErr != nil {
 		if isFDLimitErr(handleErr) {
+			// The scan could not read every live member. Signalling the known
+			// ones must not turn that shortage into a successful cleanup.
 			if fdErr := stopKnownMembersFDFree(*proof, handleErr); fdErr != nil {
 				return anySignalled, false, liveMembers, fdErr
 			}
