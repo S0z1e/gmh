@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,8 +95,8 @@ func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
 	}
 	notice := d.waitFor("notice", 5*time.Second)
 	text, _ := notice["text"].(string)
-	if text == "" || notice["error"] != nil {
-		t.Fatalf("missing one-time notice: %v", notice)
+	if text == "" || notice["error"] != nil || notice["status"] != "info" {
+		t.Fatalf("missing one-time info notice: %v", notice)
 	}
 	d.send(map[string]any{"id": "usage", "type": "usage"})
 	usage := d.waitFor("response", 5*time.Second)
@@ -193,6 +194,11 @@ func TestGetStateLabelsCapsIndependentlyBeforeATurn(t *testing.T) {
 	if label["cost_cap"] != "none" || label["session_cost_cap"] != "enforced" || label["limits"] == nil {
 		t.Fatalf("pre-turn labels were not independent: %v", data["budget"])
 	}
+	notice := d.waitFor("notice", 5*time.Second)
+	text, _ := notice["text"].(string)
+	if !strings.Contains(text, "no turn cost cap") || strings.Contains(text, "session cost cap configured") || notice["status"] != "info" {
+		t.Fatalf("session cap suppressed the missing turn-cap notice: %v", notice)
+	}
 	d.quit(t)
 }
 
@@ -205,12 +211,12 @@ func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		data = append([]byte(`{"turnBudget":{"maxCostUSD":1},`), data[1:]...)
+		data = append([]byte(`{"turnBudget":{"maxCostUSD":1,"maxSessionCostUSD":1},`), data[1:]...)
 		if err := os.WriteFile(path, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	})
-	if a.NoCostCapNotice != "" || a.Cfg.TurnBudget == nil || a.Cfg.TurnBudget.MaxCostUSD == nil || *a.Cfg.TurnBudget.MaxCostUSD != cost {
+	if a.NoCostCapNotice != "" || a.Cfg.TurnBudget == nil || a.Cfg.TurnBudget.MaxCostUSD == nil || *a.Cfg.TurnBudget.MaxCostUSD != cost || a.Cfg.TurnBudget.MaxSessionCostUSD == nil {
 		t.Fatalf("cap was not configured or notice fired: notice=%q policy=%+v", a.NoCostCapNotice, a.Cfg.TurnBudget)
 	}
 	d := startDriver(t, a, runner)

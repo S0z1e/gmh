@@ -693,10 +693,10 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 }
 
 // noteNoCostCap records a non-blocking notice when this session's model
-// has a usable price schedule and neither dollar cap is configured.
-// It is stored on the session and shown at most once, including across
-// resume of the same session. The in-memory notice is set only when this
-// call is the one that records it.
+// has a usable price schedule and a dollar cap is not configured. A turn
+// cap and a session cap are noticed separately. Each is stored on the
+// session and shown at most once, including across resume. The in-memory
+// notice is set only when this call records one.
 func (a *App) noteNoCostCap() bool {
 	if a == nil {
 		return false
@@ -706,10 +706,13 @@ func (a *App) noteNoCostCap() bool {
 		return false
 	}
 	limits, err := a.Cfg.TurnBudget.Resolve()
-	if err != nil || limits.CostUSD > 0 || limits.SessionCostUSD > 0 {
+	if err != nil {
 		return false
 	}
 	text := noCostCapText(a.Store.ID, limits)
+	if text == "" {
+		return false
+	}
 	prior, err := a.Store.NoCostCapText()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "warning: could not read no-cost-cap notice: %v\n", err)
@@ -733,11 +736,21 @@ func (a *App) announceNoCostCap() {
 	if !a.noteNoCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
 		return
 	}
-	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, SessionID: a.Store.ID, Text: a.NoCostCapNotice})
+	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, NoticeLevel: "info", SessionID: a.Store.ID, Text: a.NoCostCapNotice})
 }
 
 func noCostCapText(sessionID string, limits turnbudget.Limits) string {
-	parts := []string{fmt.Sprintf("no cost cap configured for session %s", sessionID)}
+	var missing []string
+	if turnbudget.CostCapState(limits.CostUSD, true) == turnbudget.CostCapNone {
+		missing = append(missing, "turn")
+	}
+	if turnbudget.CostCapState(limits.SessionCostUSD, true) == turnbudget.CostCapNone {
+		missing = append(missing, "session")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("no %s cost cap configured for session %s", strings.Join(missing, " or "), sessionID)}
 	if limits.Tokens > 0 {
 		parts = append(parts, fmt.Sprintf("turn token cap still applies (max %d tokens)", limits.Tokens))
 	}

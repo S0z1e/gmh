@@ -354,8 +354,10 @@ alone does not mean a configured cap was skipped: with `cost_cap: "none"`
 there was no cap. `limits` is included before a turn has run. `lower_bound: true`
 means non-strict enforcement used a recorded subtotal that can be below real
 spend. Neither `unenforced` nor `lower_bound` is a successful or complete cap.
-A session whose model has rates and no dollar cap also emits one `notice`
-event. Later `get_state` and `usage` polls do not repeat it, and resume of
-that session does not emit it again. It is not an error.
+A session whose model has rates and a disabled dollar cap also emits one
+`notice` event with `status: "info"` for each missing cap (turn, session, or
+both). Later `get_state` and `usage` polls do not repeat it, and resume of
+that session does not emit it again. `status: "info"` is not an error or a
+warning; a notice without that status is an operational warning.
 A resource deadline is not a user abort. Expired approval/question/continuation requests no
 longer accept replies; the client should dismiss pending prompts on settlement.

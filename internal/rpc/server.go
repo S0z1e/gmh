@@ -287,7 +287,7 @@ func (s *Server) run() error {
 	})
 	if s.app.NoCostCapNotice != "" {
 		fmt.Fprintln(os.Stderr, "notice: "+s.app.NoCostCapNotice)
-		s.writeEvent(Event{Type: "notice", Text: s.app.NoCostCapNotice})
+		s.writeEvent(Event{Type: "notice", Text: s.app.NoCostCapNotice, Status: "info"})
 	}
 	s.noticeMu.Lock()
 	s.readySent = true
@@ -1293,7 +1293,7 @@ func (s *Server) failContinuations(err error) {
 // and turnOutcome need no locking.
 func (s *Server) onEvent(ev agent.Event) {
 	if ev.Kind == agent.EventNotice {
-		e := Event{Type: "notice", Session: ev.SessionID, Text: ev.Text, Job: ev.JobID}
+		e := Event{Type: "notice", Session: ev.SessionID, Text: ev.Text, Job: ev.JobID, Status: ev.NoticeLevel}
 		if ev.Err != nil {
 			e.Error = ev.Err.Error()
 		}

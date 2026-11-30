@@ -59,9 +59,9 @@
   explicit `0` are the same disabled cap, not an enforced one. A positive cap
   that cannot be priced is `"unenforced"`; a priced positive cap is
   `"enforced"`. When the active model has a usable price schedule and both
-  dollar caps are disabled, the process prints one non-error notice for that
-  session (`notice: no cost cap configured ...`) and RPC emits it once as a
-  `notice` event. Switching to a priced model, or starting or resuming a
+  dollar cap is disabled, the process prints one non-error notice naming each
+  missing cap (`notice: no turn or session cost cap configured ...`). RPC emits
+  it once as a `notice` with `status: "info"`. Switching to a priced model, or starting or resuming a
   session, prints it if that session has not seen it. Resume of a session that
   already saw it does not print it again. `/usage` keeps reporting
   `cost cap: none; session cost cap: none` after the notice, including across
