@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"os"
-	"strings"
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
@@ -18,11 +16,11 @@ import (
 func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace) {
 	c.usageAttempts++
 	invalid := trace.Usage != nil && !trace.Usage.Valid()
-	if !trace.RejectedBeforeInference() {
-		failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
-		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
-	}
+	failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
 	if c.Session == nil {
+		if !trace.RejectedBeforeInference() {
+			c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
+		}
 		return
 	}
 	record := session.UsageAttempt{ID: trace.ID, Operation: operation, Attempt: attempt, Request: trace}
@@ -35,13 +33,43 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 			}
 		}
 	}
-	if err := c.Session.RecordUsage(record); err != nil && c.persistErr == nil {
-		if errors.Is(err, session.ErrInvalidProviderUsage) && !c.invalidUsageStopsTurn() {
-			fmt.Fprintf(os.Stderr, "warning: provider usage was invalid and was recorded as unknown; the turn continues because no active cap requires complete evidence\n")
-		} else {
-			c.persistErr = fmt.Errorf("save provider usage: %w", err)
+	err := c.Session.RecordUsage(record)
+	quarantined := false
+	if errors.Is(err, session.ErrInvalidProviderUsage) {
+		// The journal kept the attempt and dropped its counters. The tracker
+		// must see that gap instead of the counters it dropped, and must not
+		// also count the wire report: one attempt is one gap.
+		trace.Usage = nil
+		trace.TokensComplete = false
+		trace.PriceCountsComplete = false
+		err = nil
+		quarantined = true
+		if !c.invalidUsageStopsTurn() {
+			c.emit(Event{Kind: EventNotice, Text: "provider usage was invalid and was recorded as unknown"})
 		}
 	}
+	if !trace.RejectedBeforeInference() {
+		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
+	}
+	if err != nil {
+		c.noteStorageErr(fmt.Errorf("save provider usage: %w", err))
+	} else if quarantined && c.persistErr == nil && c.meteringGapStopsTurn() {
+		// Only a report the journal quarantined gets the sentinel. A missing
+		// report is the tracker's gap and must not look like a storage error.
+		// Strict mode stops on it; non-strict mode only once the bound is crossed.
+		c.persistErr = errInvalidProviderUsage
+	}
+}
+
+// meteringGapStopsTurn reports whether this incomplete report ends the turn.
+// Strict mode stops on the report itself. Non-strict mode stops only when the
+// tracker has already recorded the gap and refused another attempt.
+func (c *Config) meteringGapStopsTurn() bool {
+	if c.invalidUsageStopsTurn() {
+		return true
+	}
+	r := c.resources
+	return r != nil && r.failure != nil
 }
 
 // invalidUsageStopsTurn reports whether a malformed provider report ends
@@ -56,17 +84,35 @@ func (c *Config) invalidUsageStopsTurn() bool {
 	return c.resources.tracker.State().Limits.StrictMetering
 }
 
-func isQuarantinedProviderUsage(err error) bool {
-	return errors.Is(err, session.ErrInvalidProviderUsage)
-}
+// errInvalidTurnUsage is an overflow while folding a valid provider report
+// into the turn's running total. It is quarantined usage, not a journal
+// failure: the ledger already recorded the attempt's coverage gap.
+var errInvalidTurnUsage = errors.New("invalid or overflowing turn usage")
 
+// errInvalidProviderUsage is a provider report the journal quarantined, or
+// whose counters cannot be added to the turn total. Wrapping the session
+// sentinel lets errors.Is classify it without matching error text.
+var errInvalidProviderUsage = fmt.Errorf("invalid or overflowing provider usage: %w", session.ErrInvalidProviderUsage)
+
+// persistErrIsQuarantine reports a metering gap that must not hide a budget
+// stop or block its task outcome. A joined storage error is not one: errors.Is
+// would still see the sentinel inside it.
 func persistErrIsQuarantine(err error) bool {
 	if err == nil {
 		return false
 	}
-	text := err.Error()
-	return isQuarantinedProviderUsage(err) || strings.Contains(text, session.ErrInvalidProviderUsage.Error()) || strings.Contains(text, "invalid or overflowing provider usage") || strings.Contains(text, "invalid provider usage counters")
+	var joined *joinedPersistErr
+	if errors.As(err, &joined) {
+		return false
+	}
+	return errors.Is(err, session.ErrInvalidProviderUsage) || errors.Is(err, errInvalidTurnUsage)
 }
+
+// joinedPersistErr keeps a storage failure distinct from a usage quarantine
+// that was already latched. errors.Join would still match the sentinel.
+type joinedPersistErr struct{ error }
+
+func (e *joinedPersistErr) Unwrap() error { return e.error }
 
 // usageGateError is a persistence failure before any provider request.
 // Summarize returns it so a compaction callback does not invent usage.
@@ -75,14 +121,24 @@ type usageGateError struct{ error }
 func (e *usageGateError) Unwrap() error { return e.error }
 
 func (c *Config) notePersistErr(err error) {
+	if err == nil || c.persistErr != nil {
+		return
+	}
+	c.persistErr = err
+}
+
+// noteStorageErr records a journal or transcript failure. A pure metering
+// sentinel is replaced: the storage error is what the turn must report, and
+// errors.Is on a joined error would still look like a quarantine.
+func (c *Config) noteStorageErr(err error) {
 	if err == nil {
 		return
 	}
-	if c.persistErr == nil {
+	if c.persistErr == nil || persistErrIsQuarantine(c.persistErr) {
 		c.persistErr = err
 		return
 	}
-	c.persistErr = errors.Join(c.persistErr, err)
+	c.persistErr = &joinedPersistErr{errors.Join(c.persistErr, err)}
 }
 
 func usageGateFrom(err error) *usageGateError {
@@ -101,7 +157,7 @@ func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
 		return
 	}
 	if c.persistErr == nil && c.invalidUsageStopsTurn() {
-		c.persistErr = fmt.Errorf("invalid or overflowing turn usage")
+		c.persistErr = errInvalidTurnUsage
 	}
 }
 
@@ -109,10 +165,13 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 	requestCtx := llm.WithRequestObserver(ctx, func(trace llm.RequestTrace) {
 		if trace.Usage != nil && trace.Usage.Valid() && spent.CanAdd(*trace.Usage) {
 			spent.Add(*trace.Usage)
-		} else if trace.Usage != nil && !trace.Usage.Valid() && c.persistErr == nil && c.invalidUsageStopsTurn() {
-			c.persistErr = fmt.Errorf("invalid or overflowing provider usage")
 		}
+		// Record first. A wire-invalid report is quarantined there, and a
+		// journal failure must not be dropped because a sentinel was set first.
 		c.recordAttempt(operation, attempt, trace)
+		if trace.Usage != nil && !trace.Usage.Valid() && persistErrIsQuarantine(c.persistErr) && c.invalidUsageStopsTurn() && !errors.Is(c.persistErr, session.ErrInvalidProviderUsage) {
+			c.persistErr = errInvalidProviderUsage
+		}
 		if c.TraceRequests {
 			c.emit(Event{Kind: EventLLMRequest, Request: &trace, Operation: operation, Attempt: attempt})
 			if c.Session != nil {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"strings"
 	"time"
 
@@ -109,7 +108,7 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 				return parent, func() {}, err
 			}
 			if b.State().BaselineIncomplete {
-				fmt.Fprintf(os.Stderr, "warning: session %s metering baseline is incomplete; enforcing budgets against recorded lower-bound usage\n", c.Session.ID)
+				c.emit(Event{Kind: EventNotice, SessionID: c.Session.ID, Text: fmt.Sprintf("session %s metering baseline is incomplete; enforcing budgets against recorded lower-bound usage", c.Session.ID)})
 			}
 		}
 	}
@@ -134,14 +133,15 @@ func (c *Config) warnUnenforcedCostCap(state turnbudget.State) {
 		c.resources.warned = true
 	}
 	reason := state.CostCapUnenforcedReason
-	if reason == "" {
-		reason = "recorded cost is a lower bound"
-	}
-	session := ""
+	sessionID := ""
 	if c.Session != nil {
-		session = " " + c.Session.ID
+		sessionID = c.Session.ID
 	}
-	fmt.Fprintf(os.Stderr, "warning: cost cap is not enforced%s: %s\n", session, reason)
+	text := "cost cap is not enforced: " + reason
+	if sessionID != "" {
+		text = "cost cap is not enforced for session " + sessionID + ": " + reason
+	}
+	c.emit(Event{Kind: EventNotice, SessionID: sessionID, Text: text})
 }
 
 // budgetError checks exhaustion, not equality: an exact-cap final response is
@@ -221,7 +221,6 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {
 		r.failure = err
 	}
-	c.warnUnenforcedCostCap(r.tracker.State())
 }
 
 func (c *Config) budgetTerminal(e Event) Event {
@@ -261,7 +260,7 @@ func (c *Config) budgetTerminal(e Event) Event {
 			Budget  *turnbudget.State `json:"budget,omitempty"`
 		}{OutcomeIncomplete, reason, err.Error(), state})
 		if marshalErr != nil {
-			c.persistErr = fmt.Errorf("encode budget outcome: %w", marshalErr)
+			c.noteStorageErr(fmt.Errorf("encode budget outcome: %w", marshalErr))
 		} else {
 			c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: "[harness task outcome]\n" + string(data)})
 		}

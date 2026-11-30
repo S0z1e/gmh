@@ -133,11 +133,7 @@ func (r *Runner) unenforcedCostNote() string {
 	if !ok || !state.HasUnenforcedCostCap() {
 		return ""
 	}
-	reason := state.CostCapUnenforcedReason
-	if reason == "" {
-		reason = "recorded cost is a lower bound"
-	}
-	return "cost cap not enforced: " + reason
+	return "cost cap not enforced: " + state.CostCapUnenforcedReason
 }
 
 func (r *Runner) SessionUsageComplete() bool {
