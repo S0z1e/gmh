@@ -156,6 +156,7 @@ type Server struct {
 	replayHold    [][]byte
 	skippedSeqs   []uint64 // oversized events omitted individually, guarded by writeMu
 	pendingGap    []byte   // an event whose durable write failed, guarded by writeMu
+	pendingGapID  string   // session that pendingGap belongs to
 	omittedSeqs   []uint64 // sequences withheld while that marker is pending
 	replayWG      sync.WaitGroup
 	replayMu      sync.Mutex
@@ -1994,7 +1995,9 @@ func (s *Server) rebindReplayLog() {
 	s.replayLog = log
 	s.replayLogID = id
 	s.boundReplayID = id
-	if !boundaryFailed {
+	if s.pendingGapID != "" && s.pendingGapID != id {
+		s.replayHealth = replayHealthFailed
+	} else if !boundaryFailed {
 		s.replayHealth = log.status()
 	}
 	if bErr == nil && from != "" && from != id {
@@ -2469,6 +2472,10 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 func (s *Server) noteOmittedLocked(data []byte) {
 	if len(s.pendingGap) == 0 {
 		s.pendingGap = append([]byte(nil), data...)
+		s.pendingGapID = s.replayLogID
+		if s.pendingGapID == "" {
+			s.pendingGapID = s.boundReplayID
+		}
 	}
 	seq := replayLineSequence(data, 0)
 	if seq == 0 {
@@ -2484,6 +2491,9 @@ func (s *Server) noteOmittedLocked(data []byte) {
 
 func (s *Server) flushPendingGapLocked(next []byte) {
 	if len(s.pendingGap) == 0 || bytes.Equal(s.pendingGap, next) || s.replayLog == nil {
+		return
+	}
+	if s.pendingGapID != "" && s.replayLogID != "" && s.pendingGapID != s.replayLogID {
 		return
 	}
 	conn := s.connectionID
@@ -2511,6 +2521,7 @@ func (s *Server) flushPendingGapLocked(next []byte) {
 		}
 	}
 	s.pendingGap = nil
+	s.pendingGapID = ""
 	s.omittedSeqs = nil
 }
 
