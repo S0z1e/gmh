@@ -83,9 +83,9 @@ func TestRPCEventCorrelationAcrossRepeatedToolIDs(t *testing.T) {
 	calls := 0
 	s.app.Cfg.Client.HTTP.Transport = usageRegressionTransport(func(*http.Request) (*http.Response, error) {
 		calls++
-		body := "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\n\ndata: [DONE]\n\n"
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
 		if calls%2 == 1 {
-			body = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","type":"function","function":{"name":"read","arguments":"{\"path\":\"input.txt\"}"}}]}}]}` + "\n\ndata: [DONE]\n\n"
+			body = `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"same","type":"function","function":{"name":"read","arguments":"{\"path\":\"input.txt\"}"}}]},"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}]}` + "\n\ndata: [DONE]\n\n"
 		}
 		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})

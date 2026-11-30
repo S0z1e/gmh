@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/turnbudget"
 	"testing"
 )
 
@@ -27,6 +28,7 @@ func TestUsageRegressionAnthropicInvalidRawCounters(t *testing.T) {
 				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n" +
 				"data: {\"type\":\"message_stop\"}\n\n"
 			c, s := usageRegressionConfig(t, body)
+			c.TurnBudget = &turnbudget.Policy{StrictMetering: capBool(true)}
 			c.Client.API = "anthropic"
 			_, spent, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "hello"}})
 			totals, loadErr := s.UsageTotals()

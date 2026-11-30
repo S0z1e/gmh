@@ -46,9 +46,12 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 		return parent, func() {}, err
 	}
 	limits := b.State().Limits
-	if c.Session != nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+	if c.Session != nil {
 		totals, err := c.Session.UsageTotals()
-		if err != nil {
+		if err == nil && !limits.StrictMetering {
+			b.SeedConsecutiveUnmetered(totals.TrailingUnmeteredAttempts(limits.CostUSD > 0 || limits.SessionCostUSD > 0))
+		}
+		if err != nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
 			unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: err.Error()}
 			if limits.SessionTokens == 0 {
 				unavail.Resource = "session_cost_usd"
@@ -56,56 +59,58 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 			c.resources.failure = unavail
 			return parent, func() {}, unavail
 		}
-		costComplete := totals.UnpricedAttempts() == 0 && !totals.LegacyHistory && !totals.RecoveryGap && !totals.LowerBound
-		if totals.RecoveryGap {
-			recovery, recErr := c.Session.UsageRecovery()
-			if recErr != nil {
-				unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: recErr.Error()}
-				c.resources.failure = unavail
-				return parent, func() {}, unavail
-			}
-			if limits.StrictMetering && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
-				blocked := session.BlockingUsageError(recovery.Artifacts)
-				resource := "session_tokens"
-				if limits.SessionTokens == 0 {
-					resource = "session_cost_usd"
+		if err == nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+			costComplete := totals.UnpricedAttempts() == 0 && !totals.LegacyHistory && !totals.RecoveryGap && !totals.LowerBound
+			if totals.RecoveryGap {
+				recovery, recErr := c.Session.UsageRecovery()
+				if recErr != nil {
+					unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: recErr.Error()}
+					c.resources.failure = unavail
+					return parent, func() {}, unavail
 				}
-				unavail := &turnbudget.Unavailable{Resource: resource, Reason: blocked.Error()}
-				c.resources.failure = unavail
-				return parent, func() {}, unavail
-			}
-		}
-		tokensComplete := totals.TokenCountsComplete()
-		seed := b.SeedSessionUsage
-		if limits.StrictMetering {
-			needTokensBlock := limits.SessionTokens > 0 && !tokensComplete && !totals.LowerBoundTokensAccepted()
-			needCostBlock := limits.SessionCostUSD > 0 && !costComplete && !totals.LowerBoundCostAccepted()
-			if needTokensBlock || needCostBlock {
-				resource := "session_tokens"
-				if !needTokensBlock {
-					resource = "session_cost_usd"
+				if limits.StrictMetering && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+					blocked := session.BlockingUsageError(recovery.Artifacts)
+					resource := "session_tokens"
+					if limits.SessionTokens == 0 {
+						resource = "session_cost_usd"
+					}
+					unavail := &turnbudget.Unavailable{Resource: resource, Reason: blocked.Error()}
+					c.resources.failure = unavail
+					return parent, func() {}, unavail
 				}
-				rootHint := "<project>"
-				if c.Exec != nil && c.Exec.Root != "" {
-					rootHint = c.Exec.Root
-				}
-				unavail := &turnbudget.Unavailable{
-					Resource: resource,
-					Reason:   session.IncompleteUsageError(c.Session.ID, rootHint, totals),
-				}
-				c.resources.failure = unavail
-				return parent, func() {}, unavail
 			}
-			if (limits.SessionTokens > 0 && !tokensComplete) || (limits.SessionCostUSD > 0 && !costComplete) {
-				seed = b.SeedSessionLowerBound
+			tokensComplete := totals.TokenCountsComplete()
+			seed := b.SeedSessionUsage
+			if limits.StrictMetering {
+				needTokensBlock := limits.SessionTokens > 0 && !tokensComplete && !totals.LowerBoundTokensAccepted()
+				needCostBlock := limits.SessionCostUSD > 0 && !costComplete && !totals.LowerBoundCostAccepted()
+				if needTokensBlock || needCostBlock {
+					resource := "session_tokens"
+					if !needTokensBlock {
+						resource = "session_cost_usd"
+					}
+					rootHint := "<project>"
+					if c.Exec != nil && c.Exec.Root != "" {
+						rootHint = c.Exec.Root
+					}
+					unavail := &turnbudget.Unavailable{
+						Resource: resource,
+						Reason:   session.IncompleteUsageError(c.Session.ID, rootHint, totals),
+					}
+					c.resources.failure = unavail
+					return parent, func() {}, unavail
+				}
+				if (limits.SessionTokens > 0 && !tokensComplete) || (limits.SessionCostUSD > 0 && !costComplete) {
+					seed = b.SeedSessionLowerBound
+				}
 			}
-		}
-		if err := seed(int64(totals.Usage.TotalTokens), totals.ExactCost(), tokensComplete, costComplete); err != nil {
-			c.resources.failure = err
-			return parent, func() {}, err
-		}
-		if b.State().BaselineIncomplete {
-			fmt.Fprintf(os.Stderr, "warning: session %s metering baseline is incomplete; enforcing budgets against recorded lower-bound usage\n", c.Session.ID)
+			if err := seed(int64(totals.Usage.TotalTokens), totals.ExactCost(), tokensComplete, costComplete); err != nil {
+				c.resources.failure = err
+				return parent, func() {}, err
+			}
+			if b.State().BaselineIncomplete {
+				fmt.Fprintf(os.Stderr, "warning: session %s metering baseline is incomplete; enforcing budgets against recorded lower-bound usage\n", c.Session.ID)
+			}
 		}
 	}
 	c.warnUnenforcedCostCap(b.State())
@@ -177,13 +182,14 @@ func (c *Config) canRequestForSteering() bool {
 	return r.failure == nil && (r.tracker == nil || r.tracker.CheckRequest(time.Now()) == nil)
 }
 
-func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete bool) {
+func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete, failed bool) {
 	r := c.resources
 	if r == nil || r.tracker == nil {
 		return
 	}
 	r.attempts++
 	var measured turnbudget.Usage
+	measured.FailedAttempt = failed
 	if usage != nil {
 		u := *usage
 		tokens := int64(u.TotalTokens)
@@ -194,11 +200,23 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 		}
 		measured.Tokens = &tokens
 		measured.TokensPartial = !tokensComplete
+		if !u.Valid() {
+			bad := int64(-1)
+			measured.Tokens = &bad
+			measured.TokensPartial = false
+		}
 		if priceCountsComplete && (r.api != "anthropic" || r.rates.CacheWriteConfigured) && tokens >= 0 && tokens == int64(u.PromptTokens)+int64(u.CompletionTokens) {
 			if cost, known := r.rates.BudgetCost(u, started); known {
 				measured.ExactCostUSD = cost
 			}
 		}
+	} else if !tokensComplete {
+		measured.TokensPartial = true
+	}
+	// No active dollar cap means a missing price is not a metering gap.
+	// A malformed token count stays malformed; skipping the price must not hide it.
+	if measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) && r.tracker.State().Limits.CostUSD == 0 && r.tracker.State().Limits.SessionCostUSD == 0 {
+		measured.CostNotMetered = true
 	}
 	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {
 		r.failure = err

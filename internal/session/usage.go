@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,6 +50,8 @@ type UsageCarryForward struct {
 	PricedAttempts     int       `json:"priced_attempts,omitempty"`
 	RejectedAttempts   int       `json:"rejected_attempts,omitempty"`
 	TransientAttempts  int       `json:"transient_attempts,omitempty"`
+	TrailingTokenGaps  int       `json:"trailing_token_gaps,omitempty"`
+	TrailingUnpriced   int       `json:"trailing_unpriced,omitempty"`
 	EstimateUSD        float64   `json:"estimate_usd,omitempty"`
 	ExactEstimateUSD   string    `json:"exact_estimate_usd,omitempty"`
 	QuarantinedFile    string    `json:"quarantined_file"`
@@ -99,8 +102,14 @@ type UsageTotals struct {
 	QuarantinedFile    string    `json:"quarantined_file,omitempty"`
 	LowerBoundAccepted bool      `json:"lower_bound_accepted,omitempty"`
 	accepted           acceptedBaseline
-	lastAcceptID       string
-	exactEstimateUSD   *big.Rat // replaced on each update so snapshots stay immutable
+	// trailingTokenGaps counts the attempts since the last token-complete
+	// report, skipping rejections and transient failures. trailingUnpriced is
+	// the same run for attempts that carry no price. A failure does not reset
+	// either run.
+	trailingTokenGaps int
+	trailingUnpriced  int
+	lastAcceptID      string
+	exactEstimateUSD  *big.Rat // replaced on each update so snapshots stay immutable
 }
 
 func (t *UsageTotals) addCost(cost *big.Rat) error {
@@ -152,6 +161,12 @@ func (t *UsageTotals) addCarryForward(cf *UsageCarryForward) error {
 	if err := t.addCost(cost); err != nil {
 		return err
 	}
+	if cf.TrailingTokenGaps > t.trailingTokenGaps {
+		t.trailingTokenGaps = cf.TrailingTokenGaps
+	}
+	if cf.TrailingUnpriced > t.trailingUnpriced {
+		t.trailingUnpriced = cf.TrailingUnpriced
+	}
 	t.LowerBound = t.LowerBound || cf.LowerBound
 	t.QuarantinedFile = cf.QuarantinedFile
 	if cf.LowerBoundAccepted {
@@ -173,6 +188,7 @@ func (t *UsageTotals) add(a UsageAttempt) error {
 		t.lastAcceptID = a.ID
 		return nil
 	}
+	t.noteCoverage(a)
 	cost, err := a.exactCost()
 	if err != nil {
 		return err
@@ -248,12 +264,12 @@ func (cf UsageCarryForward) validate() error {
 	if !cf.Usage.Valid() {
 		return fmt.Errorf("invalid carry-forward usage counters")
 	}
-	for _, n := range []int{cf.Attempts, cf.InvalidAttempts, cf.UnreportedAttempts, cf.PartialAttempts, cf.PricedAttempts, cf.RejectedAttempts, cf.TransientAttempts} {
+	for _, n := range []int{cf.Attempts, cf.InvalidAttempts, cf.UnreportedAttempts, cf.PartialAttempts, cf.PricedAttempts, cf.RejectedAttempts, cf.TransientAttempts, cf.TrailingTokenGaps, cf.TrailingUnpriced} {
 		if n < 0 {
 			return fmt.Errorf("negative carry-forward attempt count")
 		}
 	}
-	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts+cf.RejectedAttempts > cf.Attempts || cf.TransientAttempts > cf.UnreportedAttempts {
+	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts+cf.RejectedAttempts > cf.Attempts || cf.TransientAttempts > cf.UnreportedAttempts || cf.TrailingTokenGaps > cf.Attempts || cf.TrailingUnpriced > cf.Attempts {
 		return fmt.Errorf("inconsistent carry-forward attempt counts")
 	}
 	if _, err := cf.exactCost(); err != nil {
@@ -782,6 +798,37 @@ func (s *Store) openUsageLocked(create bool) (*os.File, error) {
 // final attempt was lost, even after its invalid tail has been truncated.
 func (t UsageTotals) TokenCountsComplete() bool {
 	return !t.LegacyHistory && !t.RecoveryGap && !t.LowerBound && t.UnreportedAttempts == 0 && t.PartialAttempts == 0 && t.InvalidAttempts == 0
+}
+
+// noteCoverage keeps the trailing runs used to seed the next turn's bound.
+// A rejection, a transient failure, and a retryable rate-limit or gateway
+// refusal are skipped, so none of them extends or resets a run of incomplete
+// reports.
+func (t *UsageTotals) noteCoverage(a UsageAttempt) {
+	if a.Request.Outcome != "" && a.Request.Outcome != "complete" || a.Request.RejectedBeforeInference() || a.Request.TransientFailure() || a.Request.StatusCode == http.StatusTooManyRequests || a.Request.StatusCode == http.StatusForbidden {
+		return
+	}
+	if a.InvalidUsage || a.Request.Usage == nil || !a.Request.TokensComplete {
+		t.trailingTokenGaps++
+	} else {
+		t.trailingTokenGaps = 0
+	}
+	if a.EstimateUSD == nil && a.ExactEstimateUSD == "" {
+		t.trailingUnpriced++
+	} else {
+		t.trailingUnpriced = 0
+	}
+}
+
+// TrailingUnmeteredAttempts is how many of the latest finished attempts lack
+// the evidence a new turn would still need. countPriceGaps includes attempts
+// whose tokens were complete but which carry no price; rejections and
+// transient failures are already excluded from both runs.
+func (t UsageTotals) TrailingUnmeteredAttempts(countPriceGaps bool) int {
+	if countPriceGaps && t.trailingUnpriced > t.trailingTokenGaps {
+		return t.trailingUnpriced
+	}
+	return t.trailingTokenGaps
 }
 
 // LowerBoundTokensAccepted reports whether historical token metering gaps have

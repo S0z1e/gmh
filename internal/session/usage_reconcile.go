@@ -759,6 +759,8 @@ func (s *Store) stageQuarantineLocked(artifact string, opts UsageRepairOptions) 
 			PricedAttempts:     view.totals.PricedAttempts,
 			RejectedAttempts:   view.totals.RejectedAttempts,
 			TransientAttempts:  view.totals.TransientAttempts,
+			TrailingTokenGaps:  view.totals.trailingTokenGaps,
+			TrailingUnpriced:   view.totals.trailingUnpriced,
 			EstimateUSD:        estUSD,
 			ExactEstimateUSD:   exactUSD,
 			QuarantinedFile:    dest,

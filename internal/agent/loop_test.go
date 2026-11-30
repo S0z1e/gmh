@@ -656,11 +656,11 @@ func TestRunToolEndCarriesDetailAndCount(t *testing.T) {
 			name = "grep"
 			argsJSON, _ = json.Marshal(map[string]string{"pattern": "TODO"})
 		default:
-			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"done"}}]}`+"\n\n")
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`+"\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
-		fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_%d","function":{"name":%q,"arguments":%s}}]}}]}`+"\n\n", n, name, strconv.Quote(string(argsJSON)))
+		fmt.Fprintf(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_%d","function":{"name":%q,"arguments":%s}}]}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`+"\n\n", n, name, strconv.Quote(string(argsJSON)))
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer srv.Close()
