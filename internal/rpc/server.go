@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"minimalharness/internal/agent"
@@ -44,9 +45,19 @@ const (
 	maxReplayBytes     = 2 * maxOutputFrameBytes
 	maxReplayEventSize = maxOutputFrameBytes - 4096 // leave room for the response envelope
 	defaultDetachGrace = 5 * time.Second
+	// deltaCoalesceAt is the ordinary-queue fill at which streaming deltas
+	// start merging. deltaDropAt is the fill at which a merged delta that
+	// still cannot be queued is dropped, with an output_gap, instead of
+	// failing the connection.
+	deltaCoalesceAt = 0.5
+	deltaDropAt     = 0.85
 )
 
 var maxReplayEvents = 2048
+
+// observeRPCServer, when set by tests, receives the server Run is about to
+// serve. Production leaves it nil.
+var observeRPCServer func(*Server)
 
 // loadReplayHook is a test seam around the durable replay read, which must
 // not hold writeMu. Production leaves it nil.
@@ -170,6 +181,16 @@ type Server struct {
 	deltaEvent   Event
 	deltaBuf     strings.Builder
 	deltaTimer   *time.Timer
+	// deltaDropped counts text/thinking bytes omitted from stdout while the
+	// client is slow. The next frame that does fit carries them as an
+	// output_gap so the GUI can tell a stall from a short reply. Guarded by
+	// writeMu.
+	deltaDropped int
+	gapPending   bool
+	// detachCancels is read without the server lock. The default keeps a
+	// detached turn running. Tests and operators set it from
+	// HARNESS_RPC_DETACH_CANCEL before Run.
+	detachCancels atomic.Bool
 
 	workMu        sync.Mutex // guards the work queue and its state
 	work          []workItem
@@ -248,6 +269,10 @@ func (s *Server) onOutputFailure() {
 	if already {
 		return
 	}
+	// Stdout is gone, so this process cannot deliver another frame. The turn
+	// itself keeps running unless HARNESS_RPC_DETACH_CANCEL=1. Pending dialogs
+	// still fail: nobody on this connection can answer them. A later process
+	// reads the durable log.
 	s.detach()
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
@@ -260,6 +285,7 @@ func (s *Server) run() error {
 		return err
 	}
 	applyApprovalTimeout(s)
+	s.detachCancels.Store(rpcDetachCancels())
 	s.connectionID = rand.Text()
 	s.boundReplayID = s.app.Store.ID
 	if log, err := openReplayLog(s.app.Store.ID); err != nil {
@@ -280,7 +306,10 @@ func (s *Server) run() error {
 		}
 		s.writeMu.Unlock()
 	}()
-	s.output = newProtocolOutput(s.out, s.onOutputFailure)
+	s.output = newProtocolOutputWithPolicy(s.out, s.onOutputFailure, rpcOutputPolicy())
+	if observeRPCServer != nil {
+		observeRPCServer(s)
+	}
 	s.app.SetOnEvent(s.onEvent)
 	s.app.Cfg.Ask = s.ask
 	s.app.Cfg.ConfirmContinuation = s.confirmContinuation
@@ -329,7 +358,15 @@ func (s *Server) run() error {
 	}
 	s.finishReplays()
 	closeErr := s.app.Close()
-	s.flushDelta()
+	// The reader is about to drain. Deliver the gap marker for any deltas
+	// dropped while it was behind, before the queues close.
+	s.writeMu.Lock()
+	s.gapPending = s.gapPending || s.deltaDropped > 0
+	if s.gapPending {
+		s.emitOutputGapLocked()
+	}
+	s.flushDeltaLocked()
+	s.writeMu.Unlock()
 	outputErr := s.output.finish()
 	s.mu.Lock()
 	inputErr := s.inputErr
@@ -942,29 +979,48 @@ func (s *Server) handleReplay(req Request) {
 	if len(history) > 0 {
 		page.OldestSequence = history[0].sequence
 	}
-	envelope, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
-	remaining := maxOutputFrameBytes - len(envelope)
 	page.NextAfterSequence = req.AfterSequence
+	// Fit each candidate twice: once as if another event followed (has_more
+	// stays in the JSON) and once as the last event. The last event of the
+	// snapshot omits has_more, so it can be a little larger, and a page that
+	// happens to end on the snapshot must not claim another page exists.
+	var rest []replayEvent
 	for _, ev := range history {
-		if ev.sequence <= req.AfterSequence {
-			continue
+		if ev.sequence > req.AfterSequence {
+			rest = append(rest, ev)
 		}
-		if len(ev.data)+1 > remaining {
+	}
+	for i, ev := range rest {
+		trial := page
+		trial.Events = append(append([]json.RawMessage(nil), page.Events...), json.RawMessage(ev.data))
+		trial.NextAfterSequence = ev.sequence
+		trial.HasMore = i < len(rest)-1
+		if !replayPageFits(req, trial) {
 			page.HasMore = true
 			break
 		}
-		page.Events = append(page.Events, json.RawMessage(ev.data))
-		page.NextAfterSequence = ev.sequence
-		remaining -= len(ev.data) + 1
+		page = trial
 	}
-	if err != nil || len(envelope) > maxOutputFrameBytes || (page.HasMore && len(page.Events) == 0) {
+	if page.HasMore && len(page.Events) == 0 {
 		s.respond(req, nil, fmt.Errorf("replay page cannot fit the output frame limit"))
 		return
 	}
 	if !page.HasMore {
 		page.NextAfterSequence = max(req.AfterSequence, page.LatestSequence)
 	}
-	s.writeJSON(Response{ID: req.ID, Type: "response", Data: page})
+	// A page is admitted only when it fits the frame cap and the bytes still
+	// queued. Wait for the ordinary lane to drain before sending it, so a
+	// replay cannot detach a connection that is only behind on deltas.
+	if !s.writeReplayPage(req, page) {
+		s.respond(req, nil, fmt.Errorf("replay deferred: output has no room for this page"))
+	}
+}
+
+// replayPageFits reports whether page, once encoded as this request's
+// response, stays inside one output frame.
+func replayPageFits(req Request, page replayPage) bool {
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	return err == nil && len(line) <= maxOutputFrameBytes
 }
 
 func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, string, error) {
@@ -2468,6 +2524,33 @@ func rpcDetachGrace() time.Duration {
 	return defaultDetachGrace
 }
 
+// rpcOutputPolicy is how a slow client is treated while stdout is still open.
+// "drop" (the default) coalesces and drops deltas, then emits output_gap,
+// without failing the connection. "disconnect" restores the old behaviour of
+// failing the connection once the output bounds are exceeded.
+func rpcOutputPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_OUTPUT_POLICY"))) {
+	case outputPolicyDisconnect, "fail", "detach":
+		return outputPolicyDisconnect
+	default:
+		return outputPolicyDrop
+	}
+}
+
+// rpcDetachCancels reports whether losing stdout should cancel the active
+// turn. The default is no: the turn keeps running and persists, and a new
+// process replays it. Set HARNESS_RPC_DETACH_CANCEL=1 to cancel after the
+// detach grace. "0" and "false" keep the turn running even if a caller set
+// the variable empty-adjacent values.
+func rpcDetachCancels() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_DETACH_CANCEL"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) isDetached() bool {
 	s.workMu.Lock()
 	d := s.detached
@@ -2475,9 +2558,14 @@ func (s *Server) isDetached() bool {
 	return d
 }
 
-// detach stops accepting new queued turns after an output/client disconnect
-// and gives any already-running turn a bounded grace window to finish and
-// persist its transcript before cancelling.
+// detach stops accepting new queued turns after stdout fails or the client
+// disconnects. Pending dialogs fail immediately: this connection can no
+// longer answer them. The active turn is not cancelled. It keeps running and
+// persists, and a new process replays the durable log. Set
+// HARNESS_RPC_DETACH_CANCEL=1 to cancel that turn after the detach grace
+// (HARNESS_RPC_DETACH_GRACE_SECONDS, default five seconds; zero cancels at
+// once). A slow client that stays connected never reaches detach: deltas are
+// coalesced or dropped first.
 func (s *Server) detach() {
 	s.workMu.Lock()
 	s.detached = true
@@ -2492,6 +2580,9 @@ func (s *Server) detach() {
 	s.failApprovals(agent.ErrApprovalDetached)
 	s.failContinuations(agent.ErrApprovalDetached)
 	s.failQuestions(agent.ErrApprovalDetached)
+	if !s.detachCancels.Load() {
+		return
+	}
 	s.turnMu.Lock()
 	active := s.turnCancel != nil
 	s.turnMu.Unlock()
@@ -2644,9 +2735,14 @@ func (s *Server) writeEvent(ev Event) {
 		s.turnMu.Unlock()
 	}
 	ev.ConnectionID = s.connectionID
-	if (ev.Type == "text_delta" || ev.Type == "thinking_delta") && s.output != nil && s.output.pendingFrames() >= maxOutputFrames/2 {
-		s.coalesceDelta(ev)
-		return
+	if ev.Type == "text_delta" || ev.Type == "thinking_delta" {
+		if s.output != nil && !s.output.usable() {
+			return
+		}
+		if s.output != nil && s.output.pressure() >= deltaCoalesceAt {
+			s.coalesceDelta(ev)
+			return
+		}
 	}
 	s.writeJSON(ev)
 }
@@ -2691,7 +2787,24 @@ func (s *Server) flushDeltaLocked() {
 	ev.Text = s.deltaBuf.String()
 	s.deltaBuf.Reset()
 	s.deltaPending = false
-	s.writeFrameLocked(ev)
+	// The client is still behind. Keep the merged text and count it as a gap
+	// instead of queueing another frame the reader cannot take. A slow client
+	// that stays connected is not a reason to fail the turn.
+	if s.output != nil && s.output.usable() && s.output.pressure() >= deltaDropAt && !s.output.disconnectOnSaturation() {
+		s.noteDeltaDropLocked(len(ev.Text))
+		return
+	}
+	if !s.writeFrameLocked(ev) && s.output != nil && s.output.usable() && !s.output.disconnectOnSaturation() {
+		s.noteDeltaDropLocked(len(ev.Text))
+	}
+}
+
+func (s *Server) noteDeltaDropLocked(n int) {
+	if n <= 0 {
+		return
+	}
+	s.deltaDropped += n
+	s.gapPending = true
 }
 
 func (s *Server) respond(req Request, data map[string]any, err error) {
@@ -2712,36 +2825,126 @@ func (s *Server) writeJSON(v any) {
 	s.writeFrameLocked(v)
 }
 
-func (s *Server) writeFrameLocked(v any) {
+// writeFrameLocked assigns the next sequence, retains events for replay, and
+// queues the frame. It returns false when the live output refused the frame.
+// A refusal does not consume the sequence of a dropped delta: the caller
+// records an output_gap instead. Events that are retained are sequenced even
+// when stdout cannot take them, so replay still has a contiguous record.
+func (s *Server) writeFrameLocked(v any) bool {
+	if s.gapPending && !isOutputGap(v) && s.output != nil && s.output.usable() && s.output.pressure() < deltaDropAt {
+		s.emitOutputGapLocked()
+	}
+	return s.writeFrameBodyLocked(v)
+}
+
+func isOutputGap(v any) bool {
+	ev, ok := v.(Event)
+	return ok && ev.Type == "output_gap"
+}
+
+func (s *Server) emitOutputGapLocked() {
+	if !s.gapPending {
+		return
+	}
+	n := s.deltaDropped
+	s.deltaDropped = 0
+	s.gapPending = false
+	gap := Event{Type: "output_gap", Count: n, Text: "output skipped streaming deltas while the client was behind"}
+	// A gap that itself cannot be queued stays pending. The next successful
+	// frame tries again, so the client still learns that text was omitted.
+	if !s.writeFrameBodyLocked(gap) {
+		s.deltaDropped += n
+		s.gapPending = true
+	}
+}
+
+func (s *Server) writeFrameBodyLocked(v any) bool {
 	s.sequence++
+	seq := s.sequence
 	switch value := v.(type) {
 	case Event:
-		value.Sequence = s.sequence
+		value.Sequence = seq
 		v = value
 	case Response:
-		value.Sequence = s.sequence
+		value.Sequence = seq
 		v = value
 	}
 	b, err := encodeLine(v)
 	if err != nil {
+		s.sequence--
 		if s.output != nil {
 			s.output.fail(fmt.Errorf("encode rpc output: %w", err))
 		}
-		return
+		return false
 	}
-	if _, isEvent := v.(Event); isEvent {
+	_, isEvent := v.(Event)
+	if isEvent {
 		s.retainReplayEvent(b[:len(b)-1])
 	}
-	if s.output != nil && s.output.usable() {
-		s.output.enqueue(b)
-		return
+	if s.output == nil {
+		// Direct, synchronous helper use in package tests. Run always installs the
+		// bounded writer before starting either producer goroutine.
+		_, _ = s.out.Write(b)
+		return true
 	}
-	if s.output != nil {
-		return
+	if !s.output.usable() {
+		return false
 	}
-	// Direct, synchronous helper use in package tests. Run always installs the
-	// bounded writer before starting either producer goroutine.
-	_, _ = s.out.Write(b)
+	critical := isEvent && criticalEventType(eventTypeOf(v))
+	var accepted bool
+	if critical {
+		accepted = s.output.enqueueCritical(b)
+	} else {
+		accepted = s.output.enqueueNormal(b)
+	}
+	if accepted {
+		return true
+	}
+	// Stdout refused the frame. A dropped delta gives its sequence back so
+	// the caller can record one output_gap instead. Critical events, gap
+	// markers, and responses keep the sequence: replay must still name them,
+	// and the disconnect policy has already failed the writer.
+	if !isEvent || critical || eventTypeOf(v) == "output_gap" || !s.output.usable() || s.output.disconnectOnSaturation() {
+		return false
+	}
+	s.undoReplayRetainLocked(seq)
+	s.sequence--
+	return false
+}
+
+func eventTypeOf(v any) string {
+	ev, ok := v.(Event)
+	if !ok {
+		return ""
+	}
+	return ev.Type
+}
+
+// undoReplayRetainLocked removes the event just appended for seq. It is used
+// when a non-critical frame is dropped from stdout and its sequence will be
+// reused. writeMu is held.
+func (s *Server) undoReplayRetainLocked(seq uint64) {
+	if n := len(s.eventHistory); n > 0 && s.eventHistory[n-1].sequence == seq {
+		s.replayBytes -= len(s.eventHistory[n-1].data)
+		s.eventHistory = s.eventHistory[:n-1]
+	}
+}
+
+// writeReplayPage sends one replay response only when the encoded page fits
+// both the frame cap and the bytes still waiting on stdout. It does not
+// detach the connection when the page does not fit; the caller returns an
+// error the client can retry.
+func (s *Server) writeReplayPage(req Request, page replayPage) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	if err != nil || len(line) > maxOutputFrameBytes {
+		return false
+	}
+	if s.output != nil && !s.output.canAdmit(len(line), false) {
+		return false
+	}
+	return s.writeFrameLocked(Response{ID: req.ID, Type: "response", Data: page})
 }
 
 // retainReplayEvent records an encoded event while writeMu is held.
@@ -3019,8 +3222,15 @@ func criticalReplayType(data []byte) bool {
 	if err := json.Unmarshal(data, &head); err != nil {
 		return false
 	}
-	switch head.Type {
-	case "turn_started", "tool_start", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled":
+	return criticalEventType(head.Type)
+}
+
+// criticalEventType is the lifecycle set that keeps a reserved output lane
+// and is never displaced by a delta. output_gap is included so the marker for
+// dropped deltas is not itself dropped.
+func criticalEventType(typ string) bool {
+	switch typ {
+	case "turn_started", "tool_start", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap":
 		return true
 	default:
 		return false

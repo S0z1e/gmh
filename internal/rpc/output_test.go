@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"sync"
@@ -27,11 +28,11 @@ func (w *blockedProtocolWriter) Close() error { w.close.Do(func() { close(w.rele
 func TestProtocolOutputBackpressureDisconnectsAndBoundsQueue(t *testing.T) {
 	w := newBlockedProtocolWriter()
 	var calls atomic.Int32
-	p := newProtocolOutput(w, func() { calls.Add(1) })
-	p.enqueue([]byte("first\n"))
+	p := newProtocolOutputWithPolicy(w, func() { calls.Add(1) }, outputPolicyDisconnect)
+	p.enqueue([]byte("first\n"), false)
 	<-w.started
 	for i := 0; i < maxOutputFrames+10; i++ {
-		p.enqueue([]byte("frame\n"))
+		p.enqueue([]byte("frame\n"), false)
 	}
 	if err := p.finish(); !errors.Is(err, errOutputBackpressure) {
 		t.Fatalf("backpressure was ignored: %v", err)
@@ -52,7 +53,7 @@ func TestProtocolOutputDeadlineInterruptsWrite(t *testing.T) {
 	w := newBlockedProtocolWriter()
 	p := newProtocolOutput(w, nil)
 	p.timeout = 30 * time.Millisecond
-	p.enqueue([]byte("blocked\n"))
+	p.enqueue([]byte("blocked\n"), false)
 	<-w.started
 	start := time.Now()
 	if err := p.finish(); !errors.Is(err, errOutputBackpressure) {
@@ -73,8 +74,102 @@ type shortProtocolWriter struct{}
 func (shortProtocolWriter) Write(b []byte) (int, error) { return len(b) - 1, nil }
 func TestProtocolOutputRejectsShortWrites(t *testing.T) {
 	p := newProtocolOutput(shortProtocolWriter{}, nil)
-	p.enqueue([]byte("frame\n"))
+	p.enqueue([]byte("frame\n"), false)
 	if err := p.finish(); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short write accepted: %v", err)
+	}
+}
+
+// slowCaptureWriter records frames and can be paused after the first one.
+// Pausing blocks inside Write, the way a GUI that stops reading stdout does,
+// without closing the stream.
+type slowCaptureWriter struct {
+	mu      sync.Mutex
+	started chan struct{}
+	hold    chan struct{}
+	start   sync.Once
+	got     [][]byte
+}
+
+func newSlowCaptureWriter() *slowCaptureWriter {
+	open := make(chan struct{})
+	close(open)
+	return &slowCaptureWriter{started: make(chan struct{}), hold: open}
+}
+
+func (w *slowCaptureWriter) Write(p []byte) (int, error) {
+	w.start.Do(func() { close(w.started) })
+	w.mu.Lock()
+	hold := w.hold
+	w.mu.Unlock()
+	<-hold
+	w.mu.Lock()
+	w.got = append(w.got, append([]byte(nil), p...))
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+// pause blocks the next Write until unblock. Frames already in the output
+// queue stay there, so a test can fill the lane behind a stuck write.
+func (w *slowCaptureWriter) pause() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.hold:
+		w.hold = make(chan struct{})
+	default:
+	}
+}
+
+func (w *slowCaptureWriter) unblock() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	select {
+	case <-w.hold:
+	default:
+		close(w.hold)
+	}
+}
+
+func (w *slowCaptureWriter) frames() [][]byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make([][]byte, len(w.got))
+	copy(out, w.got)
+	return out
+}
+
+func TestSlowClientDropsDeltasAndKeepsCriticalEvents(t *testing.T) {
+	w := newSlowCaptureWriter()
+	var failed atomic.Int32
+	p := newProtocolOutput(w, func() { failed.Add(1) })
+	w.pause()
+	if !p.enqueueNormal([]byte("stuck\n")) {
+		t.Fatal("first frame was refused")
+	}
+	<-w.started
+	// Fill the ordinary lane. Further deltas must be refused without taking
+	// the critical reserve or failing the connection.
+	for range maxOutputFrames {
+		if !p.enqueueNormal([]byte("delta\n")) {
+			t.Fatal("ordinary queue rejected a frame before it was full")
+		}
+	}
+	if p.enqueueNormal([]byte("one-more-delta\n")) {
+		t.Fatal("a full ordinary queue accepted another delta")
+	}
+	if !p.usable() || failed.Load() != 0 {
+		t.Fatal("refusing a delta disconnected the client")
+	}
+	if !p.enqueueCritical([]byte(`{"type":"tool_end"}`+"\n")) || !p.enqueueCritical([]byte(`{"type":"agent_settled"}`+"\n")) {
+		t.Fatal("critical events were blocked by the delta burst")
+	}
+	w.unblock()
+	if err := p.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	if !bytes.Contains(joined, []byte("tool_end")) || !bytes.Contains(joined, []byte("agent_settled")) {
+		t.Fatalf("critical events did not arrive: %s", joined)
 	}
 }

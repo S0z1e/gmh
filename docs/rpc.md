@@ -22,16 +22,33 @@ turn, `origin_turn_id`, `origin_request_id`, and `origin_step_id` identify
 the originating call if it was launched on this connection.
 
 Read stdout continuously. A blocked write fails after five seconds.
-That starts a separate five-second detach grace (override it with
-`HARNESS_RPC_DETACH_GRACE_SECONDS`). The two intervals add. During the
-grace an already-running turn may finish and persist. When the grace
-ends, or immediately when no turn is running, the server cancels the
-turn. A write that would exceed 1,024 queued frames or 16 MiB, or a
-failed write, also starts this detach. The failed stdout stream stays
-closed for this process: open a new `harness --rpc` process and `replay`
-the previous connection. The server returns an error for output failure
-and for input frames over 4 MiB. Individual output frames are limited to
-8 MiB.
+A failed write, or a write timeout, closes stdout for this process and
+detaches the client. Open a new `harness --rpc` process and `replay` the
+previous connection. Detach does not cancel the active turn: the turn
+keeps running and persists, and the new process reads it back. Pending
+approvals, continuations, and questions still fail, because this
+connection can no longer answer them. Set `HARNESS_RPC_DETACH_CANCEL=1`
+to cancel the turn instead. That wait is a separate five-second grace
+(override it with `HARNESS_RPC_DETACH_GRACE_SECONDS`; `0` cancels at
+once). The write timeout and the grace add only when cancellation is
+enabled. While the client stays connected, a slow reader does not detach
+and does not cancel the turn. `text_delta` and `thinking_delta` coalesce
+once the ordinary queue is half full. Past about 85%, or once the shared
+16 MiB is full, a merged delta that still does not fit is dropped. The
+next frame that fits is preceded by `output_gap` (`count` is the omitted
+bytes); if nothing more is sent, the marker is written when the process
+finishes. Critical lifecycle events
+(`turn_started`, `tool_start`, `tool_end`, `approval_request`,
+`continuation_request`, `question_request`, `agent_settled`, and
+`output_gap`) use a reserved queue of 64 frames, so a burst of deltas
+cannot block them. The ordinary queue still holds 1,024 frames and 16 MiB
+in total. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
+connection when a frame would exceed those bounds instead of dropping
+deltas. A replay page is sent only when the encoded page fits the
+remaining output budget; otherwise the request returns an error and the
+connection stays up. The client retries the same `after_sequence`. One
+output frame is limited to 8 MiB, and an input frame over 4 MiB is an
+error.
 
 Replay is durable for the life of the session file's directory
 (`~/.minimal-harness/sessions/rpc-replay/<session>.jsonl`), keyed by
@@ -58,7 +75,7 @@ unreferenced files when the directory exceeds 128 MiB. Pruning stops if it
 cannot tell which transcripts still exist. One
 event larger than the per-event cap is skipped by itself
 (`skipped_sequences`); earlier events stay. `text_delta` and
-`thinking_delta` coalesce under backpressure. When the window is full,
+`thinking_delta` coalesce under backpressure, and a slow client drops them with an `output_gap` before the connection fails. When the replay window is full,
 non-critical events are dropped before `turn_started`, `tool_start`,
 `tool_end`, `approval_request`, `continuation_request`, `question_request`,
 and `agent_settled`. If the window is
@@ -291,6 +308,7 @@ Events (stdout):
 - `stop_blocked` `{"text":"go test failed"}` — a plugin `stop` hook vetoed the turn end (see `docs/plugins.md`). The turn continues; the GUI should show the reason as a notice, not as a failure. After 8 consecutive vetoes the turn is allowed to end anyway.
 - `step_retry` `{"text":"LLM call failed (attempt 1/4): LLM API 403 Forbidden: ...; retrying in 2s"}` — a transient LLM failure is being retried; the turn continues. The GUI should show it as a notice, not as a failure.
 - `step_discard` `{"text":"LLM stream cut off after partial output (...); discarding the partial reply"}` — the stream was cut off after showing partial text/thinking, and the call is being replayed from scratch. The GUI must drop everything it showed for the current step (text and thinking deltas since the last `step_usage`) before the replay's deltas arrive, or the half-reply will be duplicated.
+- `output_gap` `{"count":N,"text":"output skipped streaming deltas while the client was behind"}` — the server dropped `text_delta` or `thinking_delta` bytes because stdout was behind. `count` is the omitted byte count. The turn is still running. Treat the following text as incomplete until the next `step_usage` or `agent_settled`, and use `replay` if the GUI needs the retained record. A gap is not a turn failure.
 - `notice` `{"text":"...","job":"bg-1","error":"..."}` — non-fatal operational warning (for example a background-job record persistence failure or a damaged job record quarantined/skipped during recovery). `job` and `error` are present when applicable; the GUI should show it as a notice without treating it as a turn failure.
 
 Transient LLM failures are retried, not fatal: a failed LLM call is
