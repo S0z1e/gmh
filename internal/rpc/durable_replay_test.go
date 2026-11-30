@@ -455,8 +455,8 @@ func TestReplayCapCursorTruncatesAtTheUnstoredSequence(t *testing.T) {
 		return resp.Data
 	}
 	first := read(0)
-	if first.Truncated || len(first.Events) == 0 {
-		t.Fatalf("prefix after rotation of the only connection: %+v", first)
+	if !first.Truncated || len(first.Events) == 0 {
+		t.Fatalf("a cursor before the rotated prefix should be truncated: %+v", first)
 	}
 	caughtUp := read(events[len(events)-1].sequence)
 	if caughtUp.Truncated || len(caughtUp.Events) != 0 {
@@ -881,6 +881,36 @@ func TestPruneReplayLogsDropsAgedOrphans(t *testing.T) {
 	}
 }
 
+func TestPruneReplayLogsKeepsASessionPastTheListCap(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dir, err := ensureReplayDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("listed-%02d", i)
+		store, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Close()
+	}
+	hidden := filepath.Join(dir, s.app.Store.ID+".jsonl")
+	if err := os.WriteFile(hidden, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(hidden, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := pruneReplayLogs(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(hidden); err != nil {
+		t.Fatal("a live session past the list cap was pruned", err)
+	}
+}
+
 type blockingWriter struct {
 	mu      sync.Mutex
 	ready   chan struct{}
@@ -965,11 +995,11 @@ func TestReplayRotationKeepsTheLatestConnectionAfterRestart(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if resp.Type != "response" || resp.Error != "" || len(resp.Data.Events) != 2 {
+	if resp.Type != "response" || resp.Error != "" || len(resp.Data.Events) == 0 {
 		t.Fatalf("latest connection after restart: type=%s err=%s events=%d", resp.Type, resp.Error, len(resp.Data.Events))
 	}
 	var first Event
-	if err := json.Unmarshal(resp.Data.Events[0], &first); err != nil || first.Type != "turn_started" {
+	if err := json.Unmarshal(resp.Data.Events[0], &first); err != nil || (first.Type != "turn_started" && first.Type != "agent_settled") {
 		t.Fatalf("first retained event: %+v %v", first, err)
 	}
 }
@@ -1100,6 +1130,135 @@ func TestDurableReplayDoesNotBlockAbort(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("replay did not finish after abort")
+	}
+}
+
+func TestAbortOnTheSameStreamDoesNotWaitForReplay(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "bulk"
+	s.writeEvent(Event{Type: "turn_started", Text: "stored"})
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "live"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	old := loadReplayHook
+	loadReplayHook = func() {
+		close(started)
+		<-release
+	}
+	t.Cleanup(func() { loadReplayHook = old })
+
+	done := make(chan struct{})
+	go func() {
+		s.handleLine(fmt.Sprintf("{\"id\":\"slow\",\"type\":\"replay\",\"after_sequence\":0,\"connection_id\":\"bulk\",\"resume_session\":%q}", s.app.Store.ID))
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("durable replay did not start")
+	}
+	aborted := make(chan struct{})
+	go func() {
+		s.handleLine(`{"id":"stop","type":"abort"}`)
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abort on the same stream waited for replay")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader did not finish")
+	}
+}
+
+func (s *Server) readLoopFrom(in io.Reader) {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		s.handleLine(sc.Text())
+	}
+}
+
+func TestSingleConnectionPastTheBoundKeepsTheNewestEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 500
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "only"
+	for i := 0; i < 12; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("n", 40)})
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	events, evicted, _, _, known, err := loadReplayLog(s.app.Store.ID, "only")
+	if err != nil || !known || len(events) == 0 || evicted == 0 {
+		t.Fatalf("newest window: events=%d evicted=%d known=%t err=%v", len(events), evicted, known, err)
+	}
+	var last Event
+	if err := json.Unmarshal(events[len(events)-1].data, &last); err != nil {
+		t.Fatal(err)
+	}
+	if last.Sequence < 12 {
+		t.Fatalf("newest sequence = %d, want the last written event", last.Sequence)
+	}
+}
+
+func TestOversizedLineDoesNotDropTheFollowingRecord(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 400
+	t.Cleanup(func() { replayLogByteCap = orig })
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	huge := strings.Repeat("h", int(maxOutputFrameBytes)+8)
+	body := "{\"sequence\":1,\"connection_id\":\"keep\",\"type\":\"turn_started\"}\n" +
+		huge + "\n" +
+		"{\"sequence\":2,\"connection_id\":\"keep\",\"type\":\"agent_settled\"}\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.appendRotated([]byte(`{"sequence":3,"connection_id":"next","type":"text_delta","text":"after"}`), true, "next"); err != nil && !errors.Is(err, errReplayLogFull) {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"keep"`)) || !bytes.Contains(raw, []byte(`"type":"agent_settled"`)) {
+		t.Fatalf("rotation dropped the record after the oversized line: %s", raw)
 	}
 }
 

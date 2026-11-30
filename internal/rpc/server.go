@@ -364,8 +364,10 @@ func (s *Server) handleLine(line string) {
 		s.handleQuestionResponse(req)
 	case "abort":
 		s.handleAbort(req)
-	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history", "replay":
+	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
+	case "replay":
+		go s.handleReplay(req)
 	case "prompt":
 		s.handlePrompt(req)
 	case "clear_queue":
@@ -827,8 +829,12 @@ func (s *Server) handleReplay(req Request) {
 		if loadReplayHook != nil {
 			loadReplayHook()
 		}
-		history, evicted, capAt, skipped, err = loadReplayLogChecked(sessionID, connectionID)
+		var fileHealth string
+		history, evicted, capAt, skipped, fileHealth, err = loadReplayLogChecked(sessionID, connectionID)
 		pendingApprovals = []string{}
+		if fileHealth != "" {
+			replayLog = fileHealth
+		}
 	}
 	if err != nil {
 		s.respond(req, nil, err)
@@ -888,15 +894,19 @@ func (s *Server) handleReplay(req Request) {
 	s.writeJSON(Response{ID: req.ID, Type: "response", Data: page})
 }
 
-func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, error) {
+func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, string, error) {
 	events, evicted, capAt, oversized, known, err := loadReplayLog(sessionID, connectionID)
 	if err != nil {
-		return nil, 0, 0, nil, err
+		return nil, 0, 0, nil, "", err
 	}
 	if !known {
-		return nil, 0, 0, nil, fmt.Errorf("%w %q", errReplayLogUnknown, connectionID)
+		return nil, 0, 0, nil, "", fmt.Errorf("%w %q", errReplayLogUnknown, connectionID)
 	}
-	return events, evicted, capAt, oversized, nil
+	health := replayHealthOK
+	if capAt > 0 {
+		health = replayHealthCapped
+	}
+	return events, evicted, capAt, oversized, health, nil
 }
 
 func capCovers(after, capAt uint64) bool {
@@ -941,7 +951,8 @@ func (s *Server) replaySourcePrepareLocked(sessionID, connectionID, liveSession 
 		return history, s.evictedSeq, append([]uint64(nil), s.skippedSeqs...), 0, false, replayLog, nil
 	}
 	if sessionID != "" && sessionID != owner {
-		replayLog = replayHealthOK
+		// Health comes from the file this page reads, not the live writer.
+		replayLog = ""
 	}
 	return nil, 0, nil, 0, true, replayLog, nil
 }

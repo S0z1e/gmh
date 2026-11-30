@@ -21,6 +21,10 @@ func lockReplay(f *os.File) (func(), error) {
 	}
 }
 
+func publishReplayFile(tmpName, path string) error {
+	return os.Rename(tmpName, path)
+}
+
 func checkReplayLinks(f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {

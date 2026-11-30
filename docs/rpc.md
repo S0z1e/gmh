@@ -38,18 +38,24 @@ Replay is durable for the life of the session file's directory
 `connection_id`, `session`, and `sequence`. It survives a process restart.
 The in-memory window, and the durable log when it is read back, keeps
 2,048 events or 16 MiB. The file itself stays within 64 MiB by dropping the
-oldest connections first (a `replay_rotated` marker records that). The latest
-connection stays replayable after a restart. A single event that cannot fit
+oldest connections first (a `replay_rotated` marker names the connection and the
+sequence evicted through, so only that connection reports the gap). The latest
+connection stays replayable after a restart, including when it is the only
+connection and has to keep a recent window of its own events. A single event
+that cannot fit
 even after that rotation is not stored; `replay_log` becomes `capped` until a
 later event fits. `ready`, `get_state`, and each replay page report
-`replay_log` as `ok`, `capped`, or `failed`. A failed write is retried by
-reopening the log. A line that does not parse is not attributed to any
+`replay_log` as `ok`, `capped`, or `failed` for the log that page reads. A failed write is retried by
+reopening the log; a retry does not append a line that is already the file tail.
+A line that does not parse is not attributed to any
 connection, so it does not mark another connection `truncated`. An unknown
-`connection_id` is an error. `new_session`, `resume_session`, `steal_session`,
-and `rename_session` write a `replay_boundary` marker in both the old and the
-new file. `prune_artifacts` also removes replay files that are older than
+`connection_id` is an error. `new_session`, `resume_session`, and `steal_session`
+write a `replay_boundary` marker in the old file and the new file.
+`rename_session` moves the same file, so the history stays one log and does not
+get a second boundary. `prune_artifacts` also removes replay files that are older than
 seven days and no longer belong to a live session, and drops the oldest
-unreferenced files when the directory exceeds 128 MiB. One
+unreferenced files when the directory exceeds 128 MiB. Pruning stops if it
+cannot tell which transcripts still exist. One
 event larger than the per-event cap is skipped by itself
 (`skipped_sequences`); earlier events stay. `text_delta` and
 `thinking_delta` coalesce under backpressure. When the window is full,
