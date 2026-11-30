@@ -790,6 +790,11 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 			}
 			return attempt, spent, gate
 		}
+		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
+			// A journal write failure outranks the budget stop it may have
+			// caused. Returning only the tracker error hides the storage error.
+			return attempt, spent, c.persistErr
+		}
 		if budgetErr := c.budgetError(); budgetErr != nil {
 			return attempt, spent, budgetErr
 		}
@@ -2006,12 +2011,21 @@ func (c *Config) ResetSessionState() {
 	c.LastTurnBudget = nil
 }
 
+// storeAppend is the session write persist uses. Tests replace it to fail one record.
+var storeAppend = func(s *session.Store, m llm.Message) error { return s.Append(m) }
+
 // persist latches a storage failure. The loop stops before its next action;
 // continuing without a durable tool-call record would make recovery unsafe.
+// A quarantined usage report is not a journal failure: the budget stop still
+// has to record its incomplete task outcome.
 func (c *Config) persist(m llm.Message) {
-	if c.Session != nil && c.persistErr == nil {
-		if err := c.Session.Append(m); err != nil {
-			c.persistErr = fmt.Errorf("save session: %w", err)
-		}
+	if c.Session == nil {
+		return
+	}
+	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
+		return
+	}
+	if err := storeAppend(c.Session, m); err != nil {
+		c.noteStorageErr(fmt.Errorf("save session: %w", err))
 	}
 }

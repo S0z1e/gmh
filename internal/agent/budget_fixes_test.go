@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -651,6 +652,411 @@ func TestDamagedJournalQuarantinePreservesCapsInNonStrictAndStrictMode(t *testin
 			if calls != 1 || c.LastTurnBudget == nil || c.LastTurnBudget.SessionReportedTokens != 105 || !c.LastTurnBudget.LowerBound || !c.LastTurnBudget.BaselineIncomplete {
 				t.Fatalf("carried-forward cap was not enforced with lower-bound semantics: calls=%d state=%+v err=%v", calls, c.LastTurnBudget, err)
 			}
+			requireBaselineNotice(t, events)
 		})
+	}
+}
+
+func taskOutcomes(t *testing.T, store *session.Store) int {
+	t.Helper()
+	history, err := session.Load(store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, m := range history {
+		if m.Kind == "task_outcome" && strings.Contains(m.Content, `"outcome":"incomplete"`) && strings.Contains(m.Content, `"reason":"budget_unavailable"`) {
+			n++
+		}
+	}
+	return n
+}
+
+func requireBaselineNotice(t *testing.T, events []Event) {
+	t.Helper()
+	n := 0
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "metering baseline is incomplete") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("baseline notices=%d events=%+v", n, events)
+	}
+}
+
+func TestStrictMalformedUsageSavesIncompleteOutcome(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100), StrictMetering: capBool(true)})
+	store, err := session.Open("strict-malformed", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	_, _, err = c.Run(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	requireBudgetStop(t, c, events, err, TerminalBudgetUnavailable)
+	if taskOutcomes(t, store) != 1 {
+		t.Fatal("strict malformed usage did not save an incomplete outcome")
+	}
+	if !errors.Is(c.persistErr, session.ErrInvalidProviderUsage) {
+		t.Fatalf("quarantine was not a sentinel: %v", c.persistErr)
+	}
+}
+
+func TestCostCapOnlyNegativeTokensStopAsBudgetUnavailable(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	// The issue's example leaves strict metering unset, so the first gap is
+	// allowed. Strict mode is what stops that same report immediately.
+	for _, strict := range []bool{false, true} {
+		t.Run(fmt.Sprintf("strict=%t", strict), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("USERPROFILE", t.TempDir())
+			c := budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(0), MaxCostUSD: capUSD(5), StrictMetering: capBool(strict)})
+			c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
+			c.MaxLLMAttempts = 1
+			store, err := session.Open("cost-only-negative", session.OpenOptions{Workspace: c.Exec.Root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			c.Session = store
+			c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+				body := "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+				return budgetResponse(body), nil
+			})
+			history := []llm.Message{{Role: "user", Content: "work"}}
+			var events []Event
+			run := func() error {
+				events = nil
+				c.OnEvent = func(e Event) { events = append(events, e) }
+				_, _, err := c.Run(t.Context(), history)
+				return err
+			}
+			err = run()
+			if strict {
+				requireBudgetStop(t, c, events, err, TerminalBudgetUnavailable)
+				if taskOutcomes(t, store) != 1 {
+					t.Fatal("strict cost-only negative tokens did not save an incomplete outcome")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("first non-strict gap stopped: %v", err)
+			}
+			if err = run(); err != nil {
+				t.Fatalf("second non-strict gap stopped: %v", err)
+			}
+			err = run()
+			requireBudgetStop(t, c, events, err, TerminalBudgetUnavailable)
+			if taskOutcomes(t, store) != 1 {
+				t.Fatal("third non-strict gap did not save an incomplete outcome")
+			}
+		})
+	}
+}
+
+func TestOverflowingTurnUsageIsQuarantine(t *testing.T) {
+	c := budgetConfig(t, &turnbudget.Policy{StrictMetering: capBool(true)})
+	_, cancel, err := c.startBudget(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cancel()
+	c.addObservedUsage(&llm.Usage{PromptTokens: math.MaxInt, TotalTokens: math.MaxInt}, llm.Usage{PromptTokens: 1, TotalTokens: 1})
+	if !errors.Is(c.persistErr, errInvalidTurnUsage) || !persistErrIsQuarantine(c.persistErr) {
+		t.Fatalf("overflowing turn usage was not quarantined: %v", c.persistErr)
+	}
+}
+
+func TestManualCompactionCapsWhenBudgetOmittedOrCostOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	history := []llm.Message{{Role: "user", Content: "work"}}
+
+	c := budgetConfig(t, nil)
+	store, err := session.Open("compact-default", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
+	})
+	if _, _, err := c.Compact(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != turnbudget.DefaultMaxTokens || c.LastTurnBudget.Limits.SessionTokens != turnbudget.DefaultMaxSessionTokens || c.LastTurnBudget.Limits.Duration != 0 {
+		t.Fatalf("omitted budget did not keep the default token caps: %+v", c.LastTurnBudget)
+	}
+
+	c = budgetConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(5)})
+	c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
+	store, err = session.Open("compact-cost-only", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
+	})
+	if _, _, err := c.Compact(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 0 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 5 {
+		t.Fatalf("cost-only compact inherited default token caps: %+v", c.LastTurnBudget)
+	}
+
+	c = budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100)})
+	store, err = session.Open("compact-tokens-only", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
+	})
+	if _, _, err := c.Compact(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 100 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 0 {
+		t.Fatalf("token-only compact kept the default session cap: %+v", c.LastTurnBudget)
+	}
+
+	c = budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100), MaxCostUSD: capUSD(5)})
+	c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
+	store, err = session.Open("compact-mixed", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
+	})
+	if _, _, err := c.Compact(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 100 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 5 {
+		t.Fatalf("mixed compact did not keep only the named caps: %+v", c.LastTurnBudget)
+	}
+}
+
+func TestBaselineWarningReachesThePrintPath(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{MaxSessionTokens: capInt(100)})
+	store, err := session.Open("baseline-print", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:      "FIRSTID",
+		Request: llm.RequestTrace{ID: "FIRSTID", Usage: &llm.Usage{PromptTokens: 10, TotalTokens: 10}, TokensComplete: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(journalPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	store, err = session.Open("baseline-print", session.OpenOptions{Workspace: c.Exec.Root, Existing: true, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.RepairUsage(session.UsageRepairQuarantine, journalPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.AcceptUsageLowerBound(); err != nil {
+		t.Fatal(err)
+	}
+	c.Session = store
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	_, cancel, err := c.startBudget(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	requireBaselineNotice(t, events)
+}
+
+func TestOutcomeWriteFailureReplacesQuarantine(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100), StrictMetering: capBool(true)})
+	store, err := session.Open("outcome-write-fails", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	orig := storeAppend
+	storeAppend = func(s *session.Store, m llm.Message) error {
+		if m.Kind == "task_outcome" {
+			return os.ErrPermission
+		}
+		return orig(s, m)
+	}
+	defer func() { storeAppend = orig }()
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	_, _, err = c.Run(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	if persistErrIsQuarantine(c.persistErr) || !errors.Is(err, os.ErrPermission) || c.LastTerminalReason != TerminalError {
+		t.Fatalf("storage failure stayed a quarantine: reason=%s persist=%v err=%v", c.LastTerminalReason, c.persistErr, err)
+	}
+	if taskOutcomes(t, store) != 0 {
+		t.Fatal("a failed outcome append was reported as saved")
+	}
+	requireBudgetStop(t, c, events, err, TerminalError)
+}
+
+func TestJournalQuarantineOfAggregateOverflowStopsStrict(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{StrictMetering: capBool(true)})
+	store, err := session.Open("aggregate-overflow", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:      "SEEDED",
+		Request: llm.RequestTrace{ID: "SEEDED", Usage: &llm.Usage{PromptTokens: 1, CompletionTokens: 1, TotalTokens: 2, ReasoningTokens: math.MaxInt}, TokensComplete: true, PriceCountsComplete: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	_, _, err = c.Run(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	requireBudgetStop(t, c, events, err, TerminalBudgetUnavailable)
+	if taskOutcomes(t, store) != 1 || c.LastTurnBudget.ReportedTokens != 0 {
+		t.Fatalf("journal quarantine was counted or not saved: tokens=%d outcomes=%d", c.LastTurnBudget.ReportedTokens, taskOutcomes(t, store))
+	}
+}
+
+func TestCompactJournalWriteFailureOutranksBudgetStop(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	// Strict plus a negative report makes the tracker stop too. The storage
+	// error still has to be the result, or reverting the precedence looks green.
+	c := budgetConfig(t, &turnbudget.Policy{StrictMetering: capBool(true)})
+	store, err := session.Open("compact-journal-fails", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	c.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+		return c.Summarize(ctx, history, nil)
+	}
+	session.SetUsageAppendFault(func() error {
+		return os.ErrClosed
+	})
+	defer session.SetUsageAppendFault(nil)
+	_, _, err = c.Compact(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	var unavailable *turnbudget.Unavailable
+	if !errors.Is(err, os.ErrClosed) || errors.As(err, &unavailable) {
+		t.Fatalf("compaction hid the journal write failure: %v", err)
+	}
+}
+
+func TestCompactQuarantineClearsTheCallbackMarker(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{StrictMetering: capBool(true)})
+	store, err := session.Open("compact-quarantine-marker", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := c.Exec.Root
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	c.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+		return c.Summarize(ctx, history, nil)
+	}
+	_, _, err = c.Compact(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	var unavailable *turnbudget.Unavailable
+	if !errors.As(err, &unavailable) {
+		t.Fatalf("strict compact did not stop on the quarantined report: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := session.Open("compact-quarantine-marker", session.OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	totals, err := reopened.UsageTotals()
+	if err != nil || totals.RecoveryGap || totals.InvalidAttempts != 1 {
+		t.Fatalf("callback marker survived quarantine: %+v %v", totals, err)
+	}
+}
+
+func TestCompactMarkerCleanupFailureReplacesQuarantine(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, &turnbudget.Policy{StrictMetering: capBool(true)})
+	store, err := session.Open("compact-marker-cleanup", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"summary\"}}],\"usage\":{\"prompt_tokens\":-1,\"completion_tokens\":0,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n"
+		return budgetResponse(body), nil
+	})
+	c.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+		text, usage, err := c.Summarize(ctx, history, nil)
+		// The report is quarantined. Removing the wrapper marker is the
+		// only write left, so a read-only journal directory fails that.
+		if chmodErr := os.Chmod(filepath.Dir(filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")), 0500); chmodErr != nil {
+			return "", llm.Usage{}, chmodErr
+		}
+		return text, usage, err
+	}
+	defer os.Chmod(filepath.Dir(filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")), 0700)
+	_, _, err = c.Compact(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+	var unavailable *turnbudget.Unavailable
+	if err == nil || !strings.Contains(err.Error(), "permission denied") || errors.As(err, &unavailable) || persistErrIsQuarantine(c.persistErr) {
+		t.Fatalf("marker cleanup failure stayed a budget stop: %v persist=%v", err, c.persistErr)
 	}
 }
