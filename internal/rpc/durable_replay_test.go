@@ -1262,4 +1262,144 @@ func TestOversizedLineDoesNotDropTheFollowingRecord(t *testing.T) {
 	}
 }
 
+func TestDeferredRecoveryDoesNotEraseTheNewestConnection(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 280
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := `{"sequence":9,"connection_id":"newer","type":"turn_started","text":"` + strings.Repeat("n", 180) + `"}`
+	if err := log.appendRotated([]byte(newer), true, "newer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "older"
+	s.replayLog = nil
+	s.replayLogID = ""
+	s.boundReplayID = "elsewhere"
+	boundary := []byte(`{"type":"replay_boundary","sequence":4,"connection_id":"older","from_session":"src","to_session":"` + s.app.Store.ID + `"}`)
+	s.queueBoundaryLocked(s.app.Store.ID, boundary)
+	s.recoverQueuedLogsLocked()
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"newer"`)) {
+		t.Fatalf("recovery erased the newest connection: %s", raw)
+	}
+	events, _, _, _, known, err := loadReplayLog(s.app.Store.ID, "newer")
+	if err != nil || !known || len(events) == 0 {
+		t.Fatalf("newest connection after recovery: known=%t events=%d err=%v", known, len(events), err)
+	}
+	out.Reset()
+}
+
+func TestInactiveRenameMovesTheQueuedBoundary(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	other, err := session.Open("queued-old", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	old, err := openReplayLog("queued-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.close(); err != nil {
+		t.Fatal(err)
+	}
+	boundary := []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"c1","from_session":"queued-old","to_session":"elsewhere"}`)
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("queued-old", boundary)
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "queued-old", New: "queued-new"})
+	oldPath, err := replayLogPath("queued-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Fatalf("old replay path after rename: %v", statErr)
+	}
+	s.recoverQueuedLogsLocked()
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Fatalf("recovery recreated the renamed replay path: %v", statErr)
+	}
+	newPath, err := replayLogPath("queued-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("renamed log missed the queued boundary: %s", raw)
+	}
+	out.Reset()
+}
+
+func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	gone, err := session.Open("gone-replay", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gone.Append(llm.Message{Role: "user", Content: "drop"}); err != nil {
+		t.Fatal(err)
+	}
+	gone.Close()
+	log, err := openReplayLog("gone-replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("gone-replay", []byte(`{"type":"replay_boundary","sequence":1,"connection_id":"c-gone"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "del", Type: "delete_session", Session: "gone-replay"})
+	path, err := replayLogPath("gone-replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.recoverQueuedLogsLocked()
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("recovery recreated a deleted replay log: %v", statErr)
+	}
+
+	s.connectionID = "live"
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.noteOmittedForLocked("missing-log", []byte(`{"sequence":7,"connection_id":"pending-conn","type":"text_delta"}`))
+	out.Reset()
+	s.handleReplay(Request{ID: "rep", Type: "replay", ResumeSession: "missing-log", ConnectionID: "pending-conn", AfterSequence: 0})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Data.ReplayLog != replayHealthFailed || !resp.Data.Truncated {
+		t.Fatalf("pending connection page = type %s log %s truncated %t err %s", resp.Type, resp.Data.ReplayLog, resp.Data.Truncated, resp.Error)
+	}
+	if len(resp.Data.SkippedSequences) != 1 || resp.Data.SkippedSequences[0] != 7 {
+		t.Fatalf("skipped = %v, want [7]", resp.Data.SkippedSequences)
+	}
+}
+
 func (w *blockingWriter) Close() error { w.unblock(); return nil }

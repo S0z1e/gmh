@@ -882,7 +882,9 @@ func (s *Server) handleReplay(req Request) {
 		var fileHealth string
 		history, evicted, capAt, skipped, fileHealth, err = loadReplayLogChecked(sessionID, connectionID)
 		pendingApprovals = []string{}
-		if errors.Is(err, errReplayLogUnknown) && pending.connSeen {
+		// A connection that exists only in the pending snapshot still gets a page
+		// when the file cannot be read or does not know that connection yet.
+		if err != nil && pending.connSeen {
 			err = nil
 			history = nil
 			evicted = 0
@@ -1003,6 +1005,18 @@ func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
 	return view
 }
 
+func replayFileExists(sessionID string) bool {
+	path, err := replayLogPath(sessionID)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false
+	}
+	return true
+}
+
 func (s *Server) recoverQueuedLogsLocked() {
 	ids := map[string]bool{}
 	for id, queued := range s.pendingBoundaries {
@@ -1022,9 +1036,14 @@ func (s *Server) recoverQueuedLogsLocked() {
 	for id := range ids {
 		var log *replayLog
 		closeAfter := false
-		if id == savedID && savedLog != nil {
+		own := id == savedID && savedLog != nil
+		if own {
 			log = savedLog
 		} else {
+			if !replayFileExists(id) {
+				// Opening would create a file that rename or delete already removed.
+				continue
+			}
 			var err error
 			log, err = openReplayLog(id)
 			if err != nil {
@@ -1034,8 +1053,10 @@ func (s *Server) recoverQueuedLogsLocked() {
 		}
 		s.replayLog = log
 		s.replayLogID = id
-		s.drainBoundariesLocked(id)
-		s.flushGapLocked(id, nil)
+		// The current log can still rotate around this connection. A file another
+		// process may have resumed is only appended, so its newest connection stays.
+		s.drainBoundariesLocked(id, !own)
+		s.flushGapLocked(id, nil, !own)
 		if closeAfter {
 			_ = log.close()
 		}
@@ -1046,6 +1067,33 @@ func (s *Server) recoverQueuedLogsLocked() {
 	if savedLog != nil && savedID != "" {
 		s.noteOpenHealthLocked()
 	}
+}
+
+func (s *Server) moveReplayQueueLocked(from, to string) {
+	if from == "" || to == "" || from == to {
+		return
+	}
+	if s.replayGaps != nil {
+		if g := s.replayGaps[from]; g != nil {
+			s.replayGaps[to] = g
+			delete(s.replayGaps, from)
+		}
+	}
+	if len(s.pendingBoundaries[from]) > 0 {
+		if s.pendingBoundaries == nil {
+			s.pendingBoundaries = map[string][][]byte{}
+		}
+		s.pendingBoundaries[to] = append(s.pendingBoundaries[to], s.pendingBoundaries[from]...)
+		delete(s.pendingBoundaries, from)
+	}
+}
+
+func (s *Server) clearReplayQueueLocked(id string) {
+	if id == "" {
+		return
+	}
+	delete(s.replayGaps, id)
+	delete(s.pendingBoundaries, id)
 }
 
 func capCovers(after, capAt uint64) bool {
@@ -1904,6 +1952,11 @@ func (s *Server) doControl(req Request) {
 			s.replayRename = true
 		}
 		err := s.app.RenameSession(req.Name, req.New)
+		if err == nil && !owned {
+			s.writeMu.Lock()
+			s.moveReplayQueueLocked(req.Name, req.New)
+			s.writeMu.Unlock()
+		}
 		if owned {
 			s.refreshState()
 			s.rebindReplayLog()
@@ -1966,6 +2019,9 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, err)
 			return
 		}
+		s.writeMu.Lock()
+		s.clearReplayQueueLocked(req.Session)
+		s.writeMu.Unlock()
 		s.respond(req, map[string]any{"deleted": true, "session": req.Session}, nil)
 	case "set_tool_mode":
 		if err := s.app.SetToolMode(agent.ToolMode(req.Mode)); err != nil {
@@ -2065,16 +2121,7 @@ func (s *Server) rebindReplayLog() {
 		if oldID == "" {
 			oldID = s.boundReplayID
 		}
-		if s.replayGaps != nil && oldID != "" && oldID != id {
-			if g := s.replayGaps[oldID]; g != nil {
-				s.replayGaps[id] = g
-				delete(s.replayGaps, oldID)
-			}
-		}
-		if len(s.pendingBoundaries[oldID]) > 0 && oldID != "" && oldID != id {
-			s.pendingBoundaries[id] = append(s.pendingBoundaries[id], s.pendingBoundaries[oldID]...)
-			delete(s.pendingBoundaries, oldID)
-		}
+		s.moveReplayQueueLocked(oldID, id)
 		from = ""
 	}
 	s.sequence++
@@ -2089,8 +2136,8 @@ func (s *Server) rebindReplayLog() {
 	}
 	if s.replayLog != nil && from != "" && from != id {
 		s.replayLogID = from
-		s.flushGapLocked(from, nil)
-		s.drainBoundariesLocked(from)
+		s.flushGapLocked(from, nil, false)
+		s.drainBoundariesLocked(from, false)
 		_ = s.replayLog.close()
 		s.replayLog = nil
 		s.replayLogID = ""
@@ -2098,8 +2145,8 @@ func (s *Server) rebindReplayLog() {
 		if old, err := openReplayLog(from); err == nil {
 			s.replayLog = old
 			s.replayLogID = from
-			s.flushGapLocked(from, nil)
-			s.drainBoundariesLocked(from)
+			s.flushGapLocked(from, nil, false)
+			s.drainBoundariesLocked(from, false)
 			_ = old.close()
 			s.replayLog = nil
 			s.replayLogID = ""
@@ -2120,7 +2167,7 @@ func (s *Server) rebindReplayLog() {
 	s.replayLog = log
 	s.replayLogID = id
 	s.boundReplayID = id
-	s.drainBoundariesLocked(id)
+	s.drainBoundariesLocked(id, false)
 	s.noteOpenHealthLocked()
 	s.recoverQueuedLogsLocked()
 	s.flushReplayHoldLocked()
@@ -2139,15 +2186,21 @@ func (s *Server) queueBoundaryLocked(id string, boundary []byte) {
 // drainBoundariesLocked writes every queued switch marker for id, in order,
 // before any later event. A failure leaves that marker and the ones after it
 // queued, and the open log stays failed.
-func (s *Server) drainBoundariesLocked(id string) bool {
+func (s *Server) drainBoundariesLocked(id string, preserve bool) bool {
 	if s.replayLog == nil || s.replayLogID != id || len(s.pendingBoundaries[id]) == 0 {
 		return len(s.pendingBoundaries[id]) == 0
 	}
+	write := func(boundary []byte) error {
+		if preserve {
+			return s.replayLog.appendPreserving(boundary, true)
+		}
+		return s.replayLog.appendRotated(boundary, true, s.connectionID)
+	}
 	pending := s.pendingBoundaries[id]
 	for i, boundary := range pending {
-		err := s.replayLog.appendRotated(boundary, true, s.connectionID)
+		err := write(boundary)
 		if err != nil {
-			err = s.replayLog.appendRotated(boundary, true, s.connectionID)
+			err = write(boundary)
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
@@ -2586,7 +2639,7 @@ func (s *Server) noteOmittedForLocked(id string, data []byte) {
 	g.items = append(g.items, replayOmission{seq: seq, conn: conn})
 }
 
-func (s *Server) flushGapLocked(id string, next []byte) bool {
+func (s *Server) flushGapLocked(id string, next []byte, preserve bool) bool {
 	if s.replayGaps == nil || s.replayLog == nil || id == "" || s.replayLogID != id {
 		return true
 	}
@@ -2612,13 +2665,19 @@ func (s *Server) flushGapLocked(id string, next []byte) bool {
 		if who == "" {
 			who = conn
 		}
-		marker, err := json.Marshal(map[string]any{
+		marker, mErr := json.Marshal(map[string]any{
 			"type": "replay_omitted", "sequence": item.seq, "connection_id": who,
 		})
-		if err != nil {
+		if mErr != nil {
 			return false
 		}
-		if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
+		var err error
+		if preserve {
+			err = s.replayLog.appendPreserving(marker, true)
+		} else {
+			err = s.replayLog.appendRotated(marker, true, conn)
+		}
+		if err != nil {
 			return false
 		}
 	}
@@ -2644,12 +2703,12 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			return
 		}
 	}
-	if !s.drainBoundariesLocked(s.replayLogID) {
+	if !s.drainBoundariesLocked(s.replayLogID, false) {
 		s.noteOmittedForLocked(s.replayLogID, data)
 		s.replayHealth = replayHealthFailed
 		return
 	}
-	if !s.flushGapLocked(s.replayLogID, data) {
+	if !s.flushGapLocked(s.replayLogID, data, false) {
 		s.noteOmittedForLocked(s.replayLogID, data)
 		s.replayHealth = replayHealthFailed
 		return
@@ -2740,7 +2799,7 @@ func (s *Server) retryReplayLogLocked() bool {
 	s.replayLog = log
 	s.replayLogID = id
 	s.boundReplayID = id
-	if !s.drainBoundariesLocked(id) {
+	if !s.drainBoundariesLocked(id, false) {
 		s.replayHealth = replayHealthFailed
 		return false
 	}

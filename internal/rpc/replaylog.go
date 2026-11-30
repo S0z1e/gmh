@@ -187,6 +187,13 @@ func (l *replayLog) appendRotated(data []byte, syncWrite bool, keepConnection st
 	return l.appendLine(data, syncWrite, true, keepConnection)
 }
 
+// appendPreserving appends data without rotating another connection out of the
+// file. A recovery write belongs to an older process, so the newest connection
+// already stored stays readable even when the line itself does not fit.
+func (l *replayLog) appendPreserving(data []byte, syncWrite bool) error {
+	return l.appendLine(data, syncWrite, false)
+}
+
 func lockSidecar(sessionID string) (func(), error) {
 	dir, err := replayDirectory()
 	if err != nil {
