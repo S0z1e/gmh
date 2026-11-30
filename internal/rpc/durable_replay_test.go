@@ -1402,6 +1402,79 @@ func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.
 	}
 }
 
+func TestOutgoingBoundaryFitsWhenTheLogIsNearTheCap(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 360
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := `{"sequence":1,"connection_id":"switcher","type":"text_delta","text":"` + strings.Repeat("n", 200) + `"}`
+	if err := log.appendRotated([]byte(line), true, "switcher"); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "switcher"
+	s.sequence = 1
+	oldID := s.app.Store.ID
+	s.sealReplayBoundaryLocked("later")
+	path, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) || !bytes.Contains(raw, []byte(`"connection_id":"switcher"`)) {
+		t.Fatalf("near-cap switch dropped the outgoing boundary: %s", raw)
+	}
+	if len(s.pendingBoundaries[oldID]) != 0 {
+		t.Fatal("outgoing boundary stayed queued after the sealed write")
+	}
+}
+
+func TestDistinctCaseIsNotTheSameReplayQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	for _, id := range []string{"case-old", "CASE-OLD"} {
+		other, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+			t.Fatal(err)
+		}
+		other.Close()
+	}
+	leftPath := filepath.Join(session.Dir(), "case-old.jsonl")
+	rightPath := filepath.Join(session.Dir(), "CASE-OLD.jsonl")
+	left, err := os.Stat(leftPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := os.Stat(rightPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(left, right) {
+		t.Skip("filesystem folds case, so these names are one session")
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("CASE-OLD", []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"other"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "case-old", New: "case-renamed"})
+	s.writeMu.Lock()
+	kept := len(s.pendingBoundaries["CASE-OLD"])
+	s.writeMu.Unlock()
+	if kept != 1 {
+		t.Fatalf("distinct session queue = %d, want 1", kept)
+	}
+}
+
 func TestCaseAliasRenameAndDeleteMoveTheQueue(t *testing.T) {
 	s, _ := usageRegressionServer(t, false)
 	for _, id := range []string{"mixed-queue", "alias-gone"} {
@@ -1414,15 +1487,35 @@ func TestCaseAliasRenameAndDeleteMoveTheQueue(t *testing.T) {
 		}
 		other.Close()
 	}
+	leftPath := filepath.Join(session.Dir(), "mixed-queue.jsonl")
+	aliasPath := filepath.Join(session.Dir(), "MIXED-QUEUE.jsonl")
+	leftInfo, err := os.Stat(leftPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, aliasErr := os.Stat(aliasPath)
+	if aliasErr != nil || !os.SameFile(leftInfo, alias) {
+		t.Skip("filesystem keeps case-distinct names, so this is not an alias")
+	}
+	canonical, err := session.CanonicalSessionID("MIXED-QUEUE")
+	if err != nil {
+		t.Fatal(err)
+	}
 	boundary := []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"c1","from_session":"mixed-queue","to_session":"elsewhere"}`)
 	s.writeMu.Lock()
-	s.queueBoundaryLocked("mixed-queue", boundary)
+	s.queueBoundaryLocked(canonical, boundary)
 	s.queueBoundaryLocked("alias-gone", []byte(`{"type":"replay_boundary","sequence":1,"connection_id":"c-gone"}`))
 	s.writeMu.Unlock()
 
 	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "MIXED-QUEUE", New: "mixed-renamed"})
+	if _, err := os.Stat(filepath.Join(session.Dir(), "mixed-renamed.jsonl")); err != nil {
+		t.Fatalf("rename did not land: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.Dir(), "mixed-queue.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("old transcript still present: %v", err)
+	}
 	s.writeMu.Lock()
-	left := len(s.pendingBoundaries["mixed-queue"]) + len(s.pendingBoundaries["MIXED-QUEUE"])
+	left := len(s.pendingBoundaries[canonical]) + len(s.pendingBoundaries["mixed-queue"]) + len(s.pendingBoundaries["MIXED-QUEUE"])
 	moved := len(s.pendingBoundaries["mixed-renamed"])
 	s.writeMu.Unlock()
 	if left != 0 || moved != 1 {

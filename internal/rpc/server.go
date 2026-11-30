@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -157,6 +158,7 @@ type Server struct {
 	skippedSeqs       []uint64 // oversized events omitted individually, guarded by writeMu
 	replayGaps        map[string]*replayGap
 	pendingBoundaries map[string][][]byte
+	sealedBoundary    uint64 // sequence of a switch marker written before the lease was released
 	replayWG          sync.WaitGroup
 	replayMu          sync.Mutex
 	replayClosed      bool
@@ -1005,22 +1007,6 @@ func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
 	return view
 }
 
-func replaySessionLive(id string) bool {
-	if err := session.ValidateSessionID(id); err != nil {
-		return false
-	}
-	ids, err := session.SessionIDs()
-	if err != nil {
-		return false
-	}
-	for _, have := range ids {
-		if have == id {
-			return true
-		}
-	}
-	return false
-}
-
 func replayFileExists(sessionID string) bool {
 	path, err := replayLogPath(sessionID)
 	if err != nil {
@@ -1059,15 +1045,26 @@ func (s *Server) recoverQueuedLogsLocked() {
 			var err error
 			// Never create a path that rename or delete already removed. A session
 			// that still exists may get its first file, because the boundary has
-			// nowhere else to go.
+			// nowhere else to go. The liveness check holds the management lock
+			// across that create.
 			if replayFileExists(id) {
 				log, err = openReplayLogExisting(id)
-			} else if replaySessionLive(id) {
-				log, err = openReplayLog(id)
 			} else {
-				continue
+				alive, liveErr := session.SessionAlive(id, func(canonical string) error {
+					if replayFileExists(canonical) {
+						opened, openErr := openReplayLogExisting(canonical)
+						log = opened
+						return openErr
+					}
+					opened, openErr := openReplayLog(canonical)
+					log = opened
+					return openErr
+				})
+				if liveErr != nil || !alive {
+					continue
+				}
 			}
-			if err != nil {
+			if err != nil || log == nil {
 				continue
 			}
 			closeAfter = true
@@ -1119,8 +1116,10 @@ func (s *Server) clearReplayQueueLocked(id string) {
 	}
 }
 
-// replayQueueKeysLocked returns every queued id that names the same session,
-// including a case alias. The caller holds writeMu.
+// replayQueueKeysLocked returns queued ids that name this session. On a
+// case-sensitive volume two ids that differ only by case are different
+// sessions, so a case alias is included only when it is the same transcript.
+// The caller holds writeMu.
 func (s *Server) replayQueueKeysLocked(id string) []string {
 	if id == "" {
 		return nil
@@ -1128,7 +1127,10 @@ func (s *Server) replayQueueKeysLocked(id string) []string {
 	keys := []string{id}
 	seen := map[string]bool{id: true}
 	consider := func(key string) {
-		if key == "" || seen[key] || !strings.EqualFold(key, id) {
+		if key == "" || seen[key] {
+			return
+		}
+		if key != id && !sameReplaySession(key, id) {
 			return
 		}
 		seen[key] = true
@@ -1141,6 +1143,21 @@ func (s *Server) replayQueueKeysLocked(id string) []string {
 		consider(key)
 	}
 	return keys
+}
+
+func sameReplaySession(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if !strings.EqualFold(a, b) {
+		return false
+	}
+	left, errA := os.Stat(filepath.Join(session.Dir(), a+".jsonl"))
+	right, errB := os.Stat(filepath.Join(session.Dir(), b+".jsonl"))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(left, right)
 }
 
 func capCovers(after, capAt uint64) bool {
@@ -1939,6 +1956,7 @@ func (s *Server) doControl(req Request) {
 		s.refreshState()
 		s.respond(req, map[string]any{"rolled_back": n, "dropped": dropped, "messages": len(s.app.History), "archive": archive}, nil)
 	case "new_session":
+		s.sealReplayBoundaryLocked("")
 		id, err := s.runner.ResetSession()
 		if err != nil {
 			s.respond(req, nil, err)
@@ -1994,20 +2012,44 @@ func (s *Server) doControl(req Request) {
 			return
 		}
 		owned := s.app.Store != nil && s.app.Store.Owns(req.Name)
+		if !owned && s.app != nil {
+			s.app.VisitRetained(func(store *session.Store) {
+				if store.Owns(req.Name) {
+					owned = true
+				}
+			})
+		}
+		sourceID := req.Name
+		if canonical, canonErr := session.CanonicalSessionID(req.Name); canonErr == nil && canonical != "" {
+			sourceID = canonical
+		}
 		if owned {
+			// The outgoing boundary has to land before the writer lease is released.
+			// Afterwards another process may resume the file, and making room would
+			// rotate that newer connection away. Rename of the current session moves
+			// one file, so it does not seal a switch marker.
+			if !(s.app.Store != nil && s.app.Store.Owns(req.Name)) {
+				s.sealReplayBoundaryLocked(req.New)
+			}
 			s.pauseReplay()
 			s.replayRename = true
 		}
 		err := s.app.RenameSession(req.Name, req.New)
 		if err == nil && !owned {
-			// The queue is keyed by the id this process stored, which may differ in
-			// case from the request. Move every alias onto the name now on disk.
+			// The queue is keyed by the id this process stored. A case alias is the
+			// same session only when the transcript is the same file. That identity
+			// was captured before the rename, because the source path is gone now.
 			to := req.New
 			if canonical, canonErr := session.CanonicalSessionID(req.New); canonErr == nil && canonical != "" {
 				to = canonical
 			}
 			s.writeMu.Lock()
-			for _, key := range s.replayQueueKeysLocked(req.Name) {
+			seen := map[string]bool{}
+			for _, key := range append(s.replayQueueKeysLocked(sourceID), s.replayQueueKeysLocked(req.Name)...) {
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
 				s.moveReplayQueueLocked(key, to)
 			}
 			s.writeMu.Unlock()
@@ -2027,6 +2069,7 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("resume_session needs {\"session\": id}"))
 			return
 		}
+		s.sealReplayBoundaryLocked(req.Session)
 		n, err := s.runner.ResumeSession(req.Session)
 		if err != nil {
 			s.respond(req, nil, err)
@@ -2048,6 +2091,7 @@ func (s *Server) doControl(req Request) {
 		// The request itself is the confirmation: the lock is taken and the
 		// session reopened together. A resume that finds the session busy
 		// returns ErrSessionBusy and does not steal.
+		s.sealReplayBoundaryLocked(req.Session)
 		n, err := s.runner.StealSession(req.Session, req.Rebind)
 		if err != nil {
 			s.respond(req, nil, err)
@@ -2070,11 +2114,16 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("cannot delete the current session %q (resume or start another session first)", s.app.Store.ID))
 			return
 		}
+		deletedID := req.Session
+		if canonical, canonErr := session.CanonicalSessionID(req.Session); canonErr == nil && canonical != "" {
+			deletedID = canonical
+		}
 		if err := session.DeleteSession(req.Session); err != nil {
 			s.respond(req, nil, err)
 			return
 		}
 		s.writeMu.Lock()
+		s.clearReplayQueueLocked(deletedID)
 		s.clearReplayQueueLocked(req.Session)
 		s.writeMu.Unlock()
 		s.respond(req, map[string]any{"deleted": true, "session": req.Session}, nil)
@@ -2150,6 +2199,36 @@ func (s *Server) pauseReplay() {
 	s.replayPaused = true
 }
 
+// sealReplayBoundaryLocked writes the outgoing switch marker before the
+// session writer is released. The caller does not hold writeMu. to is the
+// destination when it is already known; a fresh session passes "".
+func (s *Server) sealReplayBoundaryLocked(to string) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.replayLog == nil || s.replayLogID == "" || s.replayLogID == to {
+		return
+	}
+	from := s.replayLogID
+	s.sequence++
+	s.sealedBoundary = s.sequence
+	boundary, err := json.Marshal(map[string]any{
+		"type": "replay_boundary", "sequence": s.sequence, "connection_id": s.connectionID,
+		"from_session": from, "to_session": to,
+	})
+	if err != nil {
+		return
+	}
+	s.queueBoundaryLocked(from, boundary)
+	if to != "" {
+		s.queueBoundaryLocked(to, boundary)
+	}
+	s.flushGapLocked(from, nil, false)
+	s.drainBoundariesLocked(from, false)
+	_ = s.replayLog.close()
+	s.replayLog = nil
+	s.replayLogID = ""
+}
+
 func (s *Server) rebindReplayLog() {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -2177,6 +2256,33 @@ func (s *Server) rebindReplayLog() {
 			oldID = s.boundReplayID
 		}
 		s.moveReplayQueueLocked(oldID, id)
+		from = ""
+	}
+	if s.sealedBoundary > 0 && s.sealedBoundary == s.sequence {
+		// sealReplayBoundaryLocked already committed this switch. A fresh session
+		// did not know its id yet, so fill that in. A known destination was queued
+		// for both files and must not be written a second time.
+		if from != "" && from != id {
+			for i, raw := range s.pendingBoundaries[from] {
+				var fields map[string]any
+				if json.Unmarshal(raw, &fields) != nil {
+					continue
+				}
+				seq, _ := fields["sequence"].(float64)
+				if uint64(seq) != s.sealedBoundary || fields["to_session"] != "" {
+					continue
+				}
+				fields["to_session"] = id
+				rewritten, mErr := json.Marshal(fields)
+				if mErr != nil {
+					continue
+				}
+				s.pendingBoundaries[from][i] = rewritten
+				s.queueBoundaryLocked(id, rewritten)
+				break
+			}
+		}
+		s.sealedBoundary = 0
 		from = ""
 	}
 	s.sequence++

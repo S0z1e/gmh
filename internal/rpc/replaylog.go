@@ -542,7 +542,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		droppable := func(line keptLine) bool {
 			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
 		}
-		for keptBytes+incoming+256 > replayLogByteCap && len(kept) > 1 {
+		for keptBytes+incoming > replayLogByteCap && len(kept) > 0 {
 			droppedOne := false
 			for i, line := range kept {
 				if !droppable(line) {
