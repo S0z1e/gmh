@@ -808,10 +808,7 @@ func (t *UsageTotals) noteCoverage(a UsageAttempt) {
 	if a.EstimateUSD == nil && a.ExactEstimateUSD == "" {
 		t.trailingUnpriced++
 	} else {
-		// A priced report is complete evidence for both counters: the price
-		// could only be computed from the token breakdown.
 		t.trailingUnpriced = 0
-		t.trailingTokenGaps = 0
 	}
 }
 
