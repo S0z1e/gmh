@@ -196,11 +196,18 @@ func TestUnknownCountersStayUnknownAndCannotBeRepairedByLaterUsage(t *testing.T)
 	if err := b.RecordUsage(Usage{}); err != nil {
 		t.Fatal("disabled usage meters rejected absent data")
 	}
-	if b.State().TokensComplete || b.State().CostComplete {
+	if b.State().TokensComplete {
 		t.Fatal("missing usage reported as measured zero")
 	}
-	if err := b.CheckRequest(b.State().Started); err != nil {
-		t.Fatal(err)
+	if b.State().ConsecutiveUnmetered != 1 {
+		t.Fatal("absent usage did not count as unmetered")
+	}
+	if err := b.RecordUsage(Usage{}); err != nil {
+		t.Fatal("second absent report stopped before the bound")
+	}
+	unavailable(t, b.RecordUsage(Usage{}), "tokens")
+	if err := b.CheckRequest(b.State().Started); err == nil {
+		t.Fatal("unmetered bound did not stick")
 	}
 	zero := tracker(t, &Policy{MaxTokens: number(1), MaxCostUSD: dollars(1)})
 	if err := zero.RecordUsage(Usage{Tokens: number(0), CostUSD: dollars(0)}); err != nil {
@@ -215,21 +222,37 @@ func TestInvalidUsageCannotRefundOrEraseOtherConsumption(t *testing.T) {
 	if err := b.RecordUsage(Usage{Tokens: number(10), CostUSD: dollars(.5)}); err != nil {
 		t.Fatal(err)
 	}
+	if err := b.RecordUsage(Usage{Tokens: number(-10), CostUSD: dollars(.5)}); err != nil || b.State().ConsecutiveUnmetered != 1 {
+		t.Fatalf("first malformed report stopped a non-strict turn: %+v %v", b.State(), err)
+	}
+	if err := b.RecordUsage(Usage{Tokens: number(-10), CostUSD: dollars(.5)}); err != nil {
+		t.Fatal(err)
+	}
 	unavailable(t, b.RecordUsage(Usage{Tokens: number(-10), CostUSD: dollars(.5)}), "tokens")
 	s := b.State()
-	if s.ReportedTokens != 10 || s.RecordedCostUSD != 1 || s.TokensComplete {
+	if s.ReportedTokens != 10 || s.RecordedCostUSD != 2 || s.TokensComplete {
 		t.Fatalf("bad usage erased consumption: %+v", s)
 	}
 	disabled := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0)})
-	if err := disabled.RecordUsage(Usage{Tokens: number(-10)}); err != nil || disabled.State().TokensComplete || !disabled.State().LowerBound {
-		t.Fatalf("disabled token caps stopped on a quarantined report: %+v %v", disabled.State(), err)
+	if err := disabled.RecordUsage(Usage{Tokens: number(-10), CostNotMetered: true}); err != nil || disabled.State().TokensComplete || disabled.State().ConsecutiveUnmetered != 1 {
+		t.Fatalf("disabled token caps stopped on the first quarantined report: %+v %v", disabled.State(), err)
 	}
+	if err := disabled.RecordUsage(Usage{Tokens: number(-10), CostNotMetered: true}); err != nil {
+		t.Fatal(err)
+	}
+	unavailable(t, disabled.RecordUsage(Usage{Tokens: number(-10), CostNotMetered: true}), "tokens")
 	for _, bad := range []float64{-1, math.Inf(1), math.NaN()} {
-		c := tracker(t, nil)
-		if err := c.RecordUsage(Usage{Tokens: number(3), CostUSD: dollars(bad)}); err != nil || c.State().ReportedTokens != 3 || c.State().CostComplete {
-			t.Fatalf("invalid price without a dollar cap stopped the meter: %+v %v", c.State(), err)
+		c := tracker(t, &Policy{MaxCostUSD: dollars(0), MaxSessionCostUSD: dollars(0)})
+		if err := c.RecordUsage(Usage{Tokens: number(3), CostUSD: dollars(bad), CostNotMetered: true}); err != nil || c.State().ReportedTokens != 3 || c.State().ConsecutiveUnmetered != 0 {
+			t.Fatalf("invalid price with no dollar cap stopped the meter: %+v %v", c.State(), err)
 		}
-		priced := tracker(t, &Policy{MaxCostUSD: dollars(1)})
+		priced := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0), MaxCostUSD: dollars(1)})
+		if err := priced.RecordUsage(Usage{Tokens: number(3), CostUSD: dollars(bad)}); err != nil || priced.State().ConsecutiveUnmetered != 1 {
+			t.Fatalf("first bad price stopped before the bound: %+v %v", priced.State(), err)
+		}
+		if err := priced.RecordUsage(Usage{Tokens: number(3), CostUSD: dollars(bad)}); err != nil {
+			t.Fatal(err)
+		}
 		unavailable(t, priced.RecordUsage(Usage{Tokens: number(3), CostUSD: dollars(bad)}), "cost_usd")
 	}
 	c := tracker(t, &Policy{MaxToolCalls: number(0)})
@@ -240,12 +263,16 @@ func TestInvalidUsageCannotRefundOrEraseOtherConsumption(t *testing.T) {
 		t.Fatal("tool count overflowed")
 	}
 	d := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0)})
-	if err := d.RecordUsage(Usage{Tokens: number(math.MaxInt64), CostUSD: dollars(math.MaxFloat64)}); err != nil {
+	if err := d.RecordUsage(Usage{Tokens: number(math.MaxInt64), CostNotMetered: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.RecordUsage(Usage{Tokens: number(1), CostUSD: dollars(math.MaxFloat64)}); err != nil || d.State().TokensComplete || d.State().CostComplete || !d.State().LowerBound {
-		t.Fatalf("disabled caps treated overflow as a stop: %+v %v", d.State(), err)
+	if err := d.RecordUsage(Usage{Tokens: number(1), CostNotMetered: true}); err != nil || d.State().TokensComplete || d.State().ConsecutiveUnmetered != 1 {
+		t.Fatalf("disabled caps treated overflow as an immediate stop: %+v %v", d.State(), err)
 	}
+	if err := d.RecordUsage(Usage{Tokens: number(1), CostNotMetered: true}); err != nil {
+		t.Fatal(err)
+	}
+	unavailable(t, d.RecordUsage(Usage{Tokens: number(1), CostNotMetered: true}), "tokens")
 }
 
 func TestDecimalCostBoundaries(t *testing.T) {
@@ -264,7 +291,7 @@ func TestDecimalCostBoundaries(t *testing.T) {
 				if err := b.CheckRequest(b.State().Started); err != nil {
 					t.Fatal("stopped before cap:", err)
 				}
-				if err := b.RecordUsage(Usage{CostUSD: dollars(cost)}); err != nil {
+				if err := b.RecordUsage(Usage{CostUSD: dollars(cost), CostNotMetered: true}); err != nil {
 					t.Fatal("rejected exact-cap response:", err)
 				}
 			}
@@ -272,7 +299,7 @@ func TestDecimalCostBoundaries(t *testing.T) {
 				t.Fatalf("cost=%g want %g", b.State().RecordedCostUSD, tc.cap)
 			}
 			exhausted(t, b.CheckRequest(b.State().Started), "cost_usd")
-			exhausted(t, b.RecordUsage(Usage{CostUSD: dollars(math.SmallestNonzeroFloat64)}), "cost_usd")
+			exhausted(t, b.RecordUsage(Usage{CostUSD: dollars(math.SmallestNonzeroFloat64), CostNotMetered: true}), "cost_usd")
 		})
 	}
 }
@@ -282,15 +309,15 @@ func TestIncompleteUsageStillStopsAtTheRecordedCost(t *testing.T) {
 	if err := b.RecordUsage(Usage{CostUSD: dollars(.25)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RecordUsage(Usage{Tokens: number(1)}); err != nil || !b.State().LowerBound || !b.State().CostCapEnforced {
+	if err := b.RecordUsage(Usage{Tokens: number(1), CostNotMetered: true}); err != nil || !b.State().LowerBound || !b.State().CostCapEnforced {
 		t.Fatalf("a missing price disabled a schedule that can still grow: %+v %v", b.State(), err)
 	}
-	exhausted(t, b.RecordUsage(Usage{CostUSD: dollars(1)}), "cost_usd")
+	exhausted(t, b.RecordUsage(Usage{CostUSD: dollars(1), CostNotMetered: true}), "cost_usd")
 	session := tracker(t, &Policy{MaxSessionCostUSD: dollars(1)})
 	if err := session.SeedSessionUsage(0, big.NewRat(3, 4), true, false); err != nil {
 		t.Fatal(err)
 	}
-	exhausted(t, session.RecordUsage(Usage{CostUSD: dollars(.5)}), "session_cost_usd")
+	exhausted(t, session.RecordUsage(Usage{CostUSD: dollars(.5), CostNotMetered: true}), "session_cost_usd")
 }
 
 func TestExactPriceAmountsAreCopiedAndNeverRoundedForEnforcement(t *testing.T) {
@@ -307,10 +334,97 @@ func TestExactPriceAmountsAreCopiedAndNeverRoundedForEnforcement(t *testing.T) {
 	tiny, _ := new(big.Rat).SetString("1e-300")
 	exhausted(t, b.RecordUsage(Usage{ExactCostUSD: tiny}), "cost_usd")
 	for _, u := range []Usage{{ExactCostUSD: big.NewRat(-1, 10)}, {CostUSD: dollars(1), ExactCostUSD: big.NewRat(1, 1)}} {
-		c := tracker(t, &Policy{MaxCostUSD: dollars(1)})
+		c := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0), MaxCostUSD: dollars(1)})
+		for range MaxConsecutiveUnmetered {
+			if err := c.RecordUsage(u); err != nil {
+				t.Fatal(err)
+			}
+		}
 		unavailable(t, c.RecordUsage(u), "cost_usd")
 		if c.State().CostComplete || c.State().RecordedCostUSD != 0 {
 			t.Fatal("invalid cost accepted")
 		}
 	}
+}
+
+func TestConsecutiveUnmeteredAttemptsStopAndReset(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		policy   *Policy
+		bad      Usage
+		resource string
+	}{
+		{"missing with defaults", nil, Usage{}, "tokens"},
+		{"malformed with defaults", nil, Usage{Tokens: number(-1), CostNotMetered: true}, "tokens"},
+		{"missing with every cap disabled", &Policy{MaxTokens: number(0), MaxSessionTokens: number(0), MaxCostUSD: dollars(0), MaxSessionCostUSD: dollars(0)}, Usage{}, "tokens"},
+		{"malformed with every cap disabled", &Policy{MaxTokens: number(0), MaxSessionTokens: number(0), MaxCostUSD: dollars(0), MaxSessionCostUSD: dollars(0)}, Usage{Tokens: number(-1), CostNotMetered: true}, "tokens"},
+		{"malformed price", &Policy{MaxTokens: number(0), MaxSessionTokens: number(0), MaxCostUSD: dollars(1)}, Usage{Tokens: number(1), CostUSD: dollars(-1)}, "cost_usd"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := tracker(t, tc.policy)
+			for i := 1; i <= MaxConsecutiveUnmetered; i++ {
+				if err := b.RecordUsage(tc.bad); err != nil {
+					t.Fatalf("attempt %d stopped early: %v", i, err)
+				}
+				if b.State().ConsecutiveUnmetered != i || (tc.resource == "tokens" && b.State().TokensComplete) {
+					t.Fatalf("streak=%+v want %d", b.State(), i)
+				}
+			}
+			unavailable(t, b.RecordUsage(tc.bad), tc.resource)
+			if err := b.CheckRequest(b.State().Started); err == nil {
+				t.Fatal("bound did not block the next request")
+			}
+		})
+	}
+	reset := tracker(t, nil)
+	for range MaxConsecutiveUnmetered {
+		if err := reset.RecordUsage(Usage{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reset.RecordUsage(Usage{Tokens: number(1), CostUSD: dollars(0)}); err != nil || reset.State().ConsecutiveUnmetered != 0 {
+		t.Fatalf("complete report did not reset the streak: %+v %v", reset.State(), err)
+	}
+	if err := reset.RecordUsage(Usage{}); err != nil {
+		t.Fatal("streak survived a complete report")
+	}
+	failed := tracker(t, nil)
+	for range MaxConsecutiveUnmetered {
+		if err := failed.RecordUsage(Usage{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 4 {
+		if err := failed.RecordUsage(Usage{FailedAttempt: true, CostNotMetered: true}); err != nil || failed.State().ConsecutiveUnmetered != MaxConsecutiveUnmetered {
+			t.Fatalf("a failed attempt reset the streak: %+v %v", failed.State(), err)
+		}
+	}
+	unavailable(t, failed.RecordUsage(Usage{}), "tokens")
+	partial := tracker(t, nil)
+	for range MaxConsecutiveUnmetered {
+		if err := partial.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable(t, partial.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}), "tokens")
+	if partial.State().ReportedTokens != int64(2*(MaxConsecutiveUnmetered+1)) {
+		t.Fatal("partial subtotal was dropped")
+	}
+	overflow := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0)})
+	if err := overflow.RecordUsage(Usage{Tokens: number(math.MaxInt64 - 1), CostNotMetered: true}); err != nil {
+		t.Fatal(err)
+	}
+	for range MaxConsecutiveUnmetered {
+		if err := overflow.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable(t, overflow.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}), "tokens")
+	if overflow.State().ReportedTokens != math.MaxInt64-1 {
+		t.Fatal("an overflowing partial report changed the total")
+	}
+	strict := tracker(t, &Policy{MaxTokens: number(1), StrictMetering: boolPtr(true)})
+	unavailable(t, strict.RecordUsage(Usage{}), "tokens")
+	strictBad := tracker(t, &Policy{MaxCostUSD: dollars(0), MaxSessionCostUSD: dollars(0), StrictMetering: boolPtr(true)})
+	unavailable(t, strictBad.RecordUsage(Usage{Tokens: number(-1), CostNotMetered: true}), "tokens")
 }

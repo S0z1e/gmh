@@ -491,11 +491,11 @@ func TestAgentTurnContinuesAndEmitsNoticeOnUnwritableJobsDir(t *testing.T) {
 		n := step.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if n == 1 {
-			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ok\",\"background\":true}"}}]},"finish_reason":"tool_calls"}]}`)
+			fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo ok\",\"background\":true}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
-		fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"content":"turn succeeded"},"finish_reason":"stop"}]}`)
+		fmt.Fprintf(w, "data: %s\n\n", `{"choices":[{"delta":{"content":"turn succeeded"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer srv.Close()

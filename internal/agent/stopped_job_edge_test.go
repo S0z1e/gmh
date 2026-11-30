@@ -46,7 +46,7 @@ func testBackgroundFinalResponseAnthropic(t *testing.T, stopped bool) {
 	release := stoppedJobAuditGate(c, t, "launch")
 	anthropic := func(block map[string]any, stop string) string {
 		events := []any{
-			map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1", "role": "assistant", "usage": map[string]int{"input_tokens": 1}}},
+			map[string]any{"type": "message_start", "message": map[string]any{"id": "msg_1", "role": "assistant", "usage": map[string]int{"input_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}},
 			map[string]any{"type": "content_block_start", "index": 0, "content_block": block},
 			map[string]any{"type": "content_block_stop", "index": 0},
 			map[string]any{"type": "message_delta", "delta": map[string]string{"stop_reason": stop}, "usage": map[string]int{"output_tokens": 1}},

@@ -1,5 +1,9 @@
 // Package turnbudget meters one turn independently of model stopping and task
 // completion. It does not estimate missing provider usage or invent prices.
+// A provider that never reports usage is bounded: after
+// MaxConsecutiveUnmetered non-strict attempts with a missing or malformed
+// counter, the turn stops with budget_unavailable. Strict mode stops on the
+// first such attempt.
 package turnbudget
 
 import (
@@ -18,6 +22,12 @@ const (
 	DefaultMaxConcurrentJobs = int64(8)
 	DefaultMaxTokens         = int64(2_000_000)
 	DefaultMaxSessionTokens  = int64(10_000_000)
+	// MaxConsecutiveUnmetered is how many provider attempts in a row may
+	// finish without complete usage before a non-strict turn stops. It applies
+	// to missing and malformed counters alike, including when every cap is
+	// disabled, so a provider that never reports usage cannot run unbound.
+	// Strict mode stops on the first incomplete attempt instead.
+	MaxConsecutiveUnmetered = 2
 )
 
 // Policy uses nil for defaults and explicit zero to disable an individual cap.
@@ -167,6 +177,17 @@ type Usage struct {
 	// TokensPartial retains a reported subtotal without claiming the entire
 	// attempt was measured (for example, a stream lost its output counter).
 	TokensPartial bool
+	// FailedAttempt marks a request that did not complete, such as a retryable
+	// transport or gateway error. Those stay on the lower-bound ledger but do
+	// not advance the consecutive-unmetered bound: a provider that is merely
+	// down must keep the normal retry budget. A completed response with missing
+	// or malformed usage does advance it.
+	FailedAttempt bool
+	// CostNotMetered means this call is not pricing the attempt, and a nil
+	// token count is not a token report either. Neither counter becomes a gap.
+	// Dollar-cap callers omit it so a missing price is still unknown, and a
+	// supplied token count is still checked.
+	CostNotMetered bool
 }
 
 type State struct {
@@ -183,6 +204,11 @@ type State struct {
 	SessionCostComplete    bool      `json:"session_cost_complete,omitempty"`
 	BaselineIncomplete     bool      `json:"baseline_incomplete,omitempty"`
 	UnmeteredAttempts      int       `json:"unmetered_attempts,omitempty"`
+	// ConsecutiveUnmetered counts attempts in a row whose token or cost
+	// evidence was missing or malformed. A complete report resets it.
+	// SeedConsecutiveUnmetered carries the count across turns; RecordUsage
+	// keeps it for the rest of the turn.
+	ConsecutiveUnmetered int `json:"consecutive_unmetered,omitempty"`
 	// CostCap is None when no turn dollar cap is configured (omitted or
 	// explicit zero: both disable the cap), Enforced when an active cap
 	// has pricing evidence, and Unenforced when an active cap cannot be priced.
@@ -218,6 +244,7 @@ type Tracker struct {
 	sessionCostLimit       big.Rat
 	strictLowerBoundTokens bool
 	strictLowerBoundCost   bool
+	consecutiveUnmetered   int
 }
 
 // CostCap is the user-visible dollar-cap label.
@@ -363,6 +390,22 @@ func (b *Tracker) seedSessionUsage(tokens int64, costUSD *big.Rat, tokensComplet
 	return nil
 }
 
+// SeedConsecutiveUnmetered resumes the cross-turn count of completed attempts
+// whose usage was missing or malformed. A new tracker starts at zero, so a
+// session whose provider never reports usage would otherwise reset the bound
+// every turn. A negative count is ignored. Anything already past the bound
+// is capped at the bound, so the next gap stops the turn and a persisted
+// count can never overflow the increment.
+func (b *Tracker) SeedConsecutiveUnmetered(n int) {
+	if n > MaxConsecutiveUnmetered {
+		n = MaxConsecutiveUnmetered
+	}
+	if n > 0 {
+		b.consecutiveUnmetered = n
+		b.state.ConsecutiveUnmetered = n
+	}
+}
+
 func (b *Tracker) State() State { return b.state }
 func (b *Tracker) Deadline() (time.Time, bool) {
 	if b.state.Limits.Duration == 0 {
@@ -430,37 +473,34 @@ func (b *Tracker) CheckJobLaunch(running int64) error {
 }
 
 // RecordUsage retains real consumption even if it exceeds the cap. Missing
-// counters remain unknown, not zero. Limits stop future requests; one already
-// running request can exceed them before the provider reports its final usage.
+// counters remain unknown, not zero. A non-strict turn may absorb
+// MaxConsecutiveUnmetered attempts in a row whose usage is missing or
+// malformed; the next one stops with budget_unavailable. A later complete
+// report resets that run. Limits stop future requests; one already running
+// request can exceed them before the provider reports its final usage.
 func (b *Tracker) RecordUsage(u Usage) error {
 	missingTokens := false
 	missingCost := false
+	malformed := false
 	if u.Tokens == nil {
+		if !u.CostNotMetered {
+			b.state.TokensComplete = false
+			b.state.SessionTokensComplete = false
+			missingTokens = true
+		}
+	} else if *u.Tokens < 0 || *u.Tokens > math.MaxInt64-b.state.ReportedTokens || *u.Tokens > math.MaxInt64-b.state.SessionReportedTokens {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
-		missingTokens = true
-	} else if *u.Tokens < 0 || *u.Tokens > math.MaxInt64-b.state.ReportedTokens {
-		b.state.TokensComplete = false
-		b.state.SessionTokensComplete = false
-		if b.usageEvidenceRequired("tokens") {
-			b.unmetered("tokens", "invalid or overflowing usage")
-		} else {
-			b.state.LowerBound = true
+		malformed = true
+		b.noteMeteringGap(true, false)
+		if *u.Tokens >= 0 && *u.Tokens <= math.MaxInt64-b.state.ReportedTokens {
+			b.state.ReportedTokens += *u.Tokens
 		}
 	} else {
 		b.state.ReportedTokens += *u.Tokens
-		if *u.Tokens > math.MaxInt64-b.state.SessionReportedTokens {
-			b.state.SessionTokensComplete = false
-			if b.usageEvidenceRequired("session_tokens") {
-				b.unmetered("session_tokens", "invalid or overflowing session usage")
-			} else {
-				b.state.LowerBound = true
-			}
-		} else {
-			b.state.SessionReportedTokens += *u.Tokens
-		}
+		b.state.SessionReportedTokens += *u.Tokens
 	}
-	if u.TokensPartial {
+	if u.TokensPartial && !malformed {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
 		missingTokens = true
@@ -479,25 +519,39 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		}
 	}
 	if invalidCost {
-		b.state.CostComplete = false
-		b.state.SessionCostComplete = false
-		if b.usageEvidenceRequired("cost_usd") {
-			b.unmetered("cost_usd", "invalid or ambiguous usage")
+		if u.CostNotMetered {
+			invalidCost = false
 		} else {
+			b.state.CostComplete = false
+			b.state.SessionCostComplete = false
+			malformed = true
 			b.noteMeteringGap(false, true)
 		}
 	} else if cost == nil {
-		b.state.CostComplete = false
-		b.state.SessionCostComplete = false
-		missingCost = true
+		if !u.CostNotMetered {
+			if b.state.Limits.CostUSD > 0 || b.state.Limits.SessionCostUSD > 0 {
+				b.state.CostComplete = false
+				b.state.SessionCostComplete = false
+				missingCost = true
+			}
+		}
 	} else {
 		next := new(big.Rat).Add(&b.cost, cost)
+		nextSession := new(big.Rat).Add(&b.sessionCost, cost)
 		amount, _ := next.Float64()
-		if !finiteNonnegative(amount) {
-			b.state.CostComplete = false
-			if b.usageEvidenceRequired("cost_usd") {
-				b.unmetered("cost_usd", "invalid or overflowing usage")
+		sessionAmount, _ := nextSession.Float64()
+		if !finiteNonnegative(amount) || !finiteNonnegative(sessionAmount) {
+			if u.CostNotMetered {
+				// The caller is not pricing this attempt. An unusable amount
+				// is ignored rather than opening a cost gap.
 			} else {
+				if !finiteNonnegative(amount) {
+					b.state.CostComplete = false
+				}
+				if !finiteNonnegative(sessionAmount) {
+					b.state.SessionCostComplete = false
+				}
+				malformed = true
 				b.noteMeteringGap(false, true)
 			}
 		} else {
@@ -505,27 +559,43 @@ func (b *Tracker) RecordUsage(u Usage) error {
 			// State is a float for reporting; only the exact decimal sum
 			// above is used for enforcement, even below float resolution.
 			b.state.RecordedCostUSD = amount
-		}
-		nextSession := new(big.Rat).Add(&b.sessionCost, cost)
-		sessionAmount, _ := nextSession.Float64()
-		if !finiteNonnegative(sessionAmount) {
-			b.state.SessionCostComplete = false
-			if b.usageEvidenceRequired("session_cost_usd") {
-				b.unmetered("session_cost_usd", "invalid or overflowing session usage")
-			} else {
-				b.noteMeteringGap(false, true)
-			}
-		} else {
 			b.sessionCost.Set(nextSession)
 			b.state.SessionRecordedCostUSD = sessionAmount
 		}
 	}
-	if missingTokens || missingCost {
+	if missingTokens || missingCost || malformed {
 		b.state.UnmeteredAttempts++
-		b.noteMeteringGap(missingTokens, missingCost)
+		if !u.FailedAttempt {
+			b.consecutiveUnmetered++
+		}
+		b.state.ConsecutiveUnmetered = b.consecutiveUnmetered
+		b.noteMeteringGap(missingTokens || (malformed && (u.Tokens == nil || *u.Tokens < 0)), missingCost || (malformed && u.Tokens != nil && *u.Tokens >= 0))
+	} else if !u.FailedAttempt && (!u.CostNotMetered || !missingTokens && !malformed) {
+		// A failed or rejected attempt is not a complete report, so it must
+		// not wipe the run of missing usage that came before it. A report the
+		// caller declined to price ends the run only when its tokens were
+		// actually complete: with no dollar cap, token evidence is all there is.
+		b.consecutiveUnmetered = 0
+		b.state.ConsecutiveUnmetered = 0
 	}
 	l, s := b.state.Limits, b.state
 	if l.StrictMetering {
+		if malformed || missingTokens || missingCost {
+			resource := "tokens"
+			reason := "provider usage is incomplete"
+			if malformed {
+				resource = malformedResource(u, missingCost, invalidCost, cost, s)
+				reason = "provider usage is malformed"
+			} else if missingTokens && u.Tokens == nil && !u.TokensPartial && l.Tokens == 0 && l.SessionTokens > 0 {
+				resource = "session_tokens"
+			} else if !missingTokens {
+				resource = "cost_usd"
+				if l.CostUSD == 0 {
+					resource = "session_cost_usd"
+				}
+			}
+			return b.unmetered(resource, reason)
+		}
 		if l.Tokens > 0 && !s.TokensComplete {
 			return b.unmetered("tokens", "provider usage is incomplete")
 		}
@@ -538,6 +608,18 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		if l.SessionCostUSD > 0 && !s.SessionCostComplete && (!b.strictLowerBoundCost || !s.CostComplete) {
 			return b.unmetered("session_cost_usd", "usage or pricing evidence is incomplete")
 		}
+	} else if b.consecutiveUnmetered > MaxConsecutiveUnmetered {
+		resource := "tokens"
+		if malformed {
+			resource = malformedResource(u, missingCost, invalidCost, cost, b.state)
+		} else if !missingTokens {
+			resource = "cost_usd"
+		}
+		reason := "provider usage was not reported"
+		if malformed {
+			reason = "provider usage is malformed"
+		}
+		return b.unmetered(resource, fmt.Sprintf("%s for %d consecutive attempts (limit %d)", reason, b.consecutiveUnmetered, MaxConsecutiveUnmetered))
 	}
 	if b.unavailable != nil {
 		return b.unavailable
@@ -557,6 +639,18 @@ func (b *Tracker) RecordUsage(u Usage) error {
 	return nil
 }
 
+// malformedResource names the counter a bad report broke. Cost wins when
+// the token count itself was usable and only the price was not.
+func malformedResource(u Usage, missingCost, invalidCost bool, cost *big.Rat, s State) string {
+	if u.Tokens != nil && *u.Tokens >= 0 && (missingCost || invalidCost || (cost != nil && (!s.CostComplete || !s.SessionCostComplete))) {
+		return "cost_usd"
+	}
+	if u.Tokens == nil && (invalidCost || missingCost) {
+		return "cost_usd"
+	}
+	return "tokens"
+}
+
 // noteMeteringGap labels an incomplete non-strict meter as a lower bound.
 // Recorded totals still stop the turn. Only a cap with no price schedule is
 // unenforced, because that subtotal cannot grow.
@@ -573,34 +667,6 @@ func (b *Tracker) noteMeteringGap(tokens, cost bool) {
 	}
 }
 
-func (b *Tracker) noteUnenforced(reason string) {
-	if b.state.CostCapUnenforcedReason == "" {
-		b.state.CostCapUnenforcedReason = reason
-	}
-}
-
-// usageEvidenceRequired is true when strict mode, or an active cap, cannot
-// continue on a quarantined provider report. An explicit zero cap does not,
-// unless strict metering is on: strict mode refuses another attempt on any
-// malformed report, even when that individual cap is disabled.
-func (b *Tracker) usageEvidenceRequired(resource string) bool {
-	l := b.state.Limits
-	if l.StrictMetering {
-		return true
-	}
-	switch resource {
-	case "tokens":
-		return l.Tokens > 0
-	case "session_tokens":
-		return l.SessionTokens > 0
-	case "cost_usd":
-		return l.CostUSD > 0 || l.SessionCostUSD > 0
-	case "session_cost_usd":
-		return l.SessionCostUSD > 0
-	default:
-		return l.Tokens > 0 || l.SessionTokens > 0 || l.CostUSD > 0 || l.SessionCostUSD > 0
-	}
-}
 func (b *Tracker) unmetered(resource, reason string) error {
 	if b.unavailable == nil {
 		b.unavailable = &Unavailable{Resource: resource, Reason: reason}

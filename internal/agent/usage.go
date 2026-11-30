@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strings"
 
@@ -18,7 +19,8 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 	c.usageAttempts++
 	invalid := trace.Usage != nil && !trace.Usage.Valid()
 	if !trace.RejectedBeforeInference() {
-		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete)
+		failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
+		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
 	}
 	if c.Session == nil {
 		return
@@ -42,18 +44,16 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 	}
 }
 
-// invalidUsageStopsTurn keeps a malformed provider report from ending a
-// non-strict turn whose caps are all disabled. Defaults still include token
-// caps, and those need complete evidence. Strict mode always stops.
+// invalidUsageStopsTurn reports whether a malformed provider report ends
+// the turn. Missing and malformed usage share one rule: strict mode stops
+// immediately, and non-strict mode stops once consecutive incomplete
+// attempts pass the bound. The tracker is what enforces that bound, so a
+// single quarantined report does not end a non-strict turn by itself.
 func (c *Config) invalidUsageStopsTurn() bool {
 	if c.resources == nil || c.resources.tracker == nil {
 		return true
 	}
-	limits := c.resources.tracker.State().Limits
-	if limits.StrictMetering {
-		return true
-	}
-	return limits.Tokens > 0 || limits.SessionTokens > 0 || limits.CostUSD > 0 || limits.SessionCostUSD > 0
+	return c.resources.tracker.State().Limits.StrictMetering
 }
 
 func isQuarantinedProviderUsage(err error) bool {

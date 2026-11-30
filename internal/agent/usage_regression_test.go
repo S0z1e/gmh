@@ -6,6 +6,7 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 	"net/http"
 	"strings"
 	"testing"
@@ -92,6 +93,7 @@ func TestUsageRegressionCancellationKeepsObservedUsage(t *testing.T) {
 
 func TestUsageRegressionInvalidCountersDoNotPoisonJournal(t *testing.T) {
 	c, s := usageRegressionConfig(t, "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":-1,\"total_tokens\":-1}}\n\ndata: [DONE]\n\n")
+	c.TurnBudget = &turnbudget.Policy{StrictMetering: capBool(true)}
 	c.UsageRates = llm.Rates{Configured: true, InputPerMTok: 1, OutputPerMTok: 1, Source: "test"}
 	_, spent, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "hello"}})
 	if err == nil || spent.TotalTokens != 0 {

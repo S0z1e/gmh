@@ -118,6 +118,10 @@ func startRequestTrace(ctx context.Context) (context.Context, func(error)) {
 		if ctx.Err() != nil {
 			o.trace.Outcome = "cancelled"
 		}
+		if o.trace.Usage == nil && o.trace.Outcome == "complete" && !o.trace.RejectedBeforeInference() {
+			o.trace.TokensComplete = false
+			o.trace.PriceCountsComplete = false
+		}
 		if observe != nil {
 			observe(o.trace)
 		}
