@@ -354,6 +354,66 @@ func TestProviderThatNeverReportsUsageStopsAcrossTurns(t *testing.T) {
 	}
 }
 
+func TestUnmeteredStreakSurvivesFailuresAndPartialReports(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	c := budgetConfig(t, nil)
+	store, err := session.Open("streak-survives", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
+	c.MaxLLMAttempts = 4
+	step := 0
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		step++
+		switch step {
+		case 2:
+			return &http.Response{StatusCode: http.StatusBadGateway, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("down"))}, nil
+		case 3:
+			return budgetResponse("data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"prompt_tokens\":2}}\n\ndata: [DONE]\n\n"), nil
+		default:
+			return budgetResponse("data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}]}\n\ndata: [DONE]\n\n"), nil
+		}
+	})
+	history := []llm.Message{{Role: "user", Content: "work"}}
+	for _, want := range []int{1, 2} {
+		if _, _, err := c.Run(t.Context(), history); err != nil {
+			t.Fatalf("turn streak %d stopped early: %v", want, err)
+		}
+		if c.LastTurnBudget.ConsecutiveUnmetered != want {
+			t.Fatalf("streak=%d want %d", c.LastTurnBudget.ConsecutiveUnmetered, want)
+		}
+	}
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	_, _, err = c.Run(t.Context(), history)
+	requireBudgetStop(t, c, events, err, TerminalBudgetUnavailable)
+
+	priced := budgetConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(10)})
+	priced.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
+	pricedStore, err := session.Open("price-gap", session.OpenOptions{Workspace: priced.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pricedStore.Close()
+	priced.Session = pricedStore
+	priced.MaxLLMAttempts = 1
+	priced.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		return budgetResponse("data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}],\"usage\":{\"total_tokens\":3}}\n\ndata: [DONE]\n\n"), nil
+	})
+	for range turnbudget.MaxConsecutiveUnmetered {
+		if _, _, err := priced.Run(t.Context(), history); err != nil {
+			t.Fatalf("priced gap stopped early: %v", err)
+		}
+	}
+	events = nil
+	priced.OnEvent = func(e Event) { events = append(events, e) }
+	_, _, err = priced.Run(t.Context(), history)
+	requireBudgetStop(t, priced, events, err, TerminalBudgetUnavailable)
+}
+
 func TestStrictLegacyHistoryContinuesAfterAcceptingLowerBound(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())

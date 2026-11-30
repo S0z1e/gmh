@@ -483,9 +483,6 @@ func (b *Tracker) RecordUsage(u Usage) error {
 			b.state.SessionTokensComplete = false
 			missingTokens = true
 		}
-	} else if u.TokensPartial {
-		b.state.ReportedTokens += *u.Tokens
-		b.state.SessionReportedTokens += *u.Tokens
 	} else if *u.Tokens < 0 || *u.Tokens > math.MaxInt64-b.state.ReportedTokens || *u.Tokens > math.MaxInt64-b.state.SessionReportedTokens {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
@@ -498,12 +495,10 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		b.state.ReportedTokens += *u.Tokens
 		b.state.SessionReportedTokens += *u.Tokens
 	}
-	if u.TokensPartial {
+	if u.TokensPartial && !malformed {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
-		if !u.FailedAttempt {
-			missingTokens = true
-		}
+		missingTokens = true
 	}
 	var cost *big.Rat
 	invalidCost := false
@@ -570,7 +565,9 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		}
 		b.state.ConsecutiveUnmetered = b.consecutiveUnmetered
 		b.noteMeteringGap(missingTokens || (malformed && (u.Tokens == nil || *u.Tokens < 0)), missingCost || (malformed && u.Tokens != nil && *u.Tokens >= 0))
-	} else {
+	} else if !u.FailedAttempt {
+		// A failed or rejected attempt is not a complete report, so it must
+		// not wipe the run of missing usage that came before it.
 		b.consecutiveUnmetered = 0
 		b.state.ConsecutiveUnmetered = 0
 	}

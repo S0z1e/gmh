@@ -196,14 +196,8 @@ func TestUnknownCountersStayUnknownAndCannotBeRepairedByLaterUsage(t *testing.T)
 	if err := b.RecordUsage(Usage{}); err != nil {
 		t.Fatal("disabled usage meters rejected absent data")
 	}
-	if b.State().TokensComplete || (b.State().Limits.CostUSD == 0 && b.State().Limits.SessionCostUSD == 0 && !b.State().CostComplete) == false && b.State().TokensComplete {
-		t.Fatal("missing usage reported as measured zero")
-	}
-	if b.State().CostComplete && (b.State().Limits.CostUSD > 0 || b.State().Limits.SessionCostUSD > 0) {
-		t.Fatal("missing priced usage reported as measured zero")
-	}
 	if b.State().TokensComplete {
-		t.Fatal("missing tokens reported as measured zero")
+		t.Fatal("missing usage reported as measured zero")
 	}
 	if b.State().ConsecutiveUnmetered != 1 {
 		t.Fatal("absent usage did not count as unmetered")
@@ -395,13 +389,39 @@ func TestConsecutiveUnmeteredAttemptsStopAndReset(t *testing.T) {
 		t.Fatal("streak survived a complete report")
 	}
 	failed := tracker(t, nil)
-	for range 4 {
-		if err := failed.RecordUsage(Usage{FailedAttempt: true, CostNotMetered: true}); err != nil || failed.State().ConsecutiveUnmetered != 0 {
-			t.Fatalf("a failed attempt counted toward the bound: %+v %v", failed.State(), err)
+	for range MaxConsecutiveUnmetered {
+		if err := failed.RecordUsage(Usage{}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if failed.State().UnmeteredAttempts != 0 {
-		t.Fatal("failed attempts left the ledger")
+	for range 4 {
+		if err := failed.RecordUsage(Usage{FailedAttempt: true, CostNotMetered: true}); err != nil || failed.State().ConsecutiveUnmetered != MaxConsecutiveUnmetered {
+			t.Fatalf("a failed attempt reset the streak: %+v %v", failed.State(), err)
+		}
+	}
+	unavailable(t, failed.RecordUsage(Usage{}), "tokens")
+	partial := tracker(t, nil)
+	for range MaxConsecutiveUnmetered {
+		if err := partial.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable(t, partial.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}), "tokens")
+	if partial.State().ReportedTokens != int64(2*(MaxConsecutiveUnmetered+1)) {
+		t.Fatal("partial subtotal was dropped")
+	}
+	overflow := tracker(t, &Policy{MaxTokens: number(0), MaxSessionTokens: number(0)})
+	if err := overflow.RecordUsage(Usage{Tokens: number(math.MaxInt64 - 1), CostNotMetered: true}); err != nil {
+		t.Fatal(err)
+	}
+	for range MaxConsecutiveUnmetered {
+		if err := overflow.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unavailable(t, overflow.RecordUsage(Usage{Tokens: number(2), TokensPartial: true, CostNotMetered: true}), "tokens")
+	if overflow.State().ReportedTokens != math.MaxInt64-1 {
+		t.Fatal("an overflowing partial report changed the total")
 	}
 	strict := tracker(t, &Policy{MaxTokens: number(1), StrictMetering: boolPtr(true)})
 	unavailable(t, strict.RecordUsage(Usage{}), "tokens")
