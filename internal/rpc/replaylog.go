@@ -29,8 +29,6 @@ type replayLog struct {
 	// rotated is set after an atomic rename. The open handle still refers to
 	// the previous inode, so the next append must reopen the published path.
 	rotated bool
-	// generation is the inode identity last observed under the sidecar lock.
-	generation uint64
 }
 
 const (
@@ -405,7 +403,6 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	}
 	spans := map[string]*connSpan{}
 	var next int
-	var prefix int64
 	var torn bool
 	for {
 		line, _, isTorn, tooLong, err := readReplayLine(reader)
@@ -424,12 +421,12 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		}
 		n := int64(len(line)) + 1
 		if len(line) == 0 {
-			prefix += n
 			continue
 		}
 		var head replayHead
 		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" {
-			prefix += n
+			// The copy drops a line with no connection. Leave it out of the
+			// bytes that still have to fit.
 			continue
 		}
 		span, ok := spans[head.ConnectionID]
@@ -449,13 +446,10 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	for _, span := range spans {
 		attributable += span.bytes
 	}
+	// remaining is what the copy will keep before it drops connections.
+	// Lines with no connection id are not in that total, and the copy drops
+	// them, so they must not be subtracted again.
 	remaining := attributable
-	// Unattributable prefix bytes go first, then oldest connections, never the
-	// connection this append belongs to.
-	if remaining+incoming > replayLogByteCap && prefix > 0 {
-		remaining -= prefix
-		prefix = 0
-	}
 	ordered := make([]*connSpan, 0, len(spans))
 	for _, span := range spans {
 		ordered = append(ordered, span)

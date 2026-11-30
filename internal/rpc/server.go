@@ -12,6 +12,7 @@ package rpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -154,6 +155,8 @@ type Server struct {
 	skippedSeqs  []uint64 // oversized events omitted individually, guarded by writeMu
 	pendingGap   []byte   // an event whose durable write failed, guarded by writeMu
 	replayWG     sync.WaitGroup
+	replayMu     sync.Mutex
+	replayClosed bool
 	inputErr     error
 	state        serverState
 
@@ -316,7 +319,7 @@ func (s *Server) run() error {
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
 	}
-	s.replayWG.Wait()
+	s.finishReplays()
 	closeErr := s.app.Close()
 	s.flushDelta()
 	outputErr := s.output.finish()
@@ -324,6 +327,27 @@ func (s *Server) run() error {
 	inputErr := s.inputErr
 	s.mu.Unlock()
 	return errors.Join(closeErr, outputErr, inputErr)
+}
+
+func (s *Server) startReplay(req Request) {
+	s.replayMu.Lock()
+	if s.replayClosed {
+		s.replayMu.Unlock()
+		return
+	}
+	s.replayWG.Add(1)
+	s.replayMu.Unlock()
+	go func() {
+		defer s.replayWG.Done()
+		s.handleReplay(req)
+	}()
+}
+
+func (s *Server) finishReplays() {
+	s.replayMu.Lock()
+	s.replayClosed = true
+	s.replayMu.Unlock()
+	s.replayWG.Wait()
 }
 
 // readLoop decodes stdin lines (LF only) until EOF, then shuts down.
@@ -370,11 +394,7 @@ func (s *Server) handleLine(line string) {
 	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
 	case "replay":
-		s.replayWG.Add(1)
-		go func() {
-			defer s.replayWG.Done()
-			s.handleReplay(req)
-		}()
+		s.startReplay(req)
 	case "prompt":
 		s.handlePrompt(req)
 	case "clear_queue":
@@ -1929,15 +1949,13 @@ func (s *Server) rebindReplayLog() {
 	})
 	if s.replayLog != nil {
 		if bErr == nil && from != "" && from != id {
-			if err := s.replayLog.appendRotated(boundary, true, s.connectionID); err != nil {
-				fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
-				s.noteReplayWriteErrorLocked(err)
-			}
+			s.writeBoundaryLocked(s.replayLog, boundary)
 		}
 		_ = s.replayLog.close()
 		s.replayLog = nil
 	}
 	s.replayLogID = ""
+	boundaryFailed := s.replayHealth == replayHealthFailed
 	log, err := openReplayLog(id)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
@@ -1947,14 +1965,28 @@ func (s *Server) rebindReplayLog() {
 	}
 	s.replayLog = log
 	s.replayLogID = id
-	s.replayHealth = log.status()
+	if !boundaryFailed {
+		s.replayHealth = log.status()
+	}
 	if bErr == nil && from != "" && from != id {
-		if err := log.appendRotated(boundary, true, s.connectionID); err != nil {
-			fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
-			s.noteReplayWriteErrorLocked(err)
-		}
+		s.writeBoundaryLocked(log, boundary)
 	}
 	s.flushReplayHoldLocked()
+}
+
+func (s *Server) writeBoundaryLocked(log *replayLog, boundary []byte) {
+	if log == nil || len(boundary) == 0 {
+		return
+	}
+	err := log.appendRotated(boundary, true, s.connectionID)
+	if err != nil {
+		err = log.appendRotated(boundary, true, s.connectionID)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
+		s.noteReplayWriteErrorLocked(err)
+		s.replayHealth = replayHealthFailed
+	}
 }
 
 func (s *Server) dropReplayHoldLocked() {
@@ -2336,10 +2368,20 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			s.retryReplayLogLocked()
 		}
 		if s.replayLog == nil || s.replayLogID == "" {
+			if len(s.pendingGap) == 0 {
+				s.pendingGap = append([]byte(nil), data...)
+			}
+			s.replayHealth = replayHealthFailed
 			return
 		}
 	}
-	s.flushPendingGapLocked()
+	s.flushPendingGapLocked(data)
+	if len(s.pendingGap) > 0 && !bytes.Equal(s.pendingGap, data) {
+		// The omission marker is not durable yet. Do not store a later event
+		// ahead of that hole, and do not report the log healthy.
+		s.replayHealth = replayHealthFailed
+		return
+	}
 	if err := s.replayLog.appendRotated(data, sync, s.connectionID); err != nil {
 		if errors.Is(err, errReplayLogFull) {
 			// The event itself did not fit. Record the gap for this connection and
@@ -2360,6 +2402,10 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 		s.replayLog = nil
 		s.replayLogID = ""
 		if !s.retryReplayLogLocked() {
+			if len(s.pendingGap) == 0 {
+				s.pendingGap = append([]byte(nil), data...)
+			}
+			s.replayHealth = replayHealthFailed
 			return
 		}
 		s.replayLog.failWrites += left
@@ -2369,27 +2415,42 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 				return
 			}
 			s.noteReplayWriteErrorLocked(err)
-			s.pendingGap = append([]byte(nil), data...)
+			if len(s.pendingGap) == 0 {
+				s.pendingGap = append([]byte(nil), data...)
+			}
 			_ = s.replayLog.close()
 			s.replayLog = nil
 			s.replayLogID = ""
 			s.replayHealth = replayHealthFailed
 			return
 		}
-		s.pendingGap = nil
+		if bytes.Equal(s.pendingGap, data) {
+			s.pendingGap = nil
+		}
 		// Retried successfully. The failure stays visible until a later append
 		// succeeds with no error, so get_state can report it.
 		s.replayHealth = replayHealthFailed
 		return
 	}
-	s.replayHealth = s.replayLog.status()
+	if bytes.Equal(s.pendingGap, data) {
+		s.pendingGap = nil
+	}
+	if len(s.pendingGap) == 0 {
+		s.replayHealth = s.replayLog.status()
+		return
+	}
+	s.replayHealth = replayHealthFailed
 }
 
-func (s *Server) flushPendingGapLocked() {
-	if len(s.pendingGap) == 0 || s.replayLog == nil {
+func (s *Server) flushPendingGapLocked(next []byte) {
+	if len(s.pendingGap) == 0 || bytes.Equal(s.pendingGap, next) || s.replayLog == nil {
 		return
 	}
 	seq := replayLineSequence(s.pendingGap, 0)
+	nextSeq := replayLineSequence(next, 0)
+	if nextSeq > seq {
+		seq = nextSeq - 1
+	}
 	conn := s.connectionID
 	var head struct {
 		ConnectionID string `json:"connection_id"`
