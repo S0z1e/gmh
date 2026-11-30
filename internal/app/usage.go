@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
+
 	"minimalharness/internal/llm"
+	"minimalharness/internal/turnbudget"
 )
 
 // RefreshUsage restores lifetime totals without changing the cost of past
@@ -57,15 +59,15 @@ func (r *Runner) usageCoverage() string {
 
 func (r *Runner) sessionCostLine() string {
 	if note := r.unenforcedCostNote(); note != "" {
-		return note
+		return r.withCostCap(note)
 	}
 	if r.SessionMetering.PricedAttempts == 0 {
-		return "fee: " + r.App.Cfg.Client.ProviderName() + " price unverified"
+		return r.withCostCap("fee: " + r.App.Cfg.Client.ProviderName() + " price unverified")
 	}
 	if r.SessionMetering.UnpricedAttempts() != 0 || r.SessionMetering.LegacyHistory || r.SessionMetering.RecoveryGap || r.SessionMetering.LowerBound {
-		return fmt.Sprintf("est. recorded subtotal: ~$%.4f (pricing incomplete; provider price unverified)", r.SessionCost)
+		return r.withCostCap(fmt.Sprintf("est. recorded subtotal: ~$%.4f (pricing incomplete; provider price unverified)", r.SessionCost))
 	}
-	return fmt.Sprintf("est. cost: ~$%.4f (rates: recorded attempt schedules; provider price unverified)", r.SessionCost)
+	return r.withCostCap(fmt.Sprintf("est. cost: ~$%.4f (rates: recorded attempt schedules; provider price unverified)", r.SessionCost))
 }
 
 // A nil cost means at least one attempt in this run could not be priced.
@@ -82,22 +84,53 @@ func (r *Runner) CurrentRunCost() *float64 {
 }
 func (r *Runner) runCostLine() string {
 	if note := r.unenforcedCostNote(); note != "" {
-		return note
+		return r.withCostCap(note)
 	}
 	if r.CurrentRunCost() == nil {
-		return "fee: provider price unverified (current-run pricing incomplete)"
+		return r.withCostCap("fee: provider price unverified (current-run pricing incomplete)")
 	}
-	return r.costLine(r.RunCost)
+	return r.withCostCap(r.costLine(r.RunCost))
+}
+
+// costCapLabels is the distinct dollar-cap state. It stays after the
+// one-time notice has been shown, including across resume.
+func (r *Runner) costCapLabels() string {
+	if r.App == nil || r.App.Cfg == nil {
+		return ""
+	}
+	state, ok := r.App.CurrentCostCap()
+	if !ok {
+		return ""
+	}
+	turn, session := state.CostCap, state.SessionCostCap
+	if turn == "" {
+		turn = turnbudget.CostCapNone
+	}
+	if session == "" {
+		session = turnbudget.CostCapNone
+	}
+	return fmt.Sprintf("cost cap: %s; session cost cap: %s", turn, session)
+}
+
+func (r *Runner) withCostCap(line string) string {
+	label := r.costCapLabels()
+	if label == "" {
+		return line
+	}
+	if line == "" {
+		return label
+	}
+	return line + " | " + label
 }
 
 // unenforcedCostNote says an active dollar cap was not priced. A recorded
 // subtotal must not be presented as if that cap was enforced.
 func (r *Runner) unenforcedCostNote() string {
-	if r.App == nil || r.App.Cfg == nil || r.App.Cfg.LastTurnBudget == nil {
+	if r.App == nil {
 		return ""
 	}
-	state := r.App.Cfg.LastTurnBudget
-	if state.CostCapEnforced && state.SessionCostCapEnforced {
+	state, ok := r.App.CurrentCostCap()
+	if !ok || !state.HasUnenforcedCostCap() {
 		return ""
 	}
 	reason := state.CostCapUnenforcedReason

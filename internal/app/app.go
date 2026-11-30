@@ -24,6 +24,7 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -192,6 +193,9 @@ type App struct {
 	onEventFn       func(agent.Event)
 	pendingNotices  []tools.JobNotice
 	RecoveryNotices []string
+	// CostCapNotice is a one-time, non-error notice for this session when
+	// the active model has rates and at least one dollar cap is disabled.
+	CostCapNotice string
 }
 
 // Setup builds the client, session and agent config. The caller sets
@@ -552,6 +556,7 @@ func Setup(p Params) (*App, error) {
 			return nil, fmt.Errorf("-attach %q: %w", path, err)
 		}
 	}
+	a.noteDisabledCostCap()
 	setupComplete = true
 	return a, nil
 }
@@ -685,6 +690,101 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 	a.OrphanedJobsNotice = notice
 	a.orphansMu.Unlock()
 	return orphans, notice
+}
+
+// noteDisabledCostCap records a non-blocking notice when this session's
+// model has a usable price schedule and a dollar cap is disabled. The text
+// names each disabled cap. It is stored once for the session, including
+// across resume. The in-memory notice is set only when this call records it.
+func (a *App) noteDisabledCostCap() bool {
+	if a == nil {
+		return false
+	}
+	a.CostCapNotice = ""
+	if a.Cfg == nil || a.Store == nil || !a.RatesReady() {
+		return false
+	}
+	limits, err := a.Cfg.TurnBudget.Resolve()
+	if err != nil {
+		return false
+	}
+	text := disabledCostCapText(a.Store.ID, limits)
+	if text == "" {
+		return false
+	}
+	prior, err := a.Store.CostCapNoticeText()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not read cost-cap notice: %v\n", err)
+		return false
+	}
+	if prior != "" {
+		return false
+	}
+	if err := a.Store.RecordCostCapNotice(text); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not record cost-cap notice: %v\n", err)
+		return false
+	}
+	a.CostCapNotice = text
+	return true
+}
+
+// announceDisabledCostCap emits the one-time notice when this session has
+// not shown it yet. Startup frontends print CostCapNotice themselves; later
+// model and session changes use the event so it is not repeated on polls.
+func (a *App) announceDisabledCostCap() {
+	if !a.noteDisabledCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
+		return
+	}
+	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, NoticeLevel: "info", SessionID: a.Store.ID, Text: a.CostCapNotice})
+}
+
+func disabledCostCapText(sessionID string, limits turnbudget.Limits) string {
+	var missing []string
+	if turnbudget.CostCapState(limits.CostUSD, true) == turnbudget.CostCapNone {
+		missing = append(missing, "turn")
+	}
+	if turnbudget.CostCapState(limits.SessionCostUSD, true) == turnbudget.CostCapNone {
+		missing = append(missing, "session")
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("no %s cost cap configured for session %s", strings.Join(missing, " or "), sessionID)}
+	if limits.Tokens > 0 {
+		parts = append(parts, fmt.Sprintf("turn token cap still applies (max %d tokens)", limits.Tokens))
+	}
+	if limits.SessionTokens > 0 {
+		parts = append(parts, fmt.Sprintf("session token cap still applies (max %d tokens)", limits.SessionTokens))
+	}
+	if limits.Tokens == 0 && limits.SessionTokens == 0 {
+		parts = append(parts, "token caps are also disabled")
+	}
+	return strings.Join(parts, "; ")
+}
+
+// CurrentCostCap is the dollar-cap label for the rates available now.
+// A stored turn keeps its recorded usage and is relabeled after a model switch.
+func (a *App) CurrentCostCap() (turnbudget.State, bool) {
+	if a == nil || a.Cfg == nil {
+		return turnbudget.State{}, false
+	}
+	rates := a.RatesReady()
+	if a.Cfg.LastTurnBudget != nil {
+		return a.Cfg.LastTurnBudget.WithCurrentRates(rates), true
+	}
+	limits, err := a.Cfg.TurnBudget.Resolve()
+	if err != nil {
+		return turnbudget.State{}, false
+	}
+	return turnbudget.Label(limits, rates), true
+}
+
+func (a *App) RatesReady() bool {
+	if a.Cfg == nil || a.Cfg.Client == nil {
+		return false
+	}
+	rates := a.Cfg.UsageRates
+	return rates.BudgetReady() && (a.Cfg.Client.Mode() != "anthropic" || rates.CacheWriteConfigured)
 }
 
 // OrphanedNotice returns the latest formatted notice of orphaned workspace jobs.
@@ -966,6 +1066,11 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		a.Rates = rates
 		a.Cfg.UsageRates = rates
 	}
+	if a.Cfg.LastTurnBudget != nil {
+		current := a.Cfg.LastTurnBudget.WithCurrentRates(a.RatesReady())
+		a.Cfg.LastTurnBudget = &current
+	}
+	a.announceDisabledCostCap()
 	return provName, mdl.ID, apiMode, nil
 }
 
@@ -1107,6 +1212,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	}
 	a.retainOrClose(old)
 	a.RefreshOrphanedJobs()
+	a.announceDisabledCostCap()
 	if fire {
 		a.fireSessionEvents(oldID, store.ID)
 	}
@@ -1250,6 +1356,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		a.retainOrClose(old)
 	}
 	a.RefreshOrphanedJobs()
+	a.announceDisabledCostCap()
 	a.fireSessionEvents(oldID, store.ID)
 	return history, nil
 }

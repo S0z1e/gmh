@@ -183,9 +183,16 @@ type State struct {
 	SessionCostComplete    bool      `json:"session_cost_complete,omitempty"`
 	BaselineIncomplete     bool      `json:"baseline_incomplete,omitempty"`
 	UnmeteredAttempts      int       `json:"unmetered_attempts,omitempty"`
+	// CostCap is None when no turn dollar cap is configured (omitted or
+	// explicit zero: both disable the cap), Enforced when an active cap
+	// has pricing evidence, and Unenforced when an active cap cannot be priced.
+	CostCap CostCap `json:"cost_cap"`
+	// SessionCostCap is the same label for the cumulative dollar cap.
+	SessionCostCap CostCap `json:"session_cost_cap"`
 	// CostCapEnforced is false when an active dollar cap cannot be priced.
 	// RecordedCostUSD is then a lower bound, not evidence the cap was met.
-	// Zero-dollar policies stay enforced: there is no cap to bypass.
+	// It is also false when no turn dollar cap is configured; use CostCap
+	// to tell "none" from "unenforced".
 	CostCapEnforced bool `json:"cost_cap_enforced"`
 	// SessionCostCapEnforced is the same label for the cumulative dollar cap.
 	SessionCostCapEnforced bool `json:"session_cost_cap_enforced"`
@@ -213,17 +220,74 @@ type Tracker struct {
 	strictLowerBoundCost   bool
 }
 
+// CostCap is the user-visible dollar-cap label.
+type CostCap string
+
+const (
+	// CostCapNone means the dollar limit is disabled. An omitted policy
+	// and an explicit zero both resolve to that.
+	CostCapNone CostCap = "none"
+	// CostCapEnforced means a positive dollar cap can be priced.
+	CostCapEnforced CostCap = "enforced"
+	// CostCapUnenforced means a positive dollar cap has no pricing evidence.
+	CostCapUnenforced CostCap = "unenforced"
+)
+
+// CostCapState reports none for a disabled limit. A positive limit is
+// enforced only when rates are available.
+func CostCapState(limit float64, ratesAvailable bool) CostCap {
+	if limit == 0 {
+		return CostCapNone
+	}
+	if ratesAvailable {
+		return CostCapEnforced
+	}
+	return CostCapUnenforced
+}
+
+// HasUnenforcedCostCap reports whether either active dollar cap lacks pricing.
+func (s State) HasUnenforcedCostCap() bool {
+	return s.CostCap == CostCapUnenforced || s.SessionCostCap == CostCapUnenforced
+}
+
+// Label reports the dollar-cap state for the resolved limits and the rates
+// available now. Callers that have not run a turn use this instead of copying
+// the enforcement fields.
+func Label(limits Limits, ratesAvailable bool) State {
+	turn := CostCapState(limits.CostUSD, ratesAvailable)
+	session := CostCapState(limits.SessionCostUSD, ratesAvailable)
+	state := State{
+		Limits:                 limits,
+		CostCap:                turn,
+		SessionCostCap:         session,
+		CostCapEnforced:        turn == CostCapEnforced,
+		SessionCostCapEnforced: session == CostCapEnforced,
+	}
+	if turn == CostCapUnenforced || session == CostCapUnenforced {
+		state.CostCapUnenforcedReason = "no configured rates; recorded cost is a lower bound"
+	}
+	return state
+}
+
+// WithCurrentRates keeps recorded usage and replaces only the dollar-cap
+// labels. A model switch must not keep claiming the previous model's rates.
+func (s State) WithCurrentRates(ratesAvailable bool) State {
+	labeled := Label(s.Limits, ratesAvailable)
+	s.CostCap = labeled.CostCap
+	s.SessionCostCap = labeled.SessionCostCap
+	s.CostCapEnforced = labeled.CostCapEnforced
+	s.SessionCostCapEnforced = labeled.SessionCostCapEnforced
+	s.CostCapUnenforcedReason = labeled.CostCapUnenforcedReason
+	return s
+}
+
 func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, error) {
 	limits, err := policy.Resolve()
 	if err != nil {
 		return nil, err
 	}
-	costComplete := true
-	baselineIncomplete := false
-	costEnforced := limits.CostUSD == 0 || ratesAvailable
-	sessionCostEnforced := limits.SessionCostUSD == 0 || ratesAvailable
-	unenforcedReason := ""
-	if !costEnforced || !sessionCostEnforced {
+	labeled := Label(limits, ratesAvailable)
+	if labeled.HasUnenforcedCostCap() {
 		if limits.StrictMetering {
 			resource := "cost_usd"
 			if limits.CostUSD == 0 {
@@ -231,23 +295,17 @@ func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, erro
 			}
 			return nil, &Unavailable{Resource: resource, Reason: "no configured rates"}
 		}
-		costComplete = false
-		baselineIncomplete = true
-		unenforcedReason = "no configured rates; recorded cost is a lower bound"
+		labeled.CostComplete = false
+		labeled.BaselineIncomplete = true
+		labeled.LowerBound = true
+	} else {
+		labeled.CostComplete = true
 	}
-	b := &Tracker{state: State{
-		Started:                 started,
-		Limits:                  limits,
-		TokensComplete:          true,
-		CostComplete:            costComplete,
-		SessionTokensComplete:   true,
-		SessionCostComplete:     costComplete,
-		BaselineIncomplete:      baselineIncomplete,
-		CostCapEnforced:         costEnforced,
-		SessionCostCapEnforced:  sessionCostEnforced,
-		CostCapUnenforcedReason: unenforcedReason,
-		LowerBound:              baselineIncomplete,
-	}}
+	labeled.Started = started
+	labeled.TokensComplete = true
+	labeled.SessionTokensComplete = true
+	labeled.SessionCostComplete = labeled.CostComplete
+	b := &Tracker{state: labeled}
 	b.costLimit.Set(decimal(limits.CostUSD))
 	b.sessionCostLimit.Set(decimal(limits.SessionCostUSD))
 	return b, nil

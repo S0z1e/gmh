@@ -179,6 +179,9 @@ func main() {
 			fmt.Println(notice)
 		}
 	}
+	if a.CostCapNotice != "" {
+		fmt.Fprintln(os.Stderr, "notice: "+a.CostCapNotice)
+	}
 
 	// Plain renderer: the CLI is one consumer of the loop's event stream.
 	// It prints streamed text as it arrives and ends the line at the next
@@ -260,7 +263,11 @@ func newCLIEventRenderer(out io.Writer, interactiveNotices bool) func(agent.Even
 			fmt.Fprintf(out, "… discarded partial reply, retrying: %s\n", ev.Text)
 		case agent.EventNotice:
 			if interactiveNotices {
-				fmt.Fprintf(out, "warning: %s\n", ev.Text)
+				label := "warning"
+				if ev.NoticeLevel == "info" {
+					label = "notice"
+				}
+				fmt.Fprintf(out, "%s: %s\n", label, ev.Text)
 			}
 		case agent.EventToolBackgrounded:
 			fmt.Fprintf(out, "… bash running in background (%s)\n", ev.JobID)
