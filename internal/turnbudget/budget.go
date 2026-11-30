@@ -286,12 +286,8 @@ func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, erro
 	if err != nil {
 		return nil, err
 	}
-	costComplete := true
-	baselineIncomplete := false
-	costEnforced := limits.CostUSD == 0 || ratesAvailable
-	sessionCostEnforced := limits.SessionCostUSD == 0 || ratesAvailable
-	unenforcedReason := ""
-	if !costEnforced || !sessionCostEnforced {
+	labeled := Label(limits, ratesAvailable)
+	if labeled.HasUnenforcedCostCap() {
 		if limits.StrictMetering {
 			resource := "cost_usd"
 			if limits.CostUSD == 0 {
@@ -299,25 +295,17 @@ func New(policy *Policy, started time.Time, ratesAvailable bool) (*Tracker, erro
 			}
 			return nil, &Unavailable{Resource: resource, Reason: "no configured rates"}
 		}
-		costComplete = false
-		baselineIncomplete = true
-		unenforcedReason = "no configured rates; recorded cost is a lower bound"
+		labeled.CostComplete = false
+		labeled.BaselineIncomplete = true
+		labeled.LowerBound = true
+	} else {
+		labeled.CostComplete = true
 	}
-	b := &Tracker{state: State{
-		Started:                 started,
-		Limits:                  limits,
-		TokensComplete:          true,
-		CostComplete:            costComplete,
-		SessionTokensComplete:   true,
-		SessionCostComplete:     costComplete,
-		BaselineIncomplete:      baselineIncomplete,
-		CostCap:                 CostCapState(limits.CostUSD, ratesAvailable),
-		SessionCostCap:          CostCapState(limits.SessionCostUSD, ratesAvailable),
-		CostCapEnforced:         limits.CostUSD > 0 && ratesAvailable,
-		SessionCostCapEnforced:  limits.SessionCostUSD > 0 && ratesAvailable,
-		CostCapUnenforcedReason: unenforcedReason,
-		LowerBound:              baselineIncomplete,
-	}}
+	labeled.Started = started
+	labeled.TokensComplete = true
+	labeled.SessionTokensComplete = true
+	labeled.SessionCostComplete = labeled.CostComplete
+	b := &Tracker{state: labeled}
 	b.costLimit.Set(decimal(limits.CostUSD))
 	b.sessionCostLimit.Set(decimal(limits.SessionCostUSD))
 	return b, nil

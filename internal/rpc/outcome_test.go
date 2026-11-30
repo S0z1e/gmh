@@ -144,15 +144,7 @@ func TestNoCostCapNoticeFollowsModelAndSession(t *testing.T) {
 	if a.NoCostCapNotice != "" {
 		t.Fatal("unpriced model announced a no-cost-cap notice")
 	}
-	prov, ok := a.Config.Select("mock")
-	if !ok {
-		t.Fatal("mock provider missing")
-	}
-	prov.Models = append(prov.Models, config.Model{
-		ID: "priced", API: "chat",
-		Cost: &config.ModelCost{Input: f64(3), Output: f64(15), CacheRead: f64(0.3), CacheWrite: f64(3.75)},
-	})
-	a.Config.Providers["mock"] = prov
+	addPricedMockModel(t, a)
 	d := startDriver(t, a, runner)
 	d.waitFor("ready", 5*time.Second)
 	d.send(map[string]any{"id": "m1", "type": "set_model", "model": "priced"})
@@ -246,15 +238,7 @@ func TestSwitchModelRelabelsTheStoredCap(t *testing.T) {
 	if budget["cost_cap"] != "unenforced" {
 		t.Fatalf("unpriced turn was not unenforced: %v", settled["budget"])
 	}
-	prov, ok := a.Config.Select("mock")
-	if !ok {
-		t.Fatal("mock provider missing")
-	}
-	prov.Models = append(prov.Models, config.Model{
-		ID: "priced", API: "chat",
-		Cost: &config.ModelCost{Input: f64(3), Output: f64(15), CacheRead: f64(0.3), CacheWrite: f64(3.75)},
-	})
-	a.Config.Providers["mock"] = prov
+	addPricedMockModel(t, a)
 	d.send(map[string]any{"id": "m1", "type": "set_model", "model": "priced"})
 	if resp := d.waitFor("response", 5*time.Second); resp["error"] != nil {
 		t.Fatalf("set_model failed: %v", resp)
@@ -290,6 +274,19 @@ func TestNoCostCapNoticeSurvivesRename(t *testing.T) {
 	if again.NoCostCapNotice != "" {
 		t.Fatalf("renamed session repeated the notice: %q", again.NoCostCapNotice)
 	}
+}
+
+func addPricedMockModel(t *testing.T, a *app.App) {
+	t.Helper()
+	prov, ok := a.Config.Select("mock")
+	if !ok {
+		t.Fatal("mock provider missing")
+	}
+	prov.Models = append(prov.Models, config.Model{
+		ID: "priced", API: "chat",
+		Cost: &config.ModelCost{Input: f64(3), Output: f64(15), CacheRead: f64(0.3), CacheWrite: f64(3.75)},
+	})
+	a.Config.Providers["mock"] = prov
 }
 
 func writePricedHarness(t *testing.T, dir string) {

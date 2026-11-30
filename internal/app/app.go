@@ -750,6 +750,23 @@ func noCostCapText(sessionID string, limits turnbudget.Limits) string {
 	return strings.Join(parts, "; ")
 }
 
+// CurrentCostCap is the dollar-cap label for the rates available now.
+// A stored turn keeps its recorded usage and is relabeled after a model switch.
+func (a *App) CurrentCostCap() (turnbudget.State, bool) {
+	if a == nil || a.Cfg == nil {
+		return turnbudget.State{}, false
+	}
+	rates := a.RatesReady()
+	if a.Cfg.LastTurnBudget != nil {
+		return a.Cfg.LastTurnBudget.WithCurrentRates(rates), true
+	}
+	limits, err := a.Cfg.TurnBudget.Resolve()
+	if err != nil {
+		return turnbudget.State{}, false
+	}
+	return turnbudget.Label(limits, rates), true
+}
+
 func (a *App) RatesReady() bool {
 	if a.Cfg == nil || a.Cfg.Client == nil {
 		return false

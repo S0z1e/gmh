@@ -68,9 +68,8 @@ type serverState struct {
 	runUsageComplete            bool
 	metering                    session.UsageTotals
 	turnBudget                  *turnbudget.State
-	policyLimits                turnbudget.Limits
-	policyLimitsOK              bool
-	ratesReady                  bool
+	currentCap                  turnbudget.State
+	currentCapOK                bool
 	sessionCost                 float64
 	messages                    int
 	sessionID                   string
@@ -1452,15 +1451,7 @@ func (s *Server) refreshState() {
 	s.state.sessionUsageComplete = s.runner.SessionUsageComplete()
 	s.state.runUsageComplete = s.runner.RunUsageComplete()
 	s.state.turnBudget = s.app.Cfg.LastTurnBudget
-	if s.app.Cfg != nil {
-		if limits, err := s.app.Cfg.TurnBudget.Resolve(); err == nil {
-			s.state.policyLimits = limits
-			s.state.policyLimitsOK = true
-		} else {
-			s.state.policyLimitsOK = false
-		}
-	}
-	s.state.ratesReady = s.app.RatesReady()
+	s.state.currentCap, s.state.currentCapOK = s.app.CurrentCostCap()
 	s.state.sessionCost = s.runner.SessionCost
 	s.state.toolMode = string(s.runner.App.ToolMode())
 	s.state.model, s.state.api = s.app.Cfg.Client.Model, s.app.Cfg.Client.API
@@ -2015,49 +2006,39 @@ type budgetLabel struct {
 	SessionReportedTokens   int64              `json:"session_reported_tokens,omitempty"`
 }
 
+func budgetLabelFrom(state turnbudget.State) *budgetLabel {
+	limits := state.Limits
+	return &budgetLabel{
+		Started:                 state.Started,
+		CostCap:                 state.CostCap,
+		SessionCostCap:          state.SessionCostCap,
+		CostCapEnforced:         state.CostCapEnforced,
+		SessionCostCapEnforced:  state.SessionCostCapEnforced,
+		CostCapUnenforcedReason: state.CostCapUnenforcedReason,
+		LowerBound:              state.LowerBound,
+		CostComplete:            state.CostComplete,
+		TokensComplete:          state.TokensComplete,
+		SessionTokensComplete:   state.SessionTokensComplete,
+		SessionCostComplete:     state.SessionCostComplete,
+		BaselineIncomplete:      state.BaselineIncomplete,
+		UnmeteredAttempts:       state.UnmeteredAttempts,
+		ToolCalls:               state.ToolCalls,
+		Limits:                  &limits,
+		RecordedCostUSD:         state.RecordedCostUSD,
+		SessionRecordedCostUSD:  state.SessionRecordedCostUSD,
+		ReportedTokens:          state.ReportedTokens,
+		SessionReportedTokens:   state.SessionReportedTokens,
+	}
+}
+
 // budgetStatus is the user-visible enforcement label. cost_cap and
 // session_cost_cap are independent: a disabled limit is "none" even when
 // the other limit is active. cost_cap_enforced false is not a met cap.
 func budgetStatus(st serverState) any {
-	state := st.turnBudget
-	if state == nil && !st.policyLimitsOK {
+	if !st.currentCapOK {
 		return nil
 	}
-	if state != nil {
-		current := state.WithCurrentRates(st.ratesReady)
-		limits := current.Limits
-		return &budgetLabel{
-			Started:                 current.Started,
-			CostCap:                 current.CostCap,
-			SessionCostCap:          current.SessionCostCap,
-			CostCapEnforced:         current.CostCapEnforced,
-			SessionCostCapEnforced:  current.SessionCostCapEnforced,
-			CostCapUnenforcedReason: current.CostCapUnenforcedReason,
-			LowerBound:              current.LowerBound,
-			CostComplete:            current.CostComplete,
-			TokensComplete:          current.TokensComplete,
-			SessionTokensComplete:   current.SessionTokensComplete,
-			SessionCostComplete:     current.SessionCostComplete,
-			BaselineIncomplete:      current.BaselineIncomplete,
-			UnmeteredAttempts:       current.UnmeteredAttempts,
-			ToolCalls:               current.ToolCalls,
-			Limits:                  &limits,
-			RecordedCostUSD:         current.RecordedCostUSD,
-			SessionRecordedCostUSD:  current.SessionRecordedCostUSD,
-			ReportedTokens:          current.ReportedTokens,
-			SessionReportedTokens:   current.SessionReportedTokens,
-		}
-	}
-	current := turnbudget.Label(st.policyLimits, st.ratesReady)
-	limits := current.Limits
-	return &budgetLabel{
-		CostCap:                 current.CostCap,
-		SessionCostCap:          current.SessionCostCap,
-		CostCapEnforced:         current.CostCapEnforced,
-		SessionCostCapEnforced:  current.SessionCostCapEnforced,
-		CostCapUnenforcedReason: current.CostCapUnenforcedReason,
-		Limits:                  &limits,
-	}
+	return budgetLabelFrom(st.currentCap)
 }
 
 func usageJSON(u llm.Usage) *UsageJSON {

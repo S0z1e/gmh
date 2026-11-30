@@ -98,8 +98,8 @@ func (r *Runner) costCapLabels() string {
 	if r.App == nil || r.App.Cfg == nil {
 		return ""
 	}
-	state := r.currentCostCap()
-	if state == nil {
+	state, ok := r.App.CurrentCostCap()
+	if !ok {
 		return ""
 	}
 	turn, session := state.CostCap, state.SessionCostCap
@@ -110,25 +110,6 @@ func (r *Runner) costCapLabels() string {
 		session = turnbudget.CostCapNone
 	}
 	return fmt.Sprintf("cost cap: %s; session cost cap: %s", turn, session)
-}
-
-// currentCostCap is the label for the rates available now. A stored turn
-// snapshot is relabeled so a later model switch cannot keep a stale state.
-func (r *Runner) currentCostCap() *turnbudget.State {
-	if r.App == nil || r.App.Cfg == nil {
-		return nil
-	}
-	rates := r.App.RatesReady()
-	if state := r.App.Cfg.LastTurnBudget; state != nil {
-		current := state.WithCurrentRates(rates)
-		return &current
-	}
-	limits, err := r.App.Cfg.TurnBudget.Resolve()
-	if err != nil {
-		return nil
-	}
-	current := turnbudget.Label(limits, rates)
-	return &current
 }
 
 func (r *Runner) withCostCap(line string) string {
@@ -145,8 +126,11 @@ func (r *Runner) withCostCap(line string) string {
 // unenforcedCostNote says an active dollar cap was not priced. A recorded
 // subtotal must not be presented as if that cap was enforced.
 func (r *Runner) unenforcedCostNote() string {
-	state := r.currentCostCap()
-	if state == nil || !state.HasUnenforcedCostCap() {
+	if r.App == nil {
+		return ""
+	}
+	state, ok := r.App.CurrentCostCap()
+	if !ok || !state.HasUnenforcedCostCap() {
 		return ""
 	}
 	reason := state.CostCapUnenforcedReason
