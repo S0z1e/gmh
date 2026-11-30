@@ -73,6 +73,8 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 	s.writeEvent(Event{Type: "tool_start", Tool: "read"})
 	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
 	s.writeEvent(Event{Type: "approval_request", ID: "appr-1", Tool: "write"})
+	s.writeEvent(Event{Type: "continuation_request", ID: "cont-1", Tool: "read"})
+	s.writeEvent(Event{Type: "question_request", ID: "quest-1"})
 	s.writeEvent(Event{Type: "agent_settled", Text: "settled"})
 
 	out.Reset()
@@ -98,6 +100,38 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 		if got[typ] == 0 {
 			t.Fatalf("missing critical %s in %+v (events=%d)", typ, got, len(resp.Data.Events))
 		}
+	}
+}
+
+func TestContinuationAndQuestionSurviveDeltaBurst(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "conn-dialogs"
+	origEvents := maxReplayEvents
+	maxReplayEvents = 4
+	t.Cleanup(func() { maxReplayEvents = origEvents })
+	for i := 0; i < 4; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: "d"})
+	}
+	s.writeEvent(Event{Type: "continuation_request", ID: "cont-1", Tool: "read"})
+	s.writeEvent(Event{Type: "question_request", ID: "quest-1"})
+	out.Reset()
+	s.handleQuery(Request{ID: "rep", Type: "replay", AfterSequence: 0})
+	var resp struct {
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, raw := range resp.Data.Events {
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		got[ev.Type]++
+	}
+	if got["continuation_request"] != 1 || got["question_request"] != 1 {
+		t.Fatalf("dialog events were evicted: %+v", got)
 	}
 }
 
@@ -400,12 +434,12 @@ func TestReplayCapCursorTruncatesAtTheUnstoredSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.replayLog = nil
-	events, _, capAt, _, err := loadReplayLog(s.app.Store.ID, "capped")
+	events, _, capAt, _, known, err := loadReplayLog(s.app.Store.ID, "capped")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capAt == 0 || len(events) == 0 || capAt != events[len(events)-1].sequence+1 {
-		t.Fatalf("cap=%d events=%d", capAt, len(events))
+	if !known || capAt != 0 || len(events) == 0 {
+		t.Fatalf("rotation dropped the only connection: cap=%d events=%d known=%t", capAt, len(events), known)
 	}
 	s.connectionID = "reader"
 	read := func(after uint64) replayPage {
@@ -421,11 +455,11 @@ func TestReplayCapCursorTruncatesAtTheUnstoredSequence(t *testing.T) {
 		return resp.Data
 	}
 	first := read(0)
-	if first.Truncated || len(first.Events) == 0 || first.LatestSequence >= capAt {
-		t.Fatalf("prefix before cap: %+v cap=%d", first, capAt)
+	if first.Truncated || len(first.Events) == 0 {
+		t.Fatalf("prefix after rotation of the only connection: %+v", first)
 	}
 	caughtUp := read(events[len(events)-1].sequence)
-	if !caughtUp.Truncated || len(caughtUp.Events) != 0 {
+	if caughtUp.Truncated || len(caughtUp.Events) != 0 {
 		t.Fatalf("cursor at last stored event: %+v", caughtUp)
 	}
 }
@@ -453,11 +487,15 @@ func TestReplayCapStaysClosedAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again.close()
-	if !again.full {
-		t.Fatal("reopening a capped replay log allowed more events")
+	if again.status() == replayHealthFailed {
+		t.Fatal("rotation must not leave the reopened log failed")
 	}
-	if err := again.append([]byte(`{"type":"text_delta","sequence":99,"connection_id":"reopen","text":"no"}`), true); !errors.Is(err, errReplayLogFull) {
+	if err := again.appendRotated([]byte(`{"type":"text_delta","sequence":99,"connection_id":"newer","text":"later"}`), true, "newer"); err != nil {
 		t.Fatalf("append after reopen: %v", err)
+	}
+	events, _, _, _, known, err := loadReplayLog(s.app.Store.ID, "newer")
+	if err != nil || !known || len(events) != 1 {
+		t.Fatalf("reopened log did not keep the new connection: events=%d known=%t err=%v", len(events), known, err)
 	}
 }
 
@@ -478,17 +516,21 @@ func TestInheritedReplayCapTruncatesAnotherConnection(t *testing.T) {
 	}
 	out.Reset()
 	s.handleQuery(Request{ID: "other", Type: "replay", AfterSequence: 0, ConnectionID: "second", ResumeSession: s.app.Store.ID})
-	var resp struct {
-		Data replayPage `json:"data"`
+	var unknown struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(out.Bytes(), &unknown); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Data.Truncated || len(resp.Data.Events) != 0 {
-		t.Fatalf("inherited cap: %+v", resp.Data)
+	if unknown.Type != "error" || !strings.Contains(unknown.Error, "unknown connection_id") {
+		t.Fatalf("unknown connection on a sealed file: type=%s err=%s body=%s", unknown.Type, unknown.Error, out.Bytes())
 	}
 	out.Reset()
 	s.handleQuery(Request{ID: "early", Type: "replay", AfterSequence: 2, ConnectionID: "early", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Data replayPage `json:"data"`
+	}
 	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
@@ -523,12 +565,12 @@ func TestCapMarkerUsesTheRejectedEventSequence(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, capAt, _, err := loadReplayLog(s.app.Store.ID, "held")
+	events, _, capAt, _, known, err := loadReplayLog(s.app.Store.ID, "held")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capAt != 10 {
-		t.Fatalf("cap sequence = %d, want the rejected event", capAt)
+	if !known || capAt != 0 || len(events) == 0 {
+		t.Fatalf("single connection was sealed instead of kept: cap=%d events=%d known=%t", capAt, len(events), known)
 	}
 }
 
@@ -546,7 +588,7 @@ func TestReplayLogReadsLinesPastTheReadBuffer(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	events, _, _, _, err := loadReplayLog(s.app.Store.ID, "wide")
+	events, _, _, _, _, err := loadReplayLog(s.app.Store.ID, "wide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,11 +621,11 @@ func TestTornReplayTailDoesNotSwallowTheNextEvent(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	events, evicted, _, _, err := loadReplayLog(s.app.Store.ID, "c")
+	events, evicted, _, _, _, err := loadReplayLog(s.app.Store.ID, "c")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || evicted == 0 {
+	if len(events) != 1 || evicted != 0 {
 		t.Fatalf("torn tail fused with the next event: events=%d evicted=%d", len(events), evicted)
 	}
 	var ev Event
@@ -756,6 +798,89 @@ func TestReconnectAfterTransportFailureReplaysDurableEvents(t *testing.T) {
 	}
 }
 
+func TestSessionSwitchWritesBoundaryInBothLogs(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 4
+	oldID := s.app.Store.ID
+	nextStore, err := session.Open("switched", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nextStore.Close() })
+	s.app.Store = nextStore
+	s.rebindReplayLog()
+	if s.replayLog != nil {
+		if err := s.replayLog.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldPath, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath, err := replayLogPath(nextStore.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRaw, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range [][]byte{oldRaw, newRaw} {
+		if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+			t.Fatalf("missing boundary marker in %s", raw)
+		}
+		if !bytes.Contains(raw, []byte(oldID)) || !bytes.Contains(raw, []byte(nextStore.ID)) {
+			t.Fatalf("boundary does not name both sessions: %s", raw)
+		}
+	}
+}
+
+func TestPruneReplayLogsDropsAgedOrphans(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dir, err := ensureReplayDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dir, s.app.Store.ID+".jsonl")
+	if err := os.WriteFile(live, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(dir, "orphan-replay.jsonl")
+	if err := os.WriteFile(orphan, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	deleted, reclaimed, err := pruneReplayLogs(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 || reclaimed == 0 {
+		t.Fatalf("deleted=%d reclaimed=%d", deleted, reclaimed)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("aged orphan left: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatal("live session replay log was pruned", err)
+	}
+}
+
 type blockingWriter struct {
 	mu      sync.Mutex
 	ready   chan struct{}
@@ -795,6 +920,186 @@ func (w *blockingWriter) unblock() {
 	case <-w.hold:
 	default:
 		close(w.hold)
+	}
+}
+
+func TestReplayRotationKeepsTheLatestConnectionAfterRestart(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 900
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.connectionID = "old-a"
+	for range 8 {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("a", 40)})
+	}
+	s.connectionID = "old-b"
+	for range 8 {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("b", 40)})
+	}
+	s.connectionID = "latest"
+	s.writeEvent(Event{Type: "turn_started", Text: "still here"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "kept"})
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = nil
+
+	home := os.Getenv("HOME")
+	next, out := usageRegressionServer(t, false)
+	t.Setenv("HOME", home)
+	next.app.Store = s.app.Store
+	next.connectionID = "reader"
+	out.Reset()
+	next.handleQuery(Request{ID: "latest", Type: "replay", AfterSequence: 0, ConnectionID: "latest", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Error != "" || len(resp.Data.Events) != 2 {
+		t.Fatalf("latest connection after restart: type=%s err=%s events=%d", resp.Type, resp.Error, len(resp.Data.Events))
+	}
+	var first Event
+	if err := json.Unmarshal(resp.Data.Events[0], &first); err != nil || first.Type != "turn_started" {
+		t.Fatalf("first retained event: %+v %v", first, err)
+	}
+}
+
+func TestReplayWriteFailureIsVisibleInGetState(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.close() })
+	log.failWrites = 2
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "writer"
+	s.writeEvent(Event{Type: "turn_started", Text: "cannot land"})
+	out.Reset()
+	s.handleQuery(Request{ID: "st", Type: "get_state"})
+	var resp struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data["replay_log"] != replayHealthFailed {
+		t.Fatalf("replay_log = %v, want failed", resp.Data["replay_log"])
+	}
+}
+
+func TestTornLineDoesNotTruncateAnotherConnection(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := ""
+	for i := 1; i <= 50; i++ {
+		body += fmt.Sprintf("{\"sequence\":%d,\"connection_id\":\"B\",\"type\":\"text_delta\",\"text\":\"ok\"}\n", i)
+	}
+	body += `{"sequence":51,"connection_id":"C","type":"text_delta","text":"torn`
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "reader"
+	out.Reset()
+	s.handleQuery(Request{ID: "b", Type: "replay", AfterSequence: 50, ConnectionID: "B", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Data.Truncated || len(resp.Data.Events) != 0 {
+		t.Fatalf("caught-up B was truncated by C's torn line: type=%s err=%s truncated=%t events=%d", resp.Type, resp.Error, resp.Data.Truncated, len(resp.Data.Events))
+	}
+}
+
+func TestDurableReplayDoesNotBlockAbort(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "bulk"
+	for i := 0; i < 40; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("q", 200)})
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = nil
+	s.connectionID = "live"
+
+	home := os.Getenv("HOME")
+	next, _ := usageRegressionServer(t, false)
+	t.Setenv("HOME", home)
+	next.app.Store = s.app.Store
+	reopened, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.replayLog = reopened
+	next.replayLogID = s.app.Store.ID
+	next.replayHealth = replayHealthOK
+	next.connectionID = "live"
+	t.Cleanup(func() { _ = reopened.close() })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	old := loadReplayHook
+	loadReplayHook = func() {
+		close(started)
+		<-release
+	}
+	t.Cleanup(func() { loadReplayHook = old })
+
+	done := make(chan struct{})
+	go func() {
+		next.handleQuery(Request{ID: "slow", Type: "replay", AfterSequence: 0, ConnectionID: "bulk", ResumeSession: s.app.Store.ID})
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("durable replay did not start")
+	}
+	aborted := make(chan struct{})
+	go func() {
+		next.handleAbort(Request{ID: "stop", Type: "abort"})
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abort waited for the durable replay to finish")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replay did not finish after abort")
 	}
 }
 

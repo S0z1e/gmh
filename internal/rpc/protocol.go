@@ -152,6 +152,8 @@ type Event struct {
 	RecoveryNotices    []string                    `json:"recovery_notices,omitempty"`
 	OrphanedJobs       []tools.OrphanedSessionJobs `json:"orphaned_jobs,omitempty"`
 	OrphanedJobsNotice string                      `json:"orphaned_jobs_notice,omitempty"`
+	// ReplayLog is durable-log health on ready: ok, capped, or failed.
+	ReplayLog string `json:"replay_log,omitempty"`
 	// text_delta, background_wait, turn_started: the text.
 	Text string `json:"text,omitempty"`
 	// step_usage, agent_settled.
