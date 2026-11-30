@@ -50,6 +50,8 @@ type UsageCarryForward struct {
 	PricedAttempts     int       `json:"priced_attempts,omitempty"`
 	RejectedAttempts   int       `json:"rejected_attempts,omitempty"`
 	TransientAttempts  int       `json:"transient_attempts,omitempty"`
+	TrailingTokenGaps  int       `json:"trailing_token_gaps,omitempty"`
+	TrailingUnpriced   int       `json:"trailing_unpriced,omitempty"`
 	EstimateUSD        float64   `json:"estimate_usd,omitempty"`
 	ExactEstimateUSD   string    `json:"exact_estimate_usd,omitempty"`
 	QuarantinedFile    string    `json:"quarantined_file"`
@@ -159,6 +161,12 @@ func (t *UsageTotals) addCarryForward(cf *UsageCarryForward) error {
 	if err := t.addCost(cost); err != nil {
 		return err
 	}
+	if cf.TrailingTokenGaps > t.trailingTokenGaps {
+		t.trailingTokenGaps = cf.TrailingTokenGaps
+	}
+	if cf.TrailingUnpriced > t.trailingUnpriced {
+		t.trailingUnpriced = cf.TrailingUnpriced
+	}
 	t.LowerBound = t.LowerBound || cf.LowerBound
 	t.QuarantinedFile = cf.QuarantinedFile
 	if cf.LowerBoundAccepted {
@@ -256,7 +264,7 @@ func (cf UsageCarryForward) validate() error {
 	if !cf.Usage.Valid() {
 		return fmt.Errorf("invalid carry-forward usage counters")
 	}
-	for _, n := range []int{cf.Attempts, cf.InvalidAttempts, cf.UnreportedAttempts, cf.PartialAttempts, cf.PricedAttempts, cf.RejectedAttempts, cf.TransientAttempts} {
+	for _, n := range []int{cf.Attempts, cf.InvalidAttempts, cf.UnreportedAttempts, cf.PartialAttempts, cf.PricedAttempts, cf.RejectedAttempts, cf.TransientAttempts, cf.TrailingTokenGaps, cf.TrailingUnpriced} {
 		if n < 0 {
 			return fmt.Errorf("negative carry-forward attempt count")
 		}
@@ -797,7 +805,7 @@ func (t UsageTotals) TokenCountsComplete() bool {
 // refusal are skipped, so none of them extends or resets a run of incomplete
 // reports.
 func (t *UsageTotals) noteCoverage(a UsageAttempt) {
-	if a.Request.RejectedBeforeInference() || a.Request.TransientFailure() || a.Request.StatusCode == http.StatusTooManyRequests || a.Request.StatusCode == http.StatusForbidden {
+	if a.Request.Outcome != "" && a.Request.Outcome != "complete" || a.Request.RejectedBeforeInference() || a.Request.TransientFailure() || a.Request.StatusCode == http.StatusTooManyRequests || a.Request.StatusCode == http.StatusForbidden {
 		return
 	}
 	if a.InvalidUsage || a.Request.Usage == nil || !a.Request.TokensComplete {
