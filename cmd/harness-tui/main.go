@@ -107,6 +107,9 @@ func main() {
 	if notice := a.OrphanedNotice(); notice != "" {
 		info += "\n" + notice
 	}
+	if a.NoCostCapNotice != "" {
+		info += "\nnotice: " + a.NoCostCapNotice
+	}
 	lines := make(chan string, 16)
 	// Theme: HARNESS_TUI_THEME picks default, terminal (no painted
 	// background) or catppuccin-mocha; anything else is the default.

@@ -85,8 +85,12 @@ func TestInvalidLimitsAndMissingRates(t *testing.T) {
 	if err != nil || sessionOnly.State().SessionCostCapEnforced || sessionOnly.State().CostCapEnforced == false && sessionOnly.State().Limits.CostUSD != 0 {
 		t.Fatalf("session cap enforcement=%+v err=%v", sessionOnly.State(), err)
 	}
-	if sessionOnly.State().CostCapEnforced != true || sessionOnly.State().SessionCostCapEnforced {
+	if sessionOnly.State().CostCap != "none" || sessionOnly.State().CostCapEnforced || sessionOnly.State().SessionCostCap != "unenforced" || sessionOnly.State().SessionCostCapEnforced {
 		t.Fatalf("session-only gap marked the turn cap: %+v", sessionOnly.State())
+	}
+	none, err := New(nil, time.Now(), true)
+	if err != nil || none.State().CostCap != "none" || none.State().SessionCostCap != "none" || none.State().CostCapEnforced || none.State().SessionCostCapEnforced {
+		t.Fatalf("unset dollar cap looked enforced: %+v err=%v", none.State(), err)
 	}
 	_, err = New(&Policy{MaxCostUSD: dollars(1), StrictMetering: boolPtr(true)}, time.Now(), false)
 	unavailable(t, err, "cost_usd")

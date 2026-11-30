@@ -59,6 +59,9 @@ func (r *Runner) sessionCostLine() string {
 	if note := r.unenforcedCostNote(); note != "" {
 		return note
 	}
+	if note := r.noCostCapNote(); note != "" {
+		return note
+	}
 	if r.SessionMetering.PricedAttempts == 0 {
 		return "fee: " + r.App.Cfg.Client.ProviderName() + " price unverified"
 	}
@@ -84,10 +87,22 @@ func (r *Runner) runCostLine() string {
 	if note := r.unenforcedCostNote(); note != "" {
 		return note
 	}
+	if note := r.noCostCapNote(); note != "" {
+		return note
+	}
 	if r.CurrentRunCost() == nil {
 		return "fee: provider price unverified (current-run pricing incomplete)"
 	}
 	return r.costLine(r.RunCost)
+}
+
+// noCostCapNote repeats the session's one-time notice on /usage so the
+// command reports the same "none" state as RPC. It is not an error.
+func (r *Runner) noCostCapNote() string {
+	if r.App == nil || r.App.NoCostCapNotice == "" {
+		return ""
+	}
+	return "notice: " + r.App.NoCostCapNotice
 }
 
 // unenforcedCostNote says an active dollar cap was not priced. A recorded
@@ -97,7 +112,7 @@ func (r *Runner) unenforcedCostNote() string {
 		return ""
 	}
 	state := r.App.Cfg.LastTurnBudget
-	if state.CostCapEnforced && state.SessionCostCapEnforced {
+	if state.CostCap != "unenforced" && state.SessionCostCap != "unenforced" {
 		return ""
 	}
 	reason := state.CostCapUnenforcedReason

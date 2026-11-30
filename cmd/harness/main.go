@@ -179,6 +179,9 @@ func main() {
 			fmt.Println(notice)
 		}
 	}
+	if a.NoCostCapNotice != "" {
+		fmt.Fprintln(os.Stderr, "notice: "+a.NoCostCapNotice)
+	}
 
 	// Plain renderer: the CLI is one consumer of the loop's event stream.
 	// It prints streamed text as it arrives and ends the line at the next

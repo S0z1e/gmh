@@ -37,18 +37,29 @@ cp config.example.json ~/.minimal-harness/config.json
 {
   "defaultProvider": "example",
   "defaultModel": "example-model",
+  "turnBudget": {
+    "maxTokens": 2000000,
+    "maxSessionTokens": 10000000,
+    "maxCostUSD": 0,
+    "maxSessionCostUSD": 0
+  },
   "providers": {
     "example": {
       "baseUrl": "https://api.example.com/v1",
       "api": "anthropic-messages",
       "apiKey": "$EXAMPLE_API_KEY",
       "models": [
-        {"id": "example-model", "reasoning": true, "contextWindow": 256000}
+        {"id": "example-model", "reasoning": true, "contextWindow": 256000,
+         "cost": {"input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 3.75}}
       ]
     }
   }
 }
 ```
+
+`maxCostUSD` and `maxSessionCostUSD` of `0` mean no dollar cap. The token
+fields above are the defaults. `cost` is USD per million tokens. See
+[usage](docs/usage.md).
 
 Then run it in the project you want it to work in:
 

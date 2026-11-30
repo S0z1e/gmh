@@ -24,6 +24,7 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -192,6 +193,9 @@ type App struct {
 	onEventFn       func(agent.Event)
 	pendingNotices  []tools.JobNotice
 	RecoveryNotices []string
+	// NoCostCapNotice is a one-time, non-error notice for this session when
+	// the active model has rates and no dollar cap is configured.
+	NoCostCapNotice string
 }
 
 // Setup builds the client, session and agent config. The caller sets
@@ -539,6 +543,7 @@ func Setup(p Params) (*App, error) {
 		}
 	}
 	a.RefreshOrphanedJobs()
+	a.noteNoCostCap()
 	// -image attachments fail the run when a file cannot be loaded.
 	for _, p := range p.Images {
 		if _, err := a.AttachImage(p); err != nil {
@@ -685,6 +690,45 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 	a.OrphanedJobsNotice = notice
 	a.orphansMu.Unlock()
 	return orphans, notice
+}
+
+// noteNoCostCap records a non-blocking notice when this session's model
+// has a usable price schedule and neither dollar cap is configured.
+// It is stored on the session and shown at most once, including across
+// resume of the same session.
+func (a *App) noteNoCostCap() {
+	if a == nil || a.Cfg == nil || a.Store == nil || !a.ratesReady() {
+		return
+	}
+	limits, err := (*turnbudget.Policy)(nil).Resolve()
+	if a.Cfg.TurnBudget != nil {
+		limits, err = a.Cfg.TurnBudget.Resolve()
+	}
+	if err != nil || limits.CostUSD > 0 || limits.SessionCostUSD > 0 {
+		return
+	}
+	text := fmt.Sprintf("no cost cap configured for session %s; turn and session token caps still apply (max %d tokens/turn, %d tokens/session)", a.Store.ID, limits.Tokens, limits.SessionTokens)
+	prior, err := a.Store.Noted("no-cost-cap")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not read no-cost-cap notice: %v\n", err)
+		return
+	}
+	if prior != "" {
+		return
+	}
+	if err := a.Store.NoteOnce("no-cost-cap", text); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not record no-cost-cap notice: %v\n", err)
+		return
+	}
+	a.NoCostCapNotice = text
+}
+
+func (a *App) ratesReady() bool {
+	if a.Cfg == nil || a.Cfg.Client == nil {
+		return false
+	}
+	rates := a.Cfg.UsageRates
+	return rates.BudgetReady() && (a.Cfg.Client.Mode() != "anthropic" || rates.CacheWriteConfigured)
 }
 
 // OrphanedNotice returns the latest formatted notice of orphaned workspace jobs.

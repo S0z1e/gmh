@@ -68,6 +68,9 @@ type serverState struct {
 	runUsageComplete            bool
 	metering                    session.UsageTotals
 	turnBudget                  *turnbudget.State
+	policyLimits                turnbudget.Limits
+	policyLimitsOK              bool
+	noCostCapNotice             string
 	sessionCost                 float64
 	messages                    int
 	sessionID                   string
@@ -273,6 +276,9 @@ func (s *Server) run() error {
 	fmt.Fprintf(os.Stderr, "harness rpc ready: session %s (stdin/stdout JSONL)\n", s.app.Store.ID)
 	if s.app.OrphanedJobsNotice != "" {
 		fmt.Fprintln(os.Stderr, s.app.OrphanedJobsNotice)
+	}
+	if s.app.NoCostCapNotice != "" {
+		fmt.Fprintln(os.Stderr, "notice: "+s.app.NoCostCapNotice)
 	}
 	s.writeEvent(Event{
 		Type: "ready", Protocol: protocolVersion,
@@ -669,7 +675,7 @@ func (s *Server) handleQuery(req Request) {
 			"metering_available":         st.meteringAvailable,
 			"session_usage_complete":     st.sessionUsageComplete,
 			"current_run_usage_complete": st.runUsageComplete,
-			"budget":                     budgetStatus(st.turnBudget),
+			"budget":                     budgetStatus(st),
 			// The effective window and output cap for the current
 			// model (Setup/SwitchModel resolved flag/env/model/
 			// config/default), so the GUI can meter context against
@@ -689,7 +695,7 @@ func (s *Server) handleQuery(req Request) {
 			"session_usage_complete":     st.sessionUsageComplete,
 			"current_run_usage_complete": st.runUsageComplete,
 			"current_run":                usageJSON(st.runUsage),
-			"budget":                     budgetStatus(st.turnBudget),
+			"budget":                     budgetStatus(st),
 			"fee":                        s.feeLabel(), "turns": st.turns,
 		}
 		if st.meteringAvailable {
@@ -1445,6 +1451,13 @@ func (s *Server) refreshState() {
 	s.state.sessionUsageComplete = s.runner.SessionUsageComplete()
 	s.state.runUsageComplete = s.runner.RunUsageComplete()
 	s.state.turnBudget = s.app.Cfg.LastTurnBudget
+	if limits, err := s.app.Cfg.TurnBudget.Resolve(); err == nil {
+		s.state.policyLimits = limits
+		s.state.policyLimitsOK = true
+	} else {
+		s.state.policyLimitsOK = false
+	}
+	s.state.noCostCapNotice = s.app.NoCostCapNotice
 	s.state.sessionCost = s.runner.SessionCost
 	s.state.toolMode = string(s.runner.App.ToolMode())
 	s.state.model, s.state.api = s.app.Cfg.Client.Model, s.app.Cfg.Client.API
@@ -1546,7 +1559,7 @@ func (s *Server) runTurn(req Request) {
 		Reason:   string(reason),
 		Outcome:  string(outcome),
 		ToolMode: st.toolMode,
-		Budget:   st.turnBudget,
+		Budget:   budgetStatus(st),
 	}
 	if st.meteringAvailable && s.app.Rates.Configured && st.metering.UnpricedAttempts() == previousMetering.UnpricedAttempts() {
 		c := st.sessionCost - previousCost
@@ -1974,21 +1987,53 @@ func (s *Server) feeLabel() string {
 	return s.state.fee
 }
 
-// budgetStatus is the user-visible enforcement label. A successful outcome with
-// cost_cap_enforced false is a recorded lower bound, not a met cap.
-func budgetStatus(state *turnbudget.State) any {
-	if state == nil {
+// budgetStatus is the user-visible enforcement label shared by get_state,
+// usage and agent_settled. cost_cap and session_cost_cap are "none",
+// "enforced" or "unenforced". cost_cap_enforced false is not a met cap:
+// it is either no cap or an active cap that lacked pricing. A successful
+// outcome with an unenforced cap is a recorded lower bound. limits is the
+// resolved policy even before a turn has run.
+func budgetStatus(st serverState) any {
+	state := st.turnBudget
+	if state == nil && st.noCostCapNotice == "" && !st.policyLimitsOK {
 		return nil
 	}
-	return map[string]any{
-		"cost_cap_enforced":          state.CostCapEnforced,
-		"session_cost_cap_enforced":  state.SessionCostCapEnforced,
-		"cost_cap_unenforced_reason": state.CostCapUnenforcedReason,
-		"lower_bound":                state.LowerBound,
-		"cost_complete":              state.CostComplete,
-		"tokens_complete":            state.TokensComplete,
-		"baseline_incomplete":        state.BaselineIncomplete,
+	view := map[string]any{
+		"cost_cap":         "none",
+		"session_cost_cap": "none",
 	}
+	if state != nil {
+		view["cost_cap"] = state.CostCap
+		view["session_cost_cap"] = state.SessionCostCap
+		view["cost_cap_enforced"] = state.CostCapEnforced
+		view["session_cost_cap_enforced"] = state.SessionCostCapEnforced
+		view["cost_cap_unenforced_reason"] = state.CostCapUnenforcedReason
+		view["lower_bound"] = state.LowerBound
+		view["cost_complete"] = state.CostComplete
+		view["tokens_complete"] = state.TokensComplete
+		view["baseline_incomplete"] = state.BaselineIncomplete
+		view["limits"] = state.Limits
+		view["recorded_cost_usd"] = state.RecordedCostUSD
+		view["session_recorded_cost_usd"] = state.SessionRecordedCostUSD
+		view["reported_tokens"] = state.ReportedTokens
+		view["session_reported_tokens"] = state.SessionReportedTokens
+	} else if st.policyLimitsOK {
+		view["limits"] = st.policyLimits
+		// Before a turn, only the absence of a dollar cap is known. An
+		// active cap stays unset until the turn records whether rates
+		// were available.
+		if st.policyLimits.CostUSD == 0 && st.policyLimits.SessionCostUSD == 0 {
+			view["cost_cap"] = "none"
+			view["session_cost_cap"] = "none"
+		} else {
+			delete(view, "cost_cap")
+			delete(view, "session_cost_cap")
+		}
+	}
+	if st.noCostCapNotice != "" {
+		view["no_cost_cap_notice"] = st.noCostCapNotice
+	}
+	return view
 }
 
 func usageJSON(u llm.Usage) *UsageJSON {
