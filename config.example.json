@@ -1,6 +1,16 @@
 {
   "defaultProvider": "example",
   "defaultModel": "example-model",
+  "turnBudget": {
+    "maxDurationSeconds": 3600,
+    "maxToolCalls": 1000,
+    "maxConcurrentJobs": 8,
+    "maxTokens": 2000000,
+    "maxSessionTokens": 10000000,
+    "maxCostUSD": 0,
+    "maxSessionCostUSD": 0,
+    "strictMetering": false
+  },
   "providers": {
     "example": {
       "baseUrl": "https://api.example.com/v1",
@@ -10,7 +20,13 @@
         {
           "id": "example-model",
           "reasoning": true,
-          "contextWindow": 256000
+          "contextWindow": 256000,
+          "cost": {
+            "input": 3,
+            "output": 15,
+            "cacheRead": 0.3,
+            "cacheWrite": 3.75
+          }
         }
       ]
     }

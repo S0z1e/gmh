@@ -67,7 +67,8 @@ const (
 	EventStepDiscard EventKind = "step_discard"
 	// EventNotice reports a non-fatal warning (such as a background-job
 	// record persistence failure or damaged recovery record) so UIs can
-	// display it without aborting the turn.
+	// display it without aborting the turn. NoticeLevel "info" is not a
+	// warning; an empty level stays a warning for existing callers.
 	EventNotice EventKind = "notice"
 )
 
@@ -107,6 +108,8 @@ type Event struct {
 	StepID    string
 	SessionID string
 	Kind      EventKind
+	// NoticeLevel is "info" for a non-error notice. Empty means warning.
+	NoticeLevel string
 	// Text is a streamed delta for TextDelta, the final answer for Done.
 	// For Error it carries the turn's last text — the grace summary
 	// on a step cap, the model's last message otherwise — so a

@@ -52,7 +52,24 @@
   The deadline includes provider requests, tools, retries, background-result waits
   and approval/question waits. Custom prompt callbacks must observe the request's
   `Context`. Detached background jobs retain their existing lifecycle after a stop.
-- Dollar caps are opt-in via `maxCostUSD` and `maxSessionCostUSD`.
+- Dollar caps are opt-in via `maxCostUSD` and `maxSessionCostUSD`. Leaving both
+  unset (the default) is a distinct "no cost cap" state, not an enforced cap:
+  RPC `get_state`, `usage` and `agent_settled` report `cost_cap: "none"` and
+  `session_cost_cap: "none"` independently. An omitted dollar field and an
+  explicit `0` are the same disabled cap, not an enforced one. A positive cap
+  that cannot be priced is `"unenforced"`; a priced positive cap is
+  `"enforced"`. When the active model has a usable price schedule and both
+  dollar cap is disabled, the process prints one non-error notice naming each
+  missing cap (`notice: no turn or session cost cap configured ...`). RPC emits
+  it once as a `notice` with `status: "info"`. Switching to a priced model, or starting or resuming a
+  session, prints it if that session has not seen it. Resume of a session that
+  already saw it does not print it again. `/usage` keeps reporting
+  `cost cap: none; session cost cap: none` after the notice, including across
+  resume. The default token caps still apply: 2,000,000
+  reported tokens per turn and 10,000,000 per session, including cached prompt
+  tokens. At an illustrative $3–$15 per million tokens that is about $6–$30 per
+  turn and $30–$150 per session. That is not a dollar cap. `config.DefaultMaxTokens`
+  (16384) is a different setting, the per-request output limit.
   `maxSessionTokens` and `maxSessionCostUSD` limit cumulative usage across turns,
   manual compaction and `--resume`.
   Caps use reported usage from provider attempts, including failed retries,

@@ -122,7 +122,7 @@ func (c *Config) warnUnenforcedCostCap(state turnbudget.State) {
 	if c.resources != nil && c.resources.warned {
 		return
 	}
-	if state.CostCapEnforced && state.SessionCostCapEnforced {
+	if !state.HasUnenforcedCostCap() {
 		return
 	}
 	if c.resources != nil {

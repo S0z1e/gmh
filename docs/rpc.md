@@ -345,10 +345,19 @@ are never executed. History messages may carry `kind`, `tool_error` and
 
 Turn budgets also settle with `reason: "budget_exceeded"` or
 `reason: "budget_unavailable"`, `outcome: "incomplete"`, and an error.
-`agent_settled.budget` is the turn snapshot. `cost_cap_enforced: false` or
-`session_cost_cap_enforced: false` means an active dollar cap lacked pricing
-or usage evidence. `lower_bound: true` means non-strict enforcement used a
-recorded subtotal that can be below real spend. Neither state is a successful
-or complete cap. `get_state` and `usage` carry the same `budget` label.
+`agent_settled.budget`, `get_state.budget` and `usage.budget` are the same
+object, not the raw turn snapshot. `cost_cap` and `session_cost_cap` are
+independent. Each is `"none"` when that dollar cap is disabled (omitted or
+explicit zero), `"enforced"` when a positive cap has pricing evidence, or
+`"unenforced"` when a positive cap lacked pricing. `cost_cap_enforced: false`
+alone does not mean a configured cap was skipped: with `cost_cap: "none"`
+there was no cap. `limits` is included before a turn has run. `lower_bound: true`
+means non-strict enforcement used a recorded subtotal that can be below real
+spend. Neither `unenforced` nor `lower_bound` is a successful or complete cap.
+A session whose model has rates and a disabled dollar cap also emits one
+`notice` event with `status: "info"` for each missing cap (turn, session, or
+both). Later `get_state` and `usage` polls do not repeat it, and resume of
+that session does not emit it again. `status: "info"` is not an error or a
+warning; a notice without that status is an operational warning.
 A resource deadline is not a user abort. Expired approval/question/continuation requests no
 longer accept replies; the client should dismiss pending prompts on settlement.

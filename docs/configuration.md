@@ -120,7 +120,12 @@ price schedule. Estimates and `turnBudget` dollar caps use it.
 the three base rates, including explicit zeros, when the model has no
 `cost` schedule. An active dollar cap with neither schedule is not
 enforced unless `strictMetering` is true, in which case the turn stops
-with `budget_unavailable`. `input` declares what the model accepts
+with `budget_unavailable`. No dollar cap (`maxCostUSD` or `maxSessionCostUSD` omitted or set to 0)
+is reported as `"none"` for that cap, not as enforced. A positive cap is
+`"enforced"` only when it can be priced. With a usable schedule and no cap,
+the session prints one non-error notice. See [usage](usage.md) for the
+default token caps and what they mean in illustrative dollars.
+`input` declares what the model accepts
 (`["text"]`, or `["text", "image"]` for image input — see
 [images](images.md)).
 
