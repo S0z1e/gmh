@@ -138,31 +138,31 @@ type Server struct {
 	in     io.Reader
 	out    io.Writer
 
-	mu            sync.Mutex // guards state, never output I/O
-	writeMu       sync.Mutex // orders frames, independent from state
-	output        *protocolOutput
-	outputFailed  bool
-	sequence      uint64
-	connectionID  string
-	eventHistory  []replayEvent // replay history and its size, guarded by writeMu
-	replayBytes   int
-	evictedSeq    uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
-	replayLog     *replayLog
-	replayLogID   string
-	boundReplayID string // last session this connection was bound to, even if the handle is closed
-	replayRename  bool   // the current rebind follows a rename, which moves one file
-	replayHealth  string // ok, capped, or failed; guarded by writeMu
-	replayPaused  bool
-	replayHold    [][]byte
-	skippedSeqs   []uint64 // oversized events omitted individually, guarded by writeMu
-	pendingGap    []byte   // an event whose durable write failed, guarded by writeMu
-	pendingGapID  string   // session that pendingGap belongs to
-	omittedSeqs   []uint64 // sequences withheld while that marker is pending
-	replayWG      sync.WaitGroup
-	replayMu      sync.Mutex
-	replayClosed  bool
-	inputErr      error
-	state         serverState
+	mu                sync.Mutex // guards state, never output I/O
+	writeMu           sync.Mutex // orders frames, independent from state
+	output            *protocolOutput
+	outputFailed      bool
+	sequence          uint64
+	connectionID      string
+	eventHistory      []replayEvent // replay history and its size, guarded by writeMu
+	replayBytes       int
+	evictedSeq        uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
+	replayLog         *replayLog
+	replayLogID       string
+	boundReplayID     string // last session this connection was bound to, even if the handle is closed
+	replayRename      bool   // the current rebind follows a rename, which moves one file
+	replayHealth      string // ok, capped, or failed; guarded by writeMu
+	replayPaused      bool
+	replayHold        [][]byte
+	skippedSeqs       []uint64 // oversized events omitted individually, guarded by writeMu
+	replayGaps        map[string]*replayGap
+	pendingBoundary   []byte
+	pendingBoundaryID string
+	replayWG          sync.WaitGroup
+	replayMu          sync.Mutex
+	replayClosed      bool
+	inputErr          error
+	state             serverState
 
 	// Coalesce high-frequency streaming deltas only when output is under backpressure.
 	deltaPending bool
@@ -332,6 +332,11 @@ func (s *Server) run() error {
 	inputErr := s.inputErr
 	s.mu.Unlock()
 	return errors.Join(closeErr, outputErr, inputErr)
+}
+
+type replayGap struct {
+	payload []byte
+	seqs    []uint64
 }
 
 func (s *Server) startReplay(req Request) {
@@ -1953,10 +1958,16 @@ func (s *Server) rebindReplayLog() {
 		from = s.boundReplayID
 	}
 	if renamed {
-		// rename_session moved this one file, including any omission that
-		// was still waiting to be written there.
-		if s.pendingGapID != "" && (s.pendingGapID == s.replayLogID || s.pendingGapID == s.boundReplayID) {
-			s.pendingGapID = id
+		// The file moved, so an omission still waiting for it moves too.
+		oldID := s.replayLogID
+		if oldID == "" {
+			oldID = s.boundReplayID
+		}
+		if s.replayGaps != nil && oldID != "" && oldID != id {
+			if g := s.replayGaps[oldID]; g != nil {
+				s.replayGaps[id] = g
+				delete(s.replayGaps, oldID)
+			}
 		}
 		from = ""
 	}
@@ -1968,7 +1979,7 @@ func (s *Server) rebindReplayLog() {
 	})
 	if s.replayLog != nil {
 		if bErr == nil && from != "" && from != id {
-			s.flushPendingGapLocked(nil)
+			s.flushGapLocked(from, nil)
 			s.writeBoundaryLocked(s.replayLog, boundary)
 		}
 		_ = s.replayLog.close()
@@ -1977,7 +1988,7 @@ func (s *Server) rebindReplayLog() {
 		if old, err := openReplayLog(from); err == nil {
 			s.replayLog = old
 			s.replayLogID = from
-			s.flushPendingGapLocked(nil)
+			s.flushGapLocked(from, nil)
 			s.writeBoundaryLocked(old, boundary)
 			_ = old.close()
 			s.replayLog = nil
@@ -1987,10 +1998,14 @@ func (s *Server) rebindReplayLog() {
 		}
 	}
 	s.replayLogID = ""
-	boundaryFailed := s.replayHealth == replayHealthFailed
 	log, err := openReplayLog(id)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
+		if len(boundary) > 0 && from != id {
+			s.pendingBoundary = append([]byte(nil), boundary...)
+			s.pendingBoundaryID = id
+		}
+		s.boundReplayID = id
 		s.replayHealth = replayHealthFailed
 		s.dropReplayHoldLocked()
 		return
@@ -1998,20 +2013,24 @@ func (s *Server) rebindReplayLog() {
 	s.replayLog = log
 	s.replayLogID = id
 	s.boundReplayID = id
-	if s.pendingGapID != "" && s.pendingGapID != id {
-		s.replayHealth = replayHealthFailed
-	} else if !boundaryFailed {
-		s.replayHealth = log.status()
+	if s.pendingBoundaryID == id && len(s.pendingBoundary) > 0 {
+		if err := s.writeBoundaryLocked(log, s.pendingBoundary); err == nil {
+			s.pendingBoundary = nil
+			s.pendingBoundaryID = ""
+		}
+	} else if bErr == nil && from != "" && from != id {
+		_ = s.writeBoundaryLocked(log, boundary)
 	}
-	if bErr == nil && from != "" && from != id {
-		s.writeBoundaryLocked(log, boundary)
+	s.replayHealth = log.status()
+	if s.replayGaps[id] != nil {
+		s.replayHealth = replayHealthFailed
 	}
 	s.flushReplayHoldLocked()
 }
 
-func (s *Server) writeBoundaryLocked(log *replayLog, boundary []byte) {
+func (s *Server) writeBoundaryLocked(log *replayLog, boundary []byte) error {
 	if log == nil || len(boundary) == 0 {
-		return
+		return nil
 	}
 	err := log.appendRotated(boundary, true, s.connectionID)
 	if err != nil {
@@ -2022,6 +2041,7 @@ func (s *Server) writeBoundaryLocked(log *replayLog, boundary []byte) {
 		s.noteReplayWriteErrorLocked(err)
 		s.replayHealth = replayHealthFailed
 	}
+	return err
 }
 
 func (s *Server) dropReplayHoldLocked() {
@@ -2394,6 +2414,77 @@ func (s *Server) appendReplayLocked(data []byte, sync bool) {
 	s.writeReplayLocked(data, sync)
 }
 
+func (s *Server) gapForLocked(id string) *replayGap {
+	if id == "" {
+		return nil
+	}
+	if s.replayGaps == nil {
+		s.replayGaps = map[string]*replayGap{}
+	}
+	g := s.replayGaps[id]
+	if g == nil {
+		g = &replayGap{}
+		s.replayGaps[id] = g
+	}
+	return g
+}
+
+func (s *Server) noteOmittedForLocked(id string, data []byte) {
+	g := s.gapForLocked(id)
+	if g == nil {
+		return
+	}
+	if len(g.payload) == 0 {
+		g.payload = append([]byte(nil), data...)
+	}
+	seq := replayLineSequence(data, 0)
+	if seq == 0 {
+		return
+	}
+	for _, have := range g.seqs {
+		if have == seq {
+			return
+		}
+	}
+	g.seqs = append(g.seqs, seq)
+}
+
+func (s *Server) flushGapLocked(id string, next []byte) bool {
+	if s.replayGaps == nil || s.replayLog == nil || id == "" || s.replayLogID != id {
+		return true
+	}
+	g := s.replayGaps[id]
+	if g == nil || len(g.payload) == 0 || bytes.Equal(g.payload, next) {
+		return true
+	}
+	conn := s.connectionID
+	var head struct {
+		ConnectionID string `json:"connection_id"`
+	}
+	if json.Unmarshal(g.payload, &head) == nil && head.ConnectionID != "" {
+		conn = head.ConnectionID
+	}
+	seqs := append([]uint64(nil), g.seqs...)
+	if len(seqs) == 0 {
+		if seq := replayLineSequence(g.payload, 0); seq > 0 {
+			seqs = []uint64{seq}
+		}
+	}
+	for _, seq := range seqs {
+		marker, err := json.Marshal(map[string]any{
+			"type": "replay_omitted", "sequence": seq, "connection_id": conn,
+		})
+		if err != nil {
+			return false
+		}
+		if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
+			return false
+		}
+	}
+	delete(s.replayGaps, id)
+	return true
+}
+
 func (s *Server) writeReplayLocked(data []byte, sync bool) {
 	if len(data) == 0 {
 		return
@@ -2403,20 +2494,23 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			s.retryReplayLogLocked()
 		}
 		if s.replayLog == nil || s.replayLogID == "" {
-			if s.pendingGapID == "" || s.pendingGapID == s.boundReplayID {
-				s.noteOmittedLocked(data)
+			id := s.boundReplayID
+			if id == "" {
+				id = s.replayLogID
 			}
+			s.noteOmittedForLocked(id, data)
 			s.replayHealth = replayHealthFailed
 			return
 		}
 	}
-	s.flushPendingGapLocked(data)
-	gapHere := len(s.pendingGap) > 0 && (s.pendingGapID == "" || s.pendingGapID == s.replayLogID)
-	if gapHere && !bytes.Equal(s.pendingGap, data) {
-		// The omission marker for this session is not durable yet. Remember
-		// this event too, and do not store it ahead of that hole. A gap that
-		// belongs to another session does not block this log.
-		s.noteOmittedLocked(data)
+	if !s.flushGapLocked(s.replayLogID, data) {
+		s.noteOmittedForLocked(s.replayLogID, data)
+		s.replayHealth = replayHealthFailed
+		return
+	}
+	g := s.replayGaps[s.replayLogID]
+	if g != nil && len(g.payload) > 0 && !bytes.Equal(g.payload, data) {
+		s.noteOmittedForLocked(s.replayLogID, data)
 		s.replayHealth = replayHealthFailed
 		return
 	}
@@ -2440,7 +2534,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 		s.replayLog = nil
 		s.replayLogID = ""
 		if !s.retryReplayLogLocked() {
-			s.noteOmittedLocked(data)
+			s.noteOmittedForLocked(s.boundReplayID, data)
 			s.replayHealth = replayHealthFailed
 			return
 		}
@@ -2451,85 +2545,27 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 				return
 			}
 			s.noteReplayWriteErrorLocked(err)
-			s.noteOmittedLocked(data)
+			s.noteOmittedForLocked(s.replayLogID, data)
 			_ = s.replayLog.close()
 			s.replayLog = nil
 			s.replayLogID = ""
 			s.replayHealth = replayHealthFailed
 			return
 		}
-		if bytes.Equal(s.pendingGap, data) {
-			s.pendingGap = nil
+		if g := s.replayGaps[s.replayLogID]; g != nil && bytes.Equal(g.payload, data) {
+			delete(s.replayGaps, s.replayLogID)
 		}
-		// Retried successfully. The failure stays visible until a later append
-		// succeeds with no error, so get_state can report it.
 		s.replayHealth = replayHealthFailed
 		return
 	}
-	if bytes.Equal(s.pendingGap, data) {
-		s.pendingGap = nil
+	if g := s.replayGaps[s.replayLogID]; g != nil && bytes.Equal(g.payload, data) {
+		delete(s.replayGaps, s.replayLogID)
 	}
-	if len(s.pendingGap) == 0 {
+	if s.replayGaps[s.replayLogID] == nil {
 		s.replayHealth = s.replayLog.status()
 		return
 	}
 	s.replayHealth = replayHealthFailed
-}
-
-func (s *Server) noteOmittedLocked(data []byte) {
-	if len(s.pendingGap) == 0 {
-		s.pendingGap = append([]byte(nil), data...)
-		s.pendingGapID = s.replayLogID
-		if s.pendingGapID == "" {
-			s.pendingGapID = s.boundReplayID
-		}
-	}
-	seq := replayLineSequence(data, 0)
-	if seq == 0 {
-		return
-	}
-	for _, have := range s.omittedSeqs {
-		if have == seq {
-			return
-		}
-	}
-	s.omittedSeqs = append(s.omittedSeqs, seq)
-}
-
-func (s *Server) flushPendingGapLocked(next []byte) {
-	if len(s.pendingGap) == 0 || bytes.Equal(s.pendingGap, next) || s.replayLog == nil {
-		return
-	}
-	if s.pendingGapID != "" && s.replayLogID != "" && s.pendingGapID != s.replayLogID {
-		return
-	}
-	conn := s.connectionID
-	var head struct {
-		ConnectionID string `json:"connection_id"`
-	}
-	if json.Unmarshal(s.pendingGap, &head) == nil && head.ConnectionID != "" {
-		conn = head.ConnectionID
-	}
-	seqs := append([]uint64(nil), s.omittedSeqs...)
-	if len(seqs) == 0 {
-		if seq := replayLineSequence(s.pendingGap, 0); seq > 0 {
-			seqs = []uint64{seq}
-		}
-	}
-	for _, seq := range seqs {
-		marker, err := json.Marshal(map[string]any{
-			"type": "replay_omitted", "sequence": seq, "connection_id": conn,
-		})
-		if err != nil {
-			return
-		}
-		if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
-			return
-		}
-	}
-	s.pendingGap = nil
-	s.pendingGapID = ""
-	s.omittedSeqs = nil
 }
 
 func (s *Server) noteReplayWriteErrorLocked(err error) {
