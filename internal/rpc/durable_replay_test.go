@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,6 +368,7 @@ func TestDefaultApprovalTimeoutExpires(t *testing.T) {
 
 func TestSlowReaderTimesOutActiveTurnAfterDetachGrace(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "1")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	inR, inW := io.Pipe()
 	started := make(chan struct{})
@@ -641,6 +643,7 @@ func filepathDir(path string) string {
 
 func TestReconnectAfterTransportFailureReplaysDurableEvents(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "3")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	home := os.Getenv("HOME")
 	root := s.app.Root
@@ -1400,6 +1403,137 @@ func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.
 	}
 	if len(resp.Data.SkippedSequences) != 1 || resp.Data.SkippedSequences[0] != 7 {
 		t.Fatalf("skipped = %v, want [7]", resp.Data.SkippedSequences)
+	}
+}
+
+func TestSlowReaderKeepsCriticalEventsAndTheTurn(t *testing.T) {
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "0")
+	s, _ := usageRegressionServer(t, false)
+	cancelled := make(chan struct{})
+	var once sync.Once
+	s.app.Cfg.Client.HTTP.Transport = usageRegressionTransport(func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			once.Do(func() { close(cancelled) })
+			return nil, err
+		}
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"kept\"}}]}\n\ndata: [DONE]\n\n"
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	w := newSlowCaptureWriter()
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	got := make(chan *Server, 1)
+	observeRPCServer = func(live *Server) { got <- live }
+	t.Cleanup(func() { observeRPCServer = nil })
+	done := make(chan error, 1)
+	go func() { done <- Run(s.app, s.runner, inR, w) }()
+	select {
+	case s = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start")
+	}
+	// Filling the lane takes longer than the production write timeout. The
+	// timeout still applies; this test only needs it longer than the burst.
+	s.output.timeout = 30 * time.Second
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ready was not written")
+	}
+	if _, err := io.WriteString(inW, "{\"id\":\"p\",\"type\":\"prompt\",\"message\":\"burst\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for !bytes.Contains(bytes.Join(w.frames(), nil), []byte(`"type":"turn_started"`)) {
+		select {
+		case <-deadline:
+			t.Fatal("turn did not start")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// Stop the reader after the turn is running, then emit the burst. The
+	// ordinary lane fills; further deltas are dropped. The turn is not cancelled.
+	w.pause()
+	// Coalesced deltas flush on a 25ms timer, and each flush is one frame.
+	// Keep emitting across several flushes until the ordinary lane is full,
+	// then emit more so those have to be dropped. Ten thousand is the burst
+	// the client must survive; the loop stops early once the lane is full and
+	// another hundred have been refused.
+	deadline = time.After(8 * time.Second)
+	sent := 0
+	// Large enough that the 32 KiB coalesce buffer flushes each delta on its
+	// own, and small enough that the frame cap fills before the 16 MiB byte cap.
+	chunk := strings.Repeat("x", 8<<10)
+	for sent < 10_000 && s.output.pressure() < 1 {
+		s.writeEvent(Event{Type: "text_delta", Text: chunk})
+		sent++
+		select {
+		case <-deadline:
+			t.Fatalf("ordinary queue never filled after %d deltas: pressure=%v", sent, s.output.pressure())
+		default:
+		}
+	}
+	for range 100 {
+		s.writeEvent(Event{Type: "text_delta", Text: "y"})
+	}
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	select {
+	case <-cancelled:
+		t.Fatal("slow reader cancelled the active turn")
+	default:
+	}
+	if s.output == nil || !s.output.usable() {
+		t.Fatalf("dropping deltas failed the connection: %v", s.output.failure())
+	}
+	w.unblock()
+	_ = inW.Close()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not finish after the reader caught up")
+	}
+	joined := bytes.Join(w.frames(), nil)
+	if !bytes.Contains(joined, []byte(`"type":"tool_end"`)) || !bytes.Contains(joined, []byte(`"type":"agent_settled"`)) {
+		t.Fatal("critical events did not reach the slow reader")
+	}
+	if !bytes.Contains(joined, []byte(`"type":"output_gap"`)) {
+		t.Fatal("dropped deltas were not marked with output_gap")
+	}
+}
+
+func TestReplayPageDoesNotDetachWhenOutputIsPending(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	s.workReady = sync.NewCond(&s.workMu)
+	w.pause()
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("could not fill the writer")
+	}
+	<-w.started
+	// More than 8 MiB sits unsent. A replay page must wait or refuse, not detach.
+	chunk := bytes.Repeat([]byte("p"), 256<<10)
+	for s.output.pendingBytes() < maxOutputFrameBytes+len(chunk) {
+		if !s.output.enqueueNormal(chunk) {
+			break
+		}
+	}
+	if s.output.pendingBytes() <= maxOutputFrameBytes {
+		t.Fatalf("pending = %d, want more than one frame", s.output.pendingBytes())
+	}
+	s.writeEvent(Event{Type: "turn_started", Text: "keep"})
+	s.handleReplay(Request{ID: "rep", Type: "replay", AfterSequence: 0})
+	if failed.Load() || !s.output.usable() {
+		t.Fatal("replay detached the connection while output was still pending")
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
 	}
 }
 

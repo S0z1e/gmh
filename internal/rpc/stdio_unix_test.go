@@ -44,7 +44,7 @@ func TestRPCInheritedStdoutDisconnectCleansUp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRPCInheritedStdoutDisconnectCleansUp$")
-	cmd.Env = append(os.Environ(), "GMH_RPC_PIPE_CHILD=1", "TMPDIR="+t.TempDir())
+	cmd.Env = append(os.Environ(), "GMH_RPC_PIPE_CHILD=1", "HARNESS_RPC_DETACH_CANCEL=1", "HARNESS_RPC_DETACH_GRACE_SECONDS=0", "TMPDIR="+t.TempDir())
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
