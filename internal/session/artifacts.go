@@ -227,7 +227,7 @@ func sessionManifest(id string) (ArtifactManifest, error) {
 	} else if !os.IsNotExist(err) {
 		return m, err
 	}
-	notice := id + "-no-cost-cap"
+	notice := id + "-cost-cap-notice"
 	if st, err := os.Lstat(filepath.Join(Dir(), notice)); err == nil {
 		if !st.Mode().IsRegular() {
 			return m, fmt.Errorf("session artifact %q must be a regular file", notice)

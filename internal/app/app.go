@@ -193,9 +193,9 @@ type App struct {
 	onEventFn       func(agent.Event)
 	pendingNotices  []tools.JobNotice
 	RecoveryNotices []string
-	// NoCostCapNotice is a one-time, non-error notice for this session when
-	// the active model has rates and no dollar cap is configured.
-	NoCostCapNotice string
+	// CostCapNotice is a one-time, non-error notice for this session when
+	// the active model has rates and at least one dollar cap is disabled.
+	CostCapNotice string
 }
 
 // Setup builds the client, session and agent config. The caller sets
@@ -556,7 +556,7 @@ func Setup(p Params) (*App, error) {
 			return nil, fmt.Errorf("-attach %q: %w", path, err)
 		}
 	}
-	a.noteNoCostCap()
+	a.noteDisabledCostCap()
 	setupComplete = true
 	return a, nil
 }
@@ -692,16 +692,15 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 	return orphans, notice
 }
 
-// noteNoCostCap records a non-blocking notice when this session's model
-// has a usable price schedule and a dollar cap is not configured. A turn
-// cap and a session cap are noticed separately. Each is stored on the
-// session and shown at most once, including across resume. The in-memory
-// notice is set only when this call records one.
-func (a *App) noteNoCostCap() bool {
+// noteDisabledCostCap records a non-blocking notice when this session's
+// model has a usable price schedule and a dollar cap is disabled. The text
+// names each disabled cap. It is stored once for the session, including
+// across resume. The in-memory notice is set only when this call records it.
+func (a *App) noteDisabledCostCap() bool {
 	if a == nil {
 		return false
 	}
-	a.NoCostCapNotice = ""
+	a.CostCapNotice = ""
 	if a.Cfg == nil || a.Store == nil || !a.RatesReady() {
 		return false
 	}
@@ -709,37 +708,37 @@ func (a *App) noteNoCostCap() bool {
 	if err != nil {
 		return false
 	}
-	text := noCostCapText(a.Store.ID, limits)
+	text := disabledCostCapText(a.Store.ID, limits)
 	if text == "" {
 		return false
 	}
-	prior, err := a.Store.NoCostCapText()
+	prior, err := a.Store.CostCapNoticeText()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not read no-cost-cap notice: %v\n", err)
+		fmt.Fprintf(os.Stderr, "warning: could not read cost-cap notice: %v\n", err)
 		return false
 	}
 	if prior != "" {
 		return false
 	}
-	if err := a.Store.RecordNoCostCap(text); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not record no-cost-cap notice: %v\n", err)
+	if err := a.Store.RecordCostCapNotice(text); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: could not record cost-cap notice: %v\n", err)
 		return false
 	}
-	a.NoCostCapNotice = text
+	a.CostCapNotice = text
 	return true
 }
 
-// announceNoCostCap emits the one-time notice when this session has not
-// shown it yet. Startup frontends print NoCostCapNotice themselves; later
+// announceDisabledCostCap emits the one-time notice when this session has
+// not shown it yet. Startup frontends print CostCapNotice themselves; later
 // model and session changes use the event so it is not repeated on polls.
-func (a *App) announceNoCostCap() {
-	if !a.noteNoCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
+func (a *App) announceDisabledCostCap() {
+	if !a.noteDisabledCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
 		return
 	}
-	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, NoticeLevel: "info", SessionID: a.Store.ID, Text: a.NoCostCapNotice})
+	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, NoticeLevel: "info", SessionID: a.Store.ID, Text: a.CostCapNotice})
 }
 
-func noCostCapText(sessionID string, limits turnbudget.Limits) string {
+func disabledCostCapText(sessionID string, limits turnbudget.Limits) string {
 	var missing []string
 	if turnbudget.CostCapState(limits.CostUSD, true) == turnbudget.CostCapNone {
 		missing = append(missing, "turn")
@@ -1071,7 +1070,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		current := a.Cfg.LastTurnBudget.WithCurrentRates(a.RatesReady())
 		a.Cfg.LastTurnBudget = &current
 	}
-	a.announceNoCostCap()
+	a.announceDisabledCostCap()
 	return provName, mdl.ID, apiMode, nil
 }
 
@@ -1213,7 +1212,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	}
 	a.retainOrClose(old)
 	a.RefreshOrphanedJobs()
-	a.announceNoCostCap()
+	a.announceDisabledCostCap()
 	if fire {
 		a.fireSessionEvents(oldID, store.ID)
 	}
@@ -1357,7 +1356,7 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		a.retainOrClose(old)
 	}
 	a.RefreshOrphanedJobs()
-	a.announceNoCostCap()
+	a.announceDisabledCostCap()
 	a.fireSessionEvents(oldID, store.ID)
 	return history, nil
 }

@@ -254,7 +254,7 @@ func validateOperation(op artifactOperation) error {
 				return fmt.Errorf("invalid audit owner")
 			}
 		case "notice":
-			if m.From != op.OldID+"-no-cost-cap" {
+			if m.From != op.OldID+"-cost-cap-notice" {
 				return fmt.Errorf("invalid notice owner")
 			}
 		case "archive":

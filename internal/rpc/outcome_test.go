@@ -119,8 +119,8 @@ func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = again.Close() })
-	if again.NoCostCapNotice != "" {
-		t.Fatalf("notice repeated for the same session: %q", again.NoCostCapNotice)
+	if again.CostCapNotice != "" {
+		t.Fatalf("notice repeated for the same session: %q", again.CostCapNotice)
 	}
 	againRunner := &app.Runner{App: again, Print: func(string, ...any) {}}
 	d2 := startDriver(t, again, againRunner)
@@ -140,9 +140,9 @@ func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
 	d2.quit(t)
 }
 
-func TestNoCostCapNoticeFollowsModelAndSession(t *testing.T) {
+func TestCostCapNoticeFollowsModelAndSession(t *testing.T) {
 	a, runner, _ := setupTestApp(t, "auto", nil)
-	if a.NoCostCapNotice != "" {
+	if a.CostCapNotice != "" {
 		t.Fatal("unpriced model announced a no-cost-cap notice")
 	}
 	addPricedMockModel(t, a)
@@ -202,7 +202,7 @@ func TestGetStateLabelsCapsIndependentlyBeforeATurn(t *testing.T) {
 	d.quit(t)
 }
 
-func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
+func TestCostCapNoticeStaysSilentWhenBothCapsAreSet(t *testing.T) {
 	cost := 1.0
 	a, runner, _ := setupTestApp(t, "auto", nil, func(dir string) {
 		writePricedHarness(t, dir)
@@ -216,8 +216,8 @@ func TestNoCostCapNoticeStaysSilentWhenACapIsSet(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if a.NoCostCapNotice != "" || a.Cfg.TurnBudget == nil || a.Cfg.TurnBudget.MaxCostUSD == nil || *a.Cfg.TurnBudget.MaxCostUSD != cost || a.Cfg.TurnBudget.MaxSessionCostUSD == nil {
-		t.Fatalf("cap was not configured or notice fired: notice=%q policy=%+v", a.NoCostCapNotice, a.Cfg.TurnBudget)
+	if a.CostCapNotice != "" || a.Cfg.TurnBudget == nil || a.Cfg.TurnBudget.MaxCostUSD == nil || *a.Cfg.TurnBudget.MaxCostUSD != cost || a.Cfg.TurnBudget.MaxSessionCostUSD == nil {
+		t.Fatalf("cap was not configured or notice fired: notice=%q policy=%+v", a.CostCapNotice, a.Cfg.TurnBudget)
 	}
 	d := startDriver(t, a, runner)
 	d.waitFor("ready", 5*time.Second)
@@ -259,11 +259,11 @@ func TestSwitchModelRelabelsTheStoredCap(t *testing.T) {
 	d.quit(t)
 }
 
-func TestNoCostCapNoticeSurvivesRename(t *testing.T) {
+func TestCostCapNoticeSurvivesRename(t *testing.T) {
 	a, _, root := setupTestApp(t, "auto", nil, func(dir string) {
 		writePricedHarness(t, dir)
 	})
-	if a.NoCostCapNotice == "" {
+	if a.CostCapNotice == "" {
 		t.Fatal("priced session did not record the notice")
 	}
 	if err := a.RenameSession(a.Store.ID, "renamed-cap"); err != nil {
@@ -277,8 +277,8 @@ func TestNoCostCapNoticeSurvivesRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = again.Close() })
-	if again.NoCostCapNotice != "" {
-		t.Fatalf("renamed session repeated the notice: %q", again.NoCostCapNotice)
+	if again.CostCapNotice != "" {
+		t.Fatalf("renamed session repeated the notice: %q", again.CostCapNotice)
 	}
 }
 

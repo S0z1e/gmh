@@ -7,13 +7,13 @@ import (
 	"minimalharness/internal/privatefile"
 )
 
-// RecordNoCostCap stores the one-time no-cost-cap notice for this session.
-// A session that already has one keeps the original text.
-func (s *Store) RecordNoCostCap(text string) error {
+// RecordCostCapNotice stores the one-time disabled-cap notice for this
+// session. A session that already has one keeps the original text.
+func (s *Store) RecordCostCapNotice(text string) error {
 	if s == nil || text == "" {
 		return nil
 	}
-	path := s.noCostCapPath()
+	path := s.costCapNoticePath()
 	if _, err := os.Lstat(path); err == nil {
 		return nil
 	} else if !os.IsNotExist(err) {
@@ -25,12 +25,12 @@ func (s *Store) RecordNoCostCap(text string) error {
 	return privatefile.Write(path, []byte(text))
 }
 
-// NoCostCapText returns the notice already recorded for this session.
-func (s *Store) NoCostCapText() (string, error) {
+// CostCapNoticeText returns the notice already recorded for this session.
+func (s *Store) CostCapNoticeText() (string, error) {
 	if s == nil {
 		return "", nil
 	}
-	data, err := os.ReadFile(s.noCostCapPath())
+	data, err := os.ReadFile(s.costCapNoticePath())
 	if os.IsNotExist(err) {
 		return "", nil
 	}
@@ -40,7 +40,7 @@ func (s *Store) NoCostCapText() (string, error) {
 	return string(data), nil
 }
 
-func (s *Store) noCostCapPath() string {
+func (s *Store) costCapNoticePath() string {
 	ext := filepath.Ext(s.Path)
-	return s.Path[:len(s.Path)-len(ext)] + "-no-cost-cap"
+	return s.Path[:len(s.Path)-len(ext)] + "-cost-cap-notice"
 }

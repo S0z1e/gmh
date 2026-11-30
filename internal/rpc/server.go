@@ -285,9 +285,9 @@ func (s *Server) run() error {
 		RecoveryNotices: s.app.RecoveryNotices,
 		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
 	})
-	if s.app.NoCostCapNotice != "" {
-		fmt.Fprintln(os.Stderr, "notice: "+s.app.NoCostCapNotice)
-		s.writeEvent(Event{Type: "notice", Text: s.app.NoCostCapNotice, Status: "info"})
+	if s.app.CostCapNotice != "" {
+		fmt.Fprintln(os.Stderr, "notice: "+s.app.CostCapNotice)
+		s.writeEvent(Event{Type: "notice", Text: s.app.CostCapNotice, Status: "info"})
 	}
 	s.noticeMu.Lock()
 	s.readySent = true
