@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strings"
 
@@ -18,7 +19,8 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 	c.usageAttempts++
 	invalid := trace.Usage != nil && !trace.Usage.Valid()
 	if !trace.RejectedBeforeInference() {
-		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, trace.Outcome != "complete")
+		failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
+		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
 	}
 	if c.Session == nil {
 		return

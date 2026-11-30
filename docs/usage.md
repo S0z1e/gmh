@@ -88,7 +88,7 @@
   not unbounded. Non-strict mode allows 2 completed provider attempts in a
   row (`turnbudget.MaxConsecutiveUnmetered`) whose usage is missing or
   malformed, then stops with `budget_unavailable`. A failed attempt that is
-  retried (a cut-off stream, a stall, a gateway error) stays on the ledger as
+  retried (a cut-off stream, a stall, a gateway error, a 429 or a 403) stays on the ledger as
   unknown usage but does not count toward that bound, so an outage keeps the
   normal retry budget. The bound counts attempts, not turns,
   so it holds for a whole session, and a later complete report resets it.

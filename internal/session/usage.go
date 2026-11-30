@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -792,10 +793,11 @@ func (t UsageTotals) TokenCountsComplete() bool {
 }
 
 // noteCoverage keeps the trailing runs used to seed the next turn's bound.
-// A rejection or a transient failure is skipped, so it neither extends nor
-// resets a run of incomplete reports.
+// A rejection, a transient failure, and a retryable rate-limit or gateway
+// refusal are skipped, so none of them extends or resets a run of incomplete
+// reports.
 func (t *UsageTotals) noteCoverage(a UsageAttempt) {
-	if a.Request.RejectedBeforeInference() || a.Request.TransientFailure() {
+	if a.Request.RejectedBeforeInference() || a.Request.TransientFailure() || a.Request.StatusCode == http.StatusTooManyRequests || a.Request.StatusCode == http.StatusForbidden {
 		return
 	}
 	if a.InvalidUsage || a.Request.Usage == nil || !a.Request.TokensComplete {
@@ -806,7 +808,10 @@ func (t *UsageTotals) noteCoverage(a UsageAttempt) {
 	if a.EstimateUSD == nil && a.ExactEstimateUSD == "" {
 		t.trailingUnpriced++
 	} else {
+		// A priced report is complete evidence for both counters: the price
+		// could only be computed from the token breakdown.
 		t.trailingUnpriced = 0
+		t.trailingTokenGaps = 0
 	}
 }
 

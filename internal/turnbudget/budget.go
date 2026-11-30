@@ -565,9 +565,11 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		}
 		b.state.ConsecutiveUnmetered = b.consecutiveUnmetered
 		b.noteMeteringGap(missingTokens || (malformed && (u.Tokens == nil || *u.Tokens < 0)), missingCost || (malformed && u.Tokens != nil && *u.Tokens >= 0))
-	} else if !u.FailedAttempt {
+	} else if !u.FailedAttempt && !u.CostNotMetered {
 		// A failed or rejected attempt is not a complete report, so it must
-		// not wipe the run of missing usage that came before it.
+		// not wipe the run of missing usage that came before it. Neither is a
+		// report the caller declined to price: only evidence that was actually
+		// checked can end the run.
 		b.consecutiveUnmetered = 0
 		b.state.ConsecutiveUnmetered = 0
 	}
