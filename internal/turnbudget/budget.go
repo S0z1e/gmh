@@ -393,8 +393,13 @@ func (b *Tracker) seedSessionUsage(tokens int64, costUSD *big.Rat, tokensComplet
 // SeedConsecutiveUnmetered resumes the cross-turn count of completed attempts
 // whose usage was missing or malformed. A new tracker starts at zero, so a
 // session whose provider never reports usage would otherwise reset the bound
-// every turn. A negative count is ignored.
+// every turn. A negative count is ignored. Anything already past the bound
+// is capped at the bound, so the next gap stops the turn and a persisted
+// count can never overflow the increment.
 func (b *Tracker) SeedConsecutiveUnmetered(n int) {
+	if n > MaxConsecutiveUnmetered {
+		n = MaxConsecutiveUnmetered
+	}
 	if n > 0 {
 		b.consecutiveUnmetered = n
 		b.state.ConsecutiveUnmetered = n

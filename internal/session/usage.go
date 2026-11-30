@@ -269,7 +269,7 @@ func (cf UsageCarryForward) validate() error {
 			return fmt.Errorf("negative carry-forward attempt count")
 		}
 	}
-	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts+cf.RejectedAttempts > cf.Attempts || cf.TransientAttempts > cf.UnreportedAttempts {
+	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts+cf.RejectedAttempts > cf.Attempts || cf.TransientAttempts > cf.UnreportedAttempts || cf.TrailingTokenGaps > cf.Attempts || cf.TrailingUnpriced > cf.Attempts {
 		return fmt.Errorf("inconsistent carry-forward attempt counts")
 	}
 	if _, err := cf.exactCost(); err != nil {
