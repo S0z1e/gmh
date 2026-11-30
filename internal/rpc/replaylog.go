@@ -386,6 +386,13 @@ func (l *replayLog) reopenPublishedLocked() error {
 // incoming line fits, or until only the connection being written remains.
 // The file lock is already held. The replacement is synced and then swapped
 // into the directory name before the previous inode is discarded.
+type replayHead struct {
+	Sequence       uint64 `json:"sequence"`
+	EvictedThrough uint64 `json:"evicted_through"`
+	ConnectionID   string `json:"connection_id"`
+	Type           string `json:"type"`
+}
+
 func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -420,10 +427,9 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 			prefix += n
 			continue
 		}
-		var head struct {
-			ConnectionID string `json:"connection_id"`
-		}
+		var head replayHead
 		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" {
+			prefix += n
 			continue
 		}
 		span, ok := spans[head.ConnectionID]
@@ -510,18 +516,8 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		if len(line) == 0 {
 			continue
 		}
-		var head struct {
-			Sequence       uint64 `json:"sequence"`
-			EvictedThrough uint64 `json:"evicted_through"`
-			ConnectionID   string `json:"connection_id"`
-			Type           string `json:"type"`
-		}
+		var head replayHead
 		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" || dropped[head.ConnectionID] {
-			if head.ConnectionID == "" && json.Unmarshal(line, &head) == nil && !dropped[""] {
-				copied := append([]byte(nil), line...)
-				kept = append(kept, keptLine{data: copied, typ: head.Type})
-				keptBytes += int64(len(copied)) + 1
-			}
 			continue
 		}
 		copied := append([]byte(nil), line...)
@@ -687,8 +683,17 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 	if err != nil {
 		return nil, 0, 0, nil, false, err
 	}
-	snapshot, err := io.ReadAll(f)
+	info, err := f.Stat()
+	if err != nil {
+		unlock()
+		return nil, 0, 0, nil, false, err
+	}
+	size := info.Size()
 	unlock()
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, 0, 0, nil, false, err
+	}
+	snapshot, err := io.ReadAll(io.LimitReader(f, size))
 	if err != nil {
 		return nil, 0, 0, nil, false, err
 	}
@@ -714,12 +719,7 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 		if len(line) == 0 {
 			continue
 		}
-		var head struct {
-			Sequence       uint64 `json:"sequence"`
-			EvictedThrough uint64 `json:"evicted_through"`
-			ConnectionID   string `json:"connection_id"`
-			Type           string `json:"type"`
-		}
+		var head replayHead
 		if err := json.Unmarshal(line, &head); err != nil {
 			continue
 		}

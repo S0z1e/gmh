@@ -12,7 +12,6 @@ package rpc
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -154,6 +153,7 @@ type Server struct {
 	replayHold   [][]byte
 	skippedSeqs  []uint64 // oversized events omitted individually, guarded by writeMu
 	pendingGap   []byte   // an event whose durable write failed, guarded by writeMu
+	replayWG     sync.WaitGroup
 	inputErr     error
 	state        serverState
 
@@ -316,6 +316,7 @@ func (s *Server) run() error {
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
 	}
+	s.replayWG.Wait()
 	closeErr := s.app.Close()
 	s.flushDelta()
 	outputErr := s.output.finish()
@@ -369,7 +370,11 @@ func (s *Server) handleLine(line string) {
 	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
 	case "replay":
-		go s.handleReplay(req)
+		s.replayWG.Add(1)
+		go func() {
+			defer s.replayWG.Done()
+			s.handleReplay(req)
+		}()
 	case "prompt":
 		s.handlePrompt(req)
 	case "clear_queue":
@@ -834,7 +839,7 @@ func (s *Server) handleReplay(req Request) {
 		var fileHealth string
 		history, evicted, capAt, skipped, fileHealth, err = loadReplayLogChecked(sessionID, connectionID)
 		pendingApprovals = []string{}
-		if fileHealth != "" {
+		if fileHealth != "" && replayLog == "" {
 			replayLog = fileHealth
 		}
 	}
@@ -1916,10 +1921,8 @@ func (s *Server) rebindReplayLog() {
 		return
 	}
 	from := s.replayLogID
+	s.sequence++
 	seq := s.sequence
-	if seq == 0 {
-		seq = 1
-	}
 	boundary, bErr := json.Marshal(map[string]any{
 		"type": "replay_boundary", "sequence": seq, "connection_id": s.connectionID,
 		"from_session": from, "to_session": id,
@@ -2336,6 +2339,7 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			return
 		}
 	}
+	s.flushPendingGapLocked()
 	if err := s.replayLog.appendRotated(data, sync, s.connectionID); err != nil {
 		if errors.Is(err, errReplayLogFull) {
 			// The event itself did not fit. Record the gap for this connection and
@@ -2372,31 +2376,37 @@ func (s *Server) writeReplayLocked(data []byte, sync bool) {
 			s.replayHealth = replayHealthFailed
 			return
 		}
-		if len(s.pendingGap) > 0 && !bytes.Equal(s.pendingGap, data) {
-			seq := replayLineSequence(s.pendingGap, 0)
-			conn := s.connectionID
-			var head struct {
-				ConnectionID string `json:"connection_id"`
-			}
-			if json.Unmarshal(s.pendingGap, &head) == nil && head.ConnectionID != "" {
-				conn = head.ConnectionID
-			}
-			marker, mErr := json.Marshal(map[string]any{
-				"type": "replay_omitted", "sequence": seq, "connection_id": conn,
-			})
-			if mErr == nil {
-				_ = s.replayLog.appendRotated(marker, true, conn)
-			}
-			s.pendingGap = nil
-		} else {
-			s.pendingGap = nil
-		}
+		s.pendingGap = nil
 		// Retried successfully. The failure stays visible until a later append
 		// succeeds with no error, so get_state can report it.
 		s.replayHealth = replayHealthFailed
 		return
 	}
 	s.replayHealth = s.replayLog.status()
+}
+
+func (s *Server) flushPendingGapLocked() {
+	if len(s.pendingGap) == 0 || s.replayLog == nil {
+		return
+	}
+	seq := replayLineSequence(s.pendingGap, 0)
+	conn := s.connectionID
+	var head struct {
+		ConnectionID string `json:"connection_id"`
+	}
+	if json.Unmarshal(s.pendingGap, &head) == nil && head.ConnectionID != "" {
+		conn = head.ConnectionID
+	}
+	marker, err := json.Marshal(map[string]any{
+		"type": "replay_omitted", "sequence": seq, "connection_id": conn,
+	})
+	if err != nil {
+		return
+	}
+	if err := s.replayLog.appendRotated(marker, true, conn); err != nil {
+		return
+	}
+	s.pendingGap = nil
 }
 
 func (s *Server) noteReplayWriteErrorLocked(err error) {
