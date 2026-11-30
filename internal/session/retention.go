@@ -17,8 +17,9 @@ const artifactRetention = 7 * 24 * time.Hour
 const maxRetentionScanBytes = 512 << 20
 
 type PruneReport struct {
-	DeletedBlobs   int   `json:"deleted_blobs"`
-	ReclaimedBytes int64 `json:"reclaimed_bytes"`
+	DeletedBlobs      int   `json:"deleted_blobs"`
+	ReclaimedBytes    int64 `json:"reclaimed_bytes"`
+	DeletedReplayLogs int   `json:"deleted_replay_logs,omitempty"`
 }
 
 // Checkpoints store structured facts in a JSON string. Compaction can

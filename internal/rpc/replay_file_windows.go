@@ -26,6 +26,10 @@ func lockReplay(f *os.File) (func(), error) {
 	}, nil
 }
 
+func publishReplayFile(tmpName, path string) error {
+	return os.Rename(tmpName, path)
+}
+
 func checkReplayLinks(f *os.File) error {
 	var info syscall.ByHandleFileInformation
 	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {

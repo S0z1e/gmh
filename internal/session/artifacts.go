@@ -380,6 +380,98 @@ func artifactEntries() ([]os.DirEntry, error) {
 	}
 }
 
+// SessionAlive reports whether id still names an active session, and which
+// basename the transcript uses. The management lock is held for the whole
+// check, including fn, so a rename or delete cannot land in between.
+func SessionAlive(id string, fn func(canonical string) error) (bool, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return false, err
+	}
+	unlock, err := lockManagement()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if _, err := recoverOperations(); err != nil {
+		return false, err
+	}
+	entries, err := artifactEntries()
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	ids, _, err := activeSessionEntries(Dir(), entries)
+	if err != nil {
+		return false, err
+	}
+	canonical := ""
+	for _, have := range ids {
+		if have == id {
+			canonical = have
+			break
+		}
+	}
+	if canonical == "" {
+		// A case alias is the same session only when the filesystem says the
+		// transcript is the same file. Two differently cased ids that both exist
+		// stay distinct.
+		st, statErr := os.Stat(filepath.Join(Dir(), id+".jsonl"))
+		if statErr != nil {
+			return false, nil
+		}
+		for _, have := range ids {
+			if !strings.EqualFold(have, id) {
+				continue
+			}
+			other, err := os.Stat(filepath.Join(Dir(), have+".jsonl"))
+			if err != nil {
+				return false, err
+			}
+			if os.SameFile(st, other) {
+				canonical = have
+				break
+			}
+		}
+	}
+	if canonical == "" {
+		return false, nil
+	}
+	if fn != nil {
+		if err := fn(canonical); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
+}
+
+// CanonicalSessionID returns the transcript basename for id. A case alias
+// resolves to the name already on disk; an unknown id is returned unchanged.
+func CanonicalSessionID(id string) (string, error) {
+	return canonicalSessionID(id)
+}
+
+// SameSessionFile reports whether a and b name one transcript. Case aliases
+// match only when the filesystem resolves them to the same file.
+func SameSessionFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if !strings.EqualFold(a, b) || ValidateSessionID(a) != nil || ValidateSessionID(b) != nil {
+		return false
+	}
+	left, errA := os.Stat(filepath.Join(Dir(), a+".jsonl"))
+	right, errB := os.Stat(filepath.Join(Dir(), b+".jsonl"))
+	if errA != nil || errB != nil {
+		return false
+	}
+	return os.SameFile(left, right)
+}
+
 // Filesystem aliases select the existing basename so recovery backups and
 // sidecars are found consistently on case-insensitive filesystems.
 func canonicalSessionID(id string) (string, error) {

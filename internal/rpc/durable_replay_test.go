@@ -21,6 +21,7 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
 )
 
 func TestOversizedReplayEventPreservesEarlierHistory(t *testing.T) {
@@ -73,6 +74,8 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 	s.writeEvent(Event{Type: "tool_start", Tool: "read"})
 	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
 	s.writeEvent(Event{Type: "approval_request", ID: "appr-1", Tool: "write"})
+	s.writeEvent(Event{Type: "continuation_request", ID: "cont-1", Tool: "read"})
+	s.writeEvent(Event{Type: "question_request", ID: "quest-1"})
 	s.writeEvent(Event{Type: "agent_settled", Text: "settled"})
 
 	out.Reset()
@@ -98,6 +101,38 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 		if got[typ] == 0 {
 			t.Fatalf("missing critical %s in %+v (events=%d)", typ, got, len(resp.Data.Events))
 		}
+	}
+}
+
+func TestContinuationAndQuestionSurviveDeltaBurst(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "conn-dialogs"
+	origEvents := maxReplayEvents
+	maxReplayEvents = 4
+	t.Cleanup(func() { maxReplayEvents = origEvents })
+	for i := 0; i < 4; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: "d"})
+	}
+	s.writeEvent(Event{Type: "continuation_request", ID: "cont-1", Tool: "read"})
+	s.writeEvent(Event{Type: "question_request", ID: "quest-1"})
+	out.Reset()
+	s.handleQuery(Request{ID: "rep", Type: "replay", AfterSequence: 0})
+	var resp struct {
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, raw := range resp.Data.Events {
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatal(err)
+		}
+		got[ev.Type]++
+	}
+	if got["continuation_request"] != 1 || got["question_request"] != 1 {
+		t.Fatalf("dialog events were evicted: %+v", got)
 	}
 }
 
@@ -400,12 +435,12 @@ func TestReplayCapCursorTruncatesAtTheUnstoredSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.replayLog = nil
-	events, _, capAt, _, err := loadReplayLog(s.app.Store.ID, "capped")
+	events, _, capAt, _, known, err := loadReplayLog(s.app.Store.ID, "capped")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capAt == 0 || len(events) == 0 || capAt != events[len(events)-1].sequence+1 {
-		t.Fatalf("cap=%d events=%d", capAt, len(events))
+	if !known || capAt != 0 || len(events) == 0 {
+		t.Fatalf("rotation dropped the only connection: cap=%d events=%d known=%t", capAt, len(events), known)
 	}
 	s.connectionID = "reader"
 	read := func(after uint64) replayPage {
@@ -421,11 +456,11 @@ func TestReplayCapCursorTruncatesAtTheUnstoredSequence(t *testing.T) {
 		return resp.Data
 	}
 	first := read(0)
-	if first.Truncated || len(first.Events) == 0 || first.LatestSequence >= capAt {
-		t.Fatalf("prefix before cap: %+v cap=%d", first, capAt)
+	if !first.Truncated || len(first.Events) == 0 {
+		t.Fatalf("a cursor before the rotated prefix should be truncated: %+v", first)
 	}
 	caughtUp := read(events[len(events)-1].sequence)
-	if !caughtUp.Truncated || len(caughtUp.Events) != 0 {
+	if caughtUp.Truncated || len(caughtUp.Events) != 0 {
 		t.Fatalf("cursor at last stored event: %+v", caughtUp)
 	}
 }
@@ -453,11 +488,15 @@ func TestReplayCapStaysClosedAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer again.close()
-	if !again.full {
-		t.Fatal("reopening a capped replay log allowed more events")
+	if again.status() == replayHealthFailed {
+		t.Fatal("rotation must not leave the reopened log failed")
 	}
-	if err := again.append([]byte(`{"type":"text_delta","sequence":99,"connection_id":"reopen","text":"no"}`), true); !errors.Is(err, errReplayLogFull) {
+	if err := again.appendRotated([]byte(`{"type":"text_delta","sequence":99,"connection_id":"newer","text":"later"}`), true, "newer"); err != nil {
 		t.Fatalf("append after reopen: %v", err)
+	}
+	events, _, _, _, known, err := loadReplayLog(s.app.Store.ID, "newer")
+	if err != nil || !known || len(events) != 1 {
+		t.Fatalf("reopened log did not keep the new connection: events=%d known=%t err=%v", len(events), known, err)
 	}
 }
 
@@ -478,17 +517,21 @@ func TestInheritedReplayCapTruncatesAnotherConnection(t *testing.T) {
 	}
 	out.Reset()
 	s.handleQuery(Request{ID: "other", Type: "replay", AfterSequence: 0, ConnectionID: "second", ResumeSession: s.app.Store.ID})
-	var resp struct {
-		Data replayPage `json:"data"`
+	var unknown struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+	if err := json.Unmarshal(out.Bytes(), &unknown); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Data.Truncated || len(resp.Data.Events) != 0 {
-		t.Fatalf("inherited cap: %+v", resp.Data)
+	if unknown.Type != "error" || !strings.Contains(unknown.Error, "unknown connection_id") {
+		t.Fatalf("unknown connection on a sealed file: type=%s err=%s body=%s", unknown.Type, unknown.Error, out.Bytes())
 	}
 	out.Reset()
 	s.handleQuery(Request{ID: "early", Type: "replay", AfterSequence: 2, ConnectionID: "early", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Data replayPage `json:"data"`
+	}
 	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
@@ -523,12 +566,12 @@ func TestCapMarkerUsesTheRejectedEventSequence(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	_, _, capAt, _, err := loadReplayLog(s.app.Store.ID, "held")
+	events, _, capAt, _, known, err := loadReplayLog(s.app.Store.ID, "held")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capAt != 10 {
-		t.Fatalf("cap sequence = %d, want the rejected event", capAt)
+	if !known || capAt != 0 || len(events) == 0 {
+		t.Fatalf("single connection was sealed instead of kept: cap=%d events=%d known=%t", capAt, len(events), known)
 	}
 }
 
@@ -546,7 +589,7 @@ func TestReplayLogReadsLinesPastTheReadBuffer(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	events, _, _, _, err := loadReplayLog(s.app.Store.ID, "wide")
+	events, _, _, _, _, err := loadReplayLog(s.app.Store.ID, "wide")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -579,11 +622,11 @@ func TestTornReplayTailDoesNotSwallowTheNextEvent(t *testing.T) {
 	if err := log.close(); err != nil {
 		t.Fatal(err)
 	}
-	events, evicted, _, _, err := loadReplayLog(s.app.Store.ID, "c")
+	events, evicted, _, _, _, err := loadReplayLog(s.app.Store.ID, "c")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || evicted == 0 {
+	if len(events) != 1 || evicted != 0 {
 		t.Fatalf("torn tail fused with the next event: events=%d evicted=%d", len(events), evicted)
 	}
 	var ev Event
@@ -756,6 +799,119 @@ func TestReconnectAfterTransportFailureReplaysDurableEvents(t *testing.T) {
 	}
 }
 
+func TestSessionSwitchWritesBoundaryInBothLogs(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 4
+	oldID := s.app.Store.ID
+	nextStore, err := session.Open("switched", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nextStore.Close() })
+	s.app.Store = nextStore
+	s.rebindReplayLog()
+	if s.replayLog != nil {
+		if err := s.replayLog.close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldPath, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath, err := replayLogPath(nextStore.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRaw, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range [][]byte{oldRaw, newRaw} {
+		if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+			t.Fatalf("missing boundary marker in %s", raw)
+		}
+		if !bytes.Contains(raw, []byte(oldID)) || !bytes.Contains(raw, []byte(nextStore.ID)) {
+			t.Fatalf("boundary does not name both sessions: %s", raw)
+		}
+	}
+}
+
+func TestPruneReplayLogsDropsAgedOrphans(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dir, err := ensureReplayDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(dir, s.app.Store.ID+".jsonl")
+	if err := os.WriteFile(live, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	orphan := filepath.Join(dir, "orphan-replay.jsonl")
+	if err := os.WriteFile(orphan, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	deleted, reclaimed, err := pruneReplayLogs(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 || reclaimed == 0 {
+		t.Fatalf("deleted=%d reclaimed=%d", deleted, reclaimed)
+	}
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("aged orphan left: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatal("live session replay log was pruned", err)
+	}
+}
+
+func TestPruneReplayLogsKeepsASessionPastTheListCap(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dir, err := ensureReplayDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 31; i++ {
+		id := fmt.Sprintf("listed-%02d", i)
+		store, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.Close()
+	}
+	hidden := filepath.Join(dir, s.app.Store.ID+".jsonl")
+	if err := os.WriteFile(hidden, []byte("{\"type\":\"turn_started\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-8 * 24 * time.Hour)
+	if err := os.Chtimes(hidden, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := pruneReplayLogs(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(hidden); err != nil {
+		t.Fatal("a live session past the list cap was pruned", err)
+	}
+}
+
 type blockingWriter struct {
 	mu      sync.Mutex
 	ready   chan struct{}
@@ -795,6 +951,1003 @@ func (w *blockingWriter) unblock() {
 	case <-w.hold:
 	default:
 		close(w.hold)
+	}
+}
+
+func TestReplayRotationKeepsTheLatestConnectionAfterRestart(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 900
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.connectionID = "old-a"
+	for range 8 {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("a", 40)})
+	}
+	s.connectionID = "old-b"
+	for range 8 {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("b", 40)})
+	}
+	s.connectionID = "latest"
+	s.writeEvent(Event{Type: "turn_started", Text: "still here"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "kept"})
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = nil
+
+	home := os.Getenv("HOME")
+	next, out := usageRegressionServer(t, false)
+	t.Setenv("HOME", home)
+	next.app.Store = s.app.Store
+	next.connectionID = "reader"
+	out.Reset()
+	next.handleQuery(Request{ID: "latest", Type: "replay", AfterSequence: 0, ConnectionID: "latest", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Error != "" || len(resp.Data.Events) == 0 {
+		t.Fatalf("latest connection after restart: type=%s err=%s events=%d", resp.Type, resp.Error, len(resp.Data.Events))
+	}
+	var first Event
+	if err := json.Unmarshal(resp.Data.Events[0], &first); err != nil || (first.Type != "turn_started" && first.Type != "agent_settled") {
+		t.Fatalf("first retained event: %+v %v", first, err)
+	}
+}
+
+func TestReplayWriteFailureIsVisibleInGetState(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.close() })
+	log.failWrites = 2
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "writer"
+	s.writeEvent(Event{Type: "turn_started", Text: "cannot land"})
+	out.Reset()
+	s.handleQuery(Request{ID: "st", Type: "get_state"})
+	var resp struct {
+		Data map[string]any `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data["replay_log"] != replayHealthFailed {
+		t.Fatalf("replay_log = %v, want failed", resp.Data["replay_log"])
+	}
+}
+
+func TestTornLineDoesNotTruncateAnotherConnection(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := ""
+	for i := 1; i <= 50; i++ {
+		body += fmt.Sprintf("{\"sequence\":%d,\"connection_id\":\"B\",\"type\":\"text_delta\",\"text\":\"ok\"}\n", i)
+	}
+	body += `{"sequence":51,"connection_id":"C","type":"text_delta","text":"torn`
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "reader"
+	out.Reset()
+	s.handleQuery(Request{ID: "b", Type: "replay", AfterSequence: 50, ConnectionID: "B", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Data.Truncated || len(resp.Data.Events) != 0 {
+		t.Fatalf("caught-up B was truncated by C's torn line: type=%s err=%s truncated=%t events=%d", resp.Type, resp.Error, resp.Data.Truncated, len(resp.Data.Events))
+	}
+}
+
+func TestDurableReplayDoesNotBlockAbort(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "bulk"
+	for i := 0; i < 40; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("q", 200)})
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = nil
+	s.connectionID = "live"
+
+	home := os.Getenv("HOME")
+	next, _ := usageRegressionServer(t, false)
+	t.Setenv("HOME", home)
+	next.app.Store = s.app.Store
+	reopened, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.replayLog = reopened
+	next.replayLogID = s.app.Store.ID
+	next.replayHealth = replayHealthOK
+	next.connectionID = "live"
+	t.Cleanup(func() { _ = reopened.close() })
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	old := loadReplayHook
+	loadReplayHook = func() {
+		close(started)
+		<-release
+	}
+	t.Cleanup(func() { loadReplayHook = old })
+
+	done := make(chan struct{})
+	go func() {
+		next.handleQuery(Request{ID: "slow", Type: "replay", AfterSequence: 0, ConnectionID: "bulk", ResumeSession: s.app.Store.ID})
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("durable replay did not start")
+	}
+	aborted := make(chan struct{})
+	go func() {
+		next.handleAbort(Request{ID: "stop", Type: "abort"})
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abort waited for the durable replay to finish")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replay did not finish after abort")
+	}
+}
+
+func TestAbortOnTheSameStreamDoesNotWaitForReplay(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "bulk"
+	s.writeEvent(Event{Type: "turn_started", Text: "stored"})
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "live"
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	old := loadReplayHook
+	loadReplayHook = func() {
+		close(started)
+		<-release
+	}
+	t.Cleanup(func() { loadReplayHook = old })
+
+	done := make(chan struct{})
+	go func() {
+		s.handleLine(fmt.Sprintf("{\"id\":\"slow\",\"type\":\"replay\",\"after_sequence\":0,\"connection_id\":\"bulk\",\"resume_session\":%q}", s.app.Store.ID))
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("durable replay did not start")
+	}
+	aborted := make(chan struct{})
+	go func() {
+		s.handleLine(`{"id":"stop","type":"abort"}`)
+		close(aborted)
+	}()
+	select {
+	case <-aborted:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("abort on the same stream waited for replay")
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader did not finish")
+	}
+}
+
+func (s *Server) readLoopFrom(in io.Reader) {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		s.handleLine(sc.Text())
+	}
+}
+
+func TestSingleConnectionPastTheBoundKeepsTheNewestEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 500
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "only"
+	for i := 0; i < 12; i++ {
+		s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("n", 40)})
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	events, evicted, _, _, known, err := loadReplayLog(s.app.Store.ID, "only")
+	if err != nil || !known || len(events) == 0 || evicted == 0 {
+		t.Fatalf("newest window: events=%d evicted=%d known=%t err=%v", len(events), evicted, known, err)
+	}
+	var last Event
+	if err := json.Unmarshal(events[len(events)-1].data, &last); err != nil {
+		t.Fatal(err)
+	}
+	if last.Sequence < 12 {
+		t.Fatalf("newest sequence = %d, want the last written event", last.Sequence)
+	}
+}
+
+func TestOversizedLineDoesNotDropTheFollowingRecord(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 400
+	t.Cleanup(func() { replayLogByteCap = orig })
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	huge := strings.Repeat("h", int(maxOutputFrameBytes)+8)
+	body := "{\"sequence\":1,\"connection_id\":\"keep\",\"type\":\"turn_started\"}\n" +
+		huge + "\n" +
+		"{\"sequence\":2,\"connection_id\":\"keep\",\"type\":\"agent_settled\"}\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.appendRotated([]byte(`{"sequence":3,"connection_id":"next","type":"text_delta","text":"after"}`), true, "next"); err != nil && !errors.Is(err, errReplayLogFull) {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"keep"`)) || !bytes.Contains(raw, []byte(`"type":"agent_settled"`)) {
+		t.Fatalf("rotation dropped the record after the oversized line: %s", raw)
+	}
+}
+
+func TestDeferredRecoveryDoesNotEraseTheNewestConnection(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 280
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := `{"sequence":9,"connection_id":"newer","type":"turn_started","text":"` + strings.Repeat("n", 180) + `"}`
+	if err := log.appendRotated([]byte(newer), true, "newer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.connectionID = "older"
+	s.replayLog = nil
+	s.replayLogID = ""
+	s.boundReplayID = "elsewhere"
+	boundary := []byte(`{"type":"replay_boundary","sequence":4,"connection_id":"older","from_session":"src","to_session":"` + s.app.Store.ID + `"}`)
+	s.queueBoundaryLocked(s.app.Store.ID, boundary)
+	s.recoverQueuedLogsLocked()
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"newer"`)) {
+		t.Fatalf("recovery erased the newest connection: %s", raw)
+	}
+	events, _, _, _, known, err := loadReplayLog(s.app.Store.ID, "newer")
+	if err != nil || !known || len(events) == 0 {
+		t.Fatalf("newest connection after recovery: known=%t events=%d err=%v", known, len(events), err)
+	}
+	out.Reset()
+}
+
+func TestInactiveRenameMovesTheQueuedBoundary(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	other, err := session.Open("queued-old", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	old, err := openReplayLog("queued-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.close(); err != nil {
+		t.Fatal(err)
+	}
+	boundary := []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"c1","from_session":"queued-old","to_session":"elsewhere"}`)
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("queued-old", boundary)
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "queued-old", New: "queued-new"})
+	oldPath, err := replayLogPath("queued-old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Fatalf("old replay path after rename: %v", statErr)
+	}
+	s.recoverQueuedLogsLocked()
+	if _, statErr := os.Stat(oldPath); !os.IsNotExist(statErr) {
+		t.Fatalf("recovery recreated the renamed replay path: %v", statErr)
+	}
+	newPath, err := replayLogPath("queued-new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("renamed log missed the queued boundary: %s", raw)
+	}
+	out.Reset()
+}
+
+func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	gone, err := session.Open("gone-replay", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gone.Append(llm.Message{Role: "user", Content: "drop"}); err != nil {
+		t.Fatal(err)
+	}
+	gone.Close()
+	log, err := openReplayLog("gone-replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("gone-replay", []byte(`{"type":"replay_boundary","sequence":1,"connection_id":"c-gone"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "del", Type: "delete_session", Session: "gone-replay"})
+	path, err := replayLogPath("gone-replay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.recoverQueuedLogsLocked()
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("recovery recreated a deleted replay log: %v", statErr)
+	}
+
+	s.connectionID = "live"
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.noteOmittedForLocked("missing-log", []byte(`{"sequence":7,"connection_id":"pending-conn","type":"text_delta"}`))
+	out.Reset()
+	s.handleReplay(Request{ID: "rep", Type: "replay", ResumeSession: "missing-log", ConnectionID: "pending-conn", AfterSequence: 0})
+	var resp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != "response" || resp.Data.ReplayLog != replayHealthFailed || !resp.Data.Truncated {
+		t.Fatalf("pending connection page = type %s log %s truncated %t err %s", resp.Type, resp.Data.ReplayLog, resp.Data.Truncated, resp.Error)
+	}
+	if len(resp.Data.SkippedSequences) != 1 || resp.Data.SkippedSequences[0] != 7 {
+		t.Fatalf("skipped = %v, want [7]", resp.Data.SkippedSequences)
+	}
+}
+
+func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 2
+	oldID := s.app.Store.ID
+	s.doControl(Request{ID: "ns", Type: "new_session"})
+	oldPath, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPath, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRaw, err := os.ReadFile(oldPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(newPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(oldRaw, []byte(`"type":"replay_boundary"`)) || !bytes.Contains(newRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("new_session boundary missing\nold=%s\nnew=%s", oldRaw, newRaw)
+	}
+	if !bytes.Contains(newRaw, []byte(`"to_session":"`+s.app.Store.ID+`"`)) {
+		t.Fatalf("destination marker has no id: %s", newRaw)
+	}
+	out.Reset()
+}
+
+func TestRejectedResumeDoesNotSealTheActiveLog(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "stay"
+	s.doControl(Request{ID: "bad", Type: "resume_session", Session: "missing-session"})
+	if s.replayLog == nil || s.replayLogID != s.app.Store.ID {
+		t.Fatal("rejected resume closed the active replay log")
+	}
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("rejected resume wrote a boundary: %s", raw)
+	}
+	out.Reset()
+}
+
+func TestRenameOfARetainedSessionDoesNotTouchTheActiveLog(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "active"
+	retained, err := session.Open("held-session", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { retained.Close() })
+	if err := retained.Append(llm.Message{Role: "user", Content: "held"}); err != nil {
+		t.Fatal(err)
+	}
+	s.app.HoldStore(retained)
+	heldLog, err := openReplayLog("held-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := heldLog.close(); err != nil {
+		t.Fatal(err)
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("held-session", []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"held","from_session":"earlier","to_session":"held-session"}`))
+	s.writeMu.Unlock()
+	activeID := s.app.Store.ID
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "held-session", New: "held-renamed"})
+	if s.replayLog == nil || s.replayLogID != activeID {
+		t.Fatalf("active replay handle = %v id %q, want the open log for %q", s.replayLog, s.replayLogID, activeID)
+	}
+	s.writeMu.Lock()
+	if len(s.pendingBoundaries["held-session"]) != 0 || len(s.pendingBoundaries["held-renamed"]) != 1 {
+		t.Fatalf("queue after rename old=%d new=%d", len(s.pendingBoundaries["held-session"]), len(s.pendingBoundaries["held-renamed"]))
+	}
+	s.recoverQueuedLogsLocked()
+	s.writeMu.Unlock()
+	activePath, err := replayLogPath(activeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeRaw, err := os.ReadFile(activePath)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if bytes.Contains(activeRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("renaming a retained session wrote into the active log: %s", activeRaw)
+	}
+	renamedPath, err := replayLogPath("held-renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamedRaw, err := os.ReadFile(renamedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(renamedRaw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("retained rename dropped its queued boundary: %s", renamedRaw)
+	}
+}
+
+func TestThirdCaseSpellingDoesNotSurviveRename(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	other, err := session.Open("mixed-queue", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	left, err := os.Stat(filepath.Join(session.Dir(), "mixed-queue.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, aliasErr := os.Stat(filepath.Join(session.Dir(), "Mixed-Queue.jsonl"))
+	if aliasErr != nil || !os.SameFile(left, alias) {
+		t.Skip("filesystem keeps this spelling distinct")
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("Mixed-Queue", []byte(`{"type":"replay_boundary","sequence":3,"connection_id":"c3"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "MIXED-QUEUE", New: "mixed-moved"})
+	s.writeMu.Lock()
+	leftBehind := len(s.pendingBoundaries["Mixed-Queue"])
+	moved := len(s.pendingBoundaries["mixed-moved"])
+	s.writeMu.Unlock()
+	if leftBehind != 0 || moved != 1 {
+		t.Fatalf("third spelling left=%d moved=%d", leftBehind, moved)
+	}
+}
+
+func TestDestinationBoundaryDoesNotEvictAFittingConnection(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	dest, err := session.Open("dest-fit", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dest.Append(llm.Message{Role: "user", Content: "stay"}); err != nil {
+		t.Fatal(err)
+	}
+	dest.Close()
+	s.connectionID = "switcher"
+	s.sequence = 1
+	boundary, err := json.Marshal(map[string]any{
+		"type": "replay_boundary", "sequence": uint64(2), "connection_id": "switcher",
+		"from_session": s.app.Store.ID, "to_session": "dest-fit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := []byte(`{"sequence":1,"connection_id":"prev","type":"turn_started","text":"keep"}`)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(prev) + 1 + len(boundary) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	dlog, err := openReplayLog("dest-fit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dlog.append(prev, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := dlog.close(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.doControl(Request{ID: "rs", Type: "resume_session", Session: "dest-fit"})
+	raw, err := os.ReadFile(mustReplayPath(t, "dest-fit"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"connection_id":"prev"`)) || bytes.Count(raw, []byte(`"type":"replay_boundary"`)) != 1 {
+		t.Fatalf("destination replay = %s", raw)
+	}
+}
+
+func TestExistingRotationMarkerIsNotChargedTwice(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	marker := []byte(`{"connection_id":"only","evicted_through":20,"type":"replay_rotated"}`)
+	ev21 := []byte(`{"sequence":21,"connection_id":"only","type":"text_delta","text":"a"}`)
+	ev22 := []byte(`{"sequence":22,"connection_id":"only","type":"text_delta","text":"b"}`)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(marker) + 1 + len(ev21) + 1 + len(ev22) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.append(marker, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.append(ev21, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.appendRotated(ev22, true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"sequence":21`)) || !bytes.Contains(raw, []byte(`"sequence":22`)) {
+		t.Fatalf("fitting record was dropped: %s", raw)
+	}
+}
+
+func TestOneEvictionLeavesTheNextFittingEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	marker, err := replayRotatedMarker("only", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := replayRotatedMarker("only", 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := func(seq int) []byte {
+		return []byte(fmt.Sprintf(`{"sequence":%d,"connection_id":"only","type":"text_delta","text":"x"}`, seq))
+	}
+	ev21, ev22, ev23 := line(21), line(22), line(23)
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(replaced) + 1 + len(ev22) + 1 + len(ev23) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	for _, row := range [][]byte{marker, ev21, ev22} {
+		if err := log.append(row, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := log.appendRotated(ev23, true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"evicted_through":21`)) || !bytes.Contains(raw, []byte(`"sequence":22`)) || !bytes.Contains(raw, []byte(`"sequence":23`)) {
+		t.Fatalf("one eviction did not leave the fitting window: %s", raw)
+	}
+	if bytes.Contains(raw, []byte(`"sequence":21`)) || bytes.Contains(raw, []byte(`"evicted_through":22`)) {
+		t.Fatalf("rotation dropped a record that still fit: %s", raw)
+	}
+}
+
+func TestSameSessionResumeRefreshesReportedTurns(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.runner.Turns = 3
+	s.refreshState()
+	s.doControl(Request{ID: "rs", Type: "resume_session", Session: s.app.Store.ID})
+	if s.runner.Turns != 0 {
+		t.Fatalf("runner turns = %d, want 0", s.runner.Turns)
+	}
+	out.Reset()
+	s.handleQuery(Request{ID: "st", Type: "get_state"})
+	var resp struct {
+		Data struct {
+			Turns int `json:"turns"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Data.Turns != 0 {
+		t.Fatalf("get_state turns = %d, want 0", resp.Data.Turns)
+	}
+}
+
+func TestRotationDoesNotReserveAMarkerWhenNothingIsEvicted(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	first := `{"sequence":1,"connection_id":"only","type":"text_delta","text":"one"}`
+	second := `{"sequence":2,"connection_id":"only","type":"text_delta","text":"two"}`
+	orig := replayLogByteCap
+	replayLogByteCap = int64(len(first) + 1 + len(second) + 1)
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	if err := log.appendRotated([]byte(first), true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.appendRotated([]byte(second), true, "only"); err != nil {
+		t.Fatal(err)
+	}
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(`"type":"replay_rotated"`)) || !bytes.Contains(raw, []byte(`"text":"one"`)) || !bytes.Contains(raw, []byte(`"text":"two"`)) {
+		t.Fatalf("exact fit invented a gap: %s", raw)
+	}
+}
+
+func TestNewSessionKeepsOneBoundaryWhenANoticeFollowsTheSeal(t *testing.T) {
+	s, out := usageRegressionServer(t, true)
+	s.app.Rates.Complete = true
+	s.app.Cfg.UsageRates = s.app.Rates
+	zero := 0.0
+	s.app.Cfg.TurnBudget = &turnbudget.Policy{MaxCostUSD: &zero, MaxSessionCostUSD: &zero}
+	if !s.app.RatesReady() {
+		t.Fatal("rates are not ready")
+	}
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "switcher"
+	s.sequence = 4
+	s.readySent = true
+	oldID := s.app.Store.ID
+	s.doControl(Request{ID: "ns", Type: "new_session"})
+	oldRaw, err := os.ReadFile(mustReplayPath(t, oldID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRaw, err := os.ReadFile(mustReplayPath(t, s.app.Store.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Count(oldRaw, []byte(`"type":"replay_boundary"`)) != 1 || bytes.Count(newRaw, []byte(`"type":"replay_boundary"`)) != 1 {
+		t.Fatalf("boundary copies\nold=%s\nnew=%s", oldRaw, newRaw)
+	}
+	if !bytes.Contains(newRaw, []byte(`"type":"notice"`)) {
+		t.Fatalf("destination missed the notice: %s", newRaw)
+	}
+	if bytes.Contains(oldRaw, []byte(`"type":"replay_omitted"`)) {
+		t.Fatalf("old log recorded the new session's notice as an omission: %s", oldRaw)
+	}
+	out.Reset()
+}
+
+func mustReplayPath(t *testing.T, id string) string {
+	t.Helper()
+	path, err := replayLogPath(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestOutgoingBoundaryFitsWhenTheLogIsNearTheCap(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	orig := replayLogByteCap
+	replayLogByteCap = 360
+	t.Cleanup(func() { replayLogByteCap = orig })
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := `{"sequence":1,"connection_id":"switcher","type":"text_delta","text":"` + strings.Repeat("n", 200) + `"}`
+	if err := log.appendRotated([]byte(line), true, "switcher"); err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.boundReplayID = s.app.Store.ID
+	s.connectionID = "switcher"
+	s.sequence = 1
+	oldID := s.app.Store.ID
+	s.sealReplayBoundary("later")
+	path, err := replayLogPath(oldID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) || !bytes.Contains(raw, []byte(`"connection_id":"switcher"`)) {
+		t.Fatalf("near-cap switch dropped the outgoing boundary: %s", raw)
+	}
+	if len(s.pendingBoundaries[oldID]) != 0 {
+		t.Fatal("outgoing boundary stayed queued after the sealed write")
+	}
+}
+
+func TestDistinctCaseIsNotTheSameReplayQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	for _, id := range []string{"case-old", "CASE-OLD"} {
+		other, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+			t.Fatal(err)
+		}
+		other.Close()
+	}
+	leftPath := filepath.Join(session.Dir(), "case-old.jsonl")
+	rightPath := filepath.Join(session.Dir(), "CASE-OLD.jsonl")
+	left, err := os.Stat(leftPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := os.Stat(rightPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.SameFile(left, right) {
+		t.Skip("filesystem folds case, so these names are one session")
+	}
+	s.writeMu.Lock()
+	s.queueBoundaryLocked("CASE-OLD", []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"other"}`))
+	s.writeMu.Unlock()
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "case-old", New: "case-renamed"})
+	s.writeMu.Lock()
+	kept := len(s.pendingBoundaries["CASE-OLD"])
+	s.writeMu.Unlock()
+	if kept != 1 {
+		t.Fatalf("distinct session queue = %d, want 1", kept)
+	}
+}
+
+func TestCaseAliasRenameAndDeleteMoveTheQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	for _, id := range []string{"mixed-queue", "alias-gone"} {
+		other, err := session.Open(id, session.OpenOptions{Workspace: s.app.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := other.Append(llm.Message{Role: "user", Content: "keep"}); err != nil {
+			t.Fatal(err)
+		}
+		other.Close()
+	}
+	leftPath := filepath.Join(session.Dir(), "mixed-queue.jsonl")
+	aliasPath := filepath.Join(session.Dir(), "MIXED-QUEUE.jsonl")
+	leftInfo, err := os.Stat(leftPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, aliasErr := os.Stat(aliasPath)
+	if aliasErr != nil || !os.SameFile(leftInfo, alias) {
+		t.Skip("filesystem keeps case-distinct names, so this is not an alias")
+	}
+	canonical, err := session.CanonicalSessionID("MIXED-QUEUE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundary := []byte(`{"type":"replay_boundary","sequence":2,"connection_id":"c1","from_session":"mixed-queue","to_session":"elsewhere"}`)
+	s.writeMu.Lock()
+	s.queueBoundaryLocked(canonical, boundary)
+	s.queueBoundaryLocked("alias-gone", []byte(`{"type":"replay_boundary","sequence":1,"connection_id":"c-gone"}`))
+	s.writeMu.Unlock()
+
+	s.doControl(Request{ID: "rn", Type: "rename_session", Name: "MIXED-QUEUE", New: "mixed-renamed"})
+	if _, err := os.Stat(filepath.Join(session.Dir(), "mixed-renamed.jsonl")); err != nil {
+		t.Fatalf("rename did not land: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.Dir(), "mixed-queue.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("old transcript still present: %v", err)
+	}
+	s.writeMu.Lock()
+	left := len(s.pendingBoundaries[canonical]) + len(s.pendingBoundaries["mixed-queue"]) + len(s.pendingBoundaries["MIXED-QUEUE"])
+	moved := len(s.pendingBoundaries["mixed-renamed"])
+	s.writeMu.Unlock()
+	if left != 0 || moved != 1 {
+		t.Fatalf("case-alias rename left=%d moved=%d", left, moved)
+	}
+
+	s.doControl(Request{ID: "del", Type: "delete_session", Session: "ALIAS-GONE"})
+	s.writeMu.Lock()
+	gone := len(s.pendingBoundaries["alias-gone"]) + len(s.pendingBoundaries["ALIAS-GONE"])
+	s.writeMu.Unlock()
+	if gone != 0 {
+		t.Fatalf("case-alias delete left %d queued boundaries", gone)
+	}
+}
+
+func TestRecoveryCreatesTheBoundaryForALiveSessionWithoutAReplayFile(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	other, err := session.Open("live-unlogged", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "stay"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	boundary := []byte(`{"type":"replay_boundary","sequence":3,"connection_id":"c-live","from_session":"live-unlogged","to_session":"next"}`)
+	s.queueBoundaryLocked("live-unlogged", boundary)
+	s.recoverQueuedLogsLocked()
+	path, err := replayLogPath("live-unlogged")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"type":"replay_boundary"`)) {
+		t.Fatalf("live session did not receive its boundary: %s", raw)
+	}
+	if len(s.pendingBoundaries["live-unlogged"]) != 0 {
+		t.Fatal("boundary stayed queued after the live session accepted it")
 	}
 }
 

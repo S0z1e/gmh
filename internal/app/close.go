@@ -10,6 +10,37 @@ import (
 	"minimalharness/internal/session"
 )
 
+// SetBeforeSessionRelease installs a one-shot hook for the next session
+// handoff. The caller clears it. fn runs only when the previous writer is
+// about to be released for a different session.
+func (a *App) SetBeforeSessionRelease(fn func(oldID, newID string)) {
+	if a == nil {
+		return
+	}
+	a.beforeSessionRelease = fn
+}
+
+// HoldStore keeps store open beside the current session, the same way an
+// undelivered background job does.
+func (a *App) HoldStore(store *session.Store) {
+	if a == nil || store == nil {
+		return
+	}
+	a.orphansMu.Lock()
+	defer a.orphansMu.Unlock()
+	if a.retainedStores == nil {
+		a.retainedStores = map[*session.Store]struct{}{}
+	}
+	a.retainedStores[store] = struct{}{}
+}
+
+func (a *App) releasePreviousSession(old *session.Store, newID string) {
+	if a.beforeSessionRelease != nil && old != nil && old.ID != "" && old.ID != newID {
+		a.beforeSessionRelease(old.ID, newID)
+	}
+	a.retainOrClose(old)
+}
+
 func (a *App) retainOrClose(store *session.Store) {
 	if store == nil {
 		return
@@ -28,6 +59,19 @@ func (a *App) retainOrClose(store *session.Store) {
 		}
 	}
 	_ = store.Close()
+}
+
+// VisitRetained calls fn for each store this process still holds beside the
+// current one. fn must not switch or close sessions.
+func (a *App) VisitRetained(fn func(*session.Store)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.orphansMu.Lock()
+	defer a.orphansMu.Unlock()
+	for store := range a.retainedStores {
+		fn(store)
+	}
 }
 
 // Close stops commands and saves finished results to their original sessions
