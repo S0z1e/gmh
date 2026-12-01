@@ -189,6 +189,7 @@ type Server struct {
 	// log. A full queue or a dead connection does not drop the record. Guarded
 	// by writeMu.
 	heldOut    []wireFrame
+	heldHead   int
 	heldBytes  int
 	heldTimer  *time.Timer
 	outputDone bool // shutdown has finished the stdout catch-up; do not rearm
@@ -3064,9 +3065,9 @@ func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
 }
 
 // holdFrameLocked queues a frame for a later stdout write. The hold shares
-// one 16 MiB budget. Event frames already stored for replay may be dropped to
-// stay inside it. A response or output_gap is never dropped; if it does not
-// fit, the caller fails the connection so the loss is visible.
+// one 16 MiB budget. Ordinary events already stored for replay may be dropped
+// to stay inside it. A response, output_gap, or critical lifecycle frame is
+// never dropped; if it does not fit, the caller fails the connection.
 func (s *Server) holdFrameLocked(frame wireFrame) bool {
 	if len(frame.data) > maxOutputFrameBytes || len(frame.data) > maxHeldBytes {
 		return false
@@ -3075,7 +3076,7 @@ func (s *Server) holdFrameLocked(frame wireFrame) bool {
 		s.compactHeldLocked(len(frame.data))
 	}
 	if s.heldBytes+len(frame.data) > maxHeldBytes {
-		if frame.reply || frame.gap {
+		if frame.reply || frame.gap || frame.critical {
 			return false
 		}
 		return true
@@ -3086,17 +3087,17 @@ func (s *Server) holdFrameLocked(frame wireFrame) bool {
 	return true
 }
 
-// compactHeldLocked drops replayable events, oldest first, in one pass so a
-// full hold does not rescan and shift the slice once per event.
+// compactHeldLocked drops ordinary replayable events, oldest first, in one
+// pass. Replies, gaps, and critical lifecycle frames stay.
 func (s *Server) compactHeldLocked(need int) {
 	drop := s.heldBytes + need - maxHeldBytes
 	if drop <= 0 {
 		return
 	}
-	kept := make([]wireFrame, 0, len(s.heldOut))
+	kept := make([]wireFrame, 0, s.heldLen())
 	n := 0
-	for _, old := range s.heldOut {
-		if drop > 0 && !old.reply && !old.gap {
+	for _, old := range s.heldOut[s.heldHead:] {
+		if drop > 0 && !old.reply && !old.gap && !old.critical {
 			drop -= len(old.data)
 			continue
 		}
@@ -3104,6 +3105,7 @@ func (s *Server) compactHeldLocked(need int) {
 		n += len(old.data)
 	}
 	s.heldOut = kept
+	s.heldHead = 0
 	s.heldBytes = n
 }
 
@@ -3112,13 +3114,13 @@ func (s *Server) drainHeldLocked() error {
 	// lifecycle events behind it are in this queue too, so keep going until the
 	// queue is empty or the deadline passes.
 	deadline := time.Now().Add(outputDrainTimeout)
-	for len(s.heldOut) > 0 && time.Now().Before(deadline) {
-		before := len(s.heldOut)
+	for s.heldLen() > 0 && time.Now().Before(deadline) {
+		before := s.heldLen()
 		s.flushHeldLocked()
-		if len(s.heldOut) == 0 {
+		if s.heldLen() == 0 {
 			break
 		}
-		if len(s.heldOut) == before && s.output != nil && !s.output.usable() {
+		if s.heldLen() == before && s.output != nil && !s.output.usable() {
 			break
 		}
 		s.writeMu.Unlock()
@@ -3153,7 +3155,7 @@ func (s *Server) protectedHeldLocked() bool {
 }
 
 func (s *Server) refuseUndeliveredLocked(frame wireFrame) bool {
-	if (frame.reply || frame.gap) && s.output != nil && s.output.usable() {
+	if (frame.reply || frame.gap || frame.critical) && s.output != nil && s.output.usable() {
 		s.output.fail(fmt.Errorf("rpc output hold is full: %w", errOutputBackpressure))
 	}
 	return false
@@ -3175,6 +3177,7 @@ func (s *Server) flushHeldAsync() {
 	}
 	if s.output != nil && !s.output.usable() {
 		s.heldOut = nil
+		s.heldHead = 0
 		s.heldBytes = 0
 		return
 	}
@@ -3187,13 +3190,14 @@ func (s *Server) flushHeldAsync() {
 func (s *Server) flushHeldLocked() {
 	if s.output != nil && !s.output.usable() {
 		s.heldOut = nil
+		s.heldHead = 0
 		s.heldBytes = 0
 		return
 	}
-	for len(s.heldOut) > 0 {
-		frame := s.heldOut[0]
+	for s.heldLen() > 0 {
+		frame := s.heldOut[s.heldHead]
 		if len(frame.data) > maxOutputFrameBytes {
-			s.dropHeldLocked(0)
+			s.popHeldLocked()
 			continue
 		}
 		if s.output != nil && !s.output.canAdmit(len(frame.data), frame.critical) {
@@ -3205,19 +3209,38 @@ func (s *Server) flushHeldLocked() {
 		if s.output == nil {
 			_, _ = s.out.Write(frame.data)
 		}
-		s.dropHeldLocked(0)
+		s.popHeldLocked()
 	}
 }
 
-func (s *Server) dropHeldLocked(i int) {
-	if i < 0 || i >= len(s.heldOut) {
+func (s *Server) heldLen() int {
+	if s.heldHead >= len(s.heldOut) {
+		return 0
+	}
+	return len(s.heldOut) - s.heldHead
+}
+
+// popHeldLocked drops the oldest held frame in constant time and releases its
+// buffer. The dead prefix is reclaimed once it is half the slice.
+func (s *Server) popHeldLocked() {
+	if s.heldHead >= len(s.heldOut) {
 		return
 	}
-	s.heldBytes -= len(s.heldOut[i].data)
+	s.heldBytes -= len(s.heldOut[s.heldHead].data)
 	if s.heldBytes < 0 {
 		s.heldBytes = 0
 	}
-	s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
+	s.heldOut[s.heldHead] = wireFrame{}
+	s.heldHead++
+	if s.heldHead == len(s.heldOut) {
+		s.heldOut = nil
+		s.heldHead = 0
+		return
+	}
+	if s.heldHead > 64 && s.heldHead*2 >= len(s.heldOut) {
+		s.heldOut = append([]wireFrame(nil), s.heldOut[s.heldHead:]...)
+		s.heldHead = 0
+	}
 }
 
 type wireFrame struct {

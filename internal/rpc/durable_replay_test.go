@@ -1899,7 +1899,7 @@ func TestHoldKeepsTheGapWhenALifecycleFrameNeedsRoom(t *testing.T) {
 	s.output = newProtocolOutput(io.Discard, nil)
 	s.done = make(chan struct{})
 	s.writeMu.Lock()
-	s.heldOut = []wireFrame{{data: bytes.Repeat([]byte("e"), maxHeldBytes-8), critical: true}}
+	s.heldOut = []wireFrame{{data: bytes.Repeat([]byte("e"), maxHeldBytes-8)}}
 	s.heldBytes = maxHeldBytes - 8
 	if !s.holdFrameLocked(wireFrame{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true}) {
 		s.writeMu.Unlock()
@@ -2064,7 +2064,7 @@ func TestHoldCompactsWithoutRescanningEveryEvent(t *testing.T) {
 	n := maxHeldBytes / 128
 	frames := make([]wireFrame, n)
 	for i := range frames {
-		frames[i] = wireFrame{data: bytes.Repeat([]byte("e"), 128), critical: true}
+		frames[i] = wireFrame{data: bytes.Repeat([]byte("e"), 128)}
 	}
 	s.writeMu.Lock()
 	s.heldOut = frames
@@ -2078,6 +2078,62 @@ func TestHoldCompactsWithoutRescanningEveryEvent(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("compaction took %s", elapsed)
+	}
+}
+
+func TestFullHoldDoesNotDropAgentSettled(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	half := maxHeldBytes / 2
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	s.writeMu.Unlock()
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	if s.output.usable() || !failed.Load() {
+		t.Fatal("a lifecycle frame that did not fit the hold was dropped")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestHoldDrainIsLinear(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	const n = 65536
+	frames := make([]wireFrame, n)
+	for i := range frames {
+		frames[i] = wireFrame{data: []byte("x")}
+	}
+	s.out = io.Discard
+	s.output = nil
+	s.writeMu.Lock()
+	s.heldOut = frames
+	s.heldBytes = n
+	start := time.Now()
+	s.flushHeldLocked()
+	elapsed := time.Since(start)
+	s.writeMu.Unlock()
+	if s.heldLen() != 0 {
+		t.Fatalf("held left = %d", s.heldLen())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("draining %d frames took %s", n, elapsed)
 	}
 }
 
