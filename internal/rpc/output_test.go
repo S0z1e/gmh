@@ -227,3 +227,28 @@ func TestCriticalReserveSurvivesFullOrdinaryBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInflightWriteStaysInsideTheByteBudget(t *testing.T) {
+	w := newSlowCaptureWriter()
+	w.pause()
+	p := newProtocolOutput(w, nil)
+	big := bytes.Repeat([]byte("c"), maxOutputFrameBytes)
+	if !p.enqueueCritical(big) {
+		t.Fatal("critical frame was refused")
+	}
+	<-w.started
+	time.Sleep(20 * time.Millisecond)
+	if !p.enqueueNormal(bytes.Repeat([]byte("n"), maxOutputFrameBytes)) {
+		t.Fatal("ordinary frame should fit beside the in-flight write")
+	}
+	if p.enqueueNormal([]byte("x")) {
+		t.Fatal("a frame was admitted after the 16 MiB total, including the write in progress")
+	}
+	if got := p.pendingBytes(); got != 2*maxOutputFrameBytes {
+		t.Fatalf("pending = %d, want %d including the in-flight frame", got, 2*maxOutputFrameBytes)
+	}
+	w.unblock()
+	if err := p.finish(); err != nil {
+		t.Fatal(err)
+	}
+}

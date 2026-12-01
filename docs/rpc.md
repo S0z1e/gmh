@@ -41,8 +41,10 @@ response frame of that turn, so it precedes `tool_end` and
 written to the durable log. Critical lifecycle events
 (`turn_started`, `tool_start`, `tool_end`, `approval_request`,
 `continuation_request`, `question_request`, `agent_settled`, and
-`output_gap`) reserve 64 frames and 8 MiB of the 16 MiB total, so a full
-ordinary budget cannot take the bytes a lifecycle frame needs. The
+`output_gap`) reserve 64 frames and 8 MiB of the 16 MiB total. `step_discard`
+uses that reserve too, so a burst of deltas cannot hide the instruction to
+drop a partial reply. A frame inside `Write` still counts toward the 16 MiB
+until the write finishes. The
 reserve is admission capacity only: accepted frames still leave in
 `sequence` order, so a lifecycle event never overtakes an earlier frame.
 The ordinary budget is the other 960 frames and 8 MiB. Responses, including a replay

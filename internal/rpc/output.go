@@ -230,7 +230,28 @@ func (p *protocolOutput) canAdmit(n int, critical bool) bool {
 	// failure callback needs.
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.usableLocked() && p.fitsLocked(n, class)
+	return p.usableLocked() && p.fitsLocked(n, class, 0)
+}
+
+// canAdmitTwo reports whether two frames of the same class can be accepted
+// together. The second check counts the slot and the bytes of the first.
+func (p *protocolOutput) canAdmitTwo(a, b int, critical bool) bool {
+	if p == nil {
+		return true
+	}
+	class := outputNormal
+	if critical {
+		class = outputCritical
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.usableLocked() || !p.fitsLocked(a, class, 0) {
+		return false
+	}
+	p.accountLocked(a, class, 1)
+	ok := p.fitsLocked(b, class, 1)
+	p.accountLocked(a, class, -1)
+	return ok
 }
 
 func (p *protocolOutput) usableLocked() bool {
@@ -242,18 +263,22 @@ func (p *protocolOutput) usableLocked() bool {
 	return !p.closed && p.err == nil
 }
 
-func (p *protocolOutput) fitsLocked(n int, class outputClass) bool {
+// fitsLocked reports whether n bytes of class fit. extra is the number of
+// frames already reserved by this admission but not yet on the queue, so a
+// pair of frames cannot both pass a one-slot check. p.pending includes the
+// frame currently inside Write until that write returns.
+func (p *protocolOutput) fitsLocked(n int, class outputClass, extra int) bool {
 	if p.closed || p.err != nil || n <= 0 || n > maxOutputFrameBytes || n > maxOutputBytes-p.pending {
 		return false
 	}
-	if len(p.queue) >= cap(p.queue) {
+	if len(p.queue)+extra >= cap(p.queue) {
 		return false
 	}
 	if class == outputCritical {
 		// The reserve counts frames waiting in the queue. A critical frame
-		// already inside Write has been handed to the client and must not keep
-		// occupying the reserve, or one large lifecycle event would block the next.
-		return p.criticalFrames < maxCriticalFrames && p.criticalBytes+n <= maxCriticalBytes && n <= maxOutputBytes-p.pending
+		// already inside Write keeps its bytes in pending, but not in the
+		// reserve, so the next lifecycle frame can use those slots.
+		return p.criticalFrames < maxCriticalFrames && p.criticalBytes+n <= maxCriticalBytes
 	}
 	ordinaryFrames := maxOutputFrames - maxCriticalFrames
 	ordinaryBytes := maxOutputBytes - maxCriticalBytes
@@ -283,7 +308,7 @@ func (p *protocolOutput) enqueueNormal(b []byte) bool {
 func (p *protocolOutput) enqueue(b []byte, class outputClass) bool {
 	frame := outputFrame{data: append([]byte(nil), b...), class: class}
 	p.mu.Lock()
-	if !p.fitsLocked(len(frame.data), class) {
+	if !p.fitsLocked(len(frame.data), class, 0) {
 		policy := p.policy
 		p.mu.Unlock()
 		if policy == outputPolicyDisconnect {
@@ -312,13 +337,52 @@ func (p *protocolOutput) enqueue(b []byte, class outputClass) bool {
 
 func (p *protocolOutput) accountLocked(n int, class outputClass, dir int) {
 	p.pending += n * dir
+	if p.pending < 0 {
+		p.pending = 0
+	}
 	if class == outputCritical {
 		p.criticalBytes += n * dir
 		p.criticalFrames += dir
+		if p.criticalBytes < 0 {
+			p.criticalBytes = 0
+		}
+		if p.criticalFrames < 0 {
+			p.criticalFrames = 0
+		}
 		return
 	}
 	p.normalBytes += n * dir
 	p.normalFrames += dir
+	if p.normalBytes < 0 {
+		p.normalBytes = 0
+	}
+	if p.normalFrames < 0 {
+		p.normalFrames = 0
+	}
+}
+
+// releaseClassLocked frees the queue reservation for a frame that is now
+// inside Write. The bytes stay in pending.
+func (p *protocolOutput) releaseClassLocked(n int, class outputClass) {
+	if class == outputCritical {
+		p.criticalBytes -= n
+		p.criticalFrames--
+		if p.criticalBytes < 0 {
+			p.criticalBytes = 0
+		}
+		if p.criticalFrames < 0 {
+			p.criticalFrames = 0
+		}
+		return
+	}
+	p.normalBytes -= n
+	p.normalFrames--
+	if p.normalBytes < 0 {
+		p.normalBytes = 0
+	}
+	if p.normalFrames < 0 {
+		p.normalFrames = 0
+	}
 }
 
 func (p *protocolOutput) poke() {
@@ -341,10 +405,10 @@ func (p *protocolOutput) run() {
 		default:
 		}
 		p.mu.Lock()
-		// Leave the reserve as the frame is handed to Write. It is no longer
-		// waiting, so the next lifecycle frame can use the reserved bytes. The
-		// total pending count still includes it until the write returns.
-		p.accountLocked(len(frame.data), frame.class, -1)
+		// Drop the class reservation once the frame leaves the queue, but keep
+		// its bytes in pending until Write returns. Otherwise a blocked 8 MiB
+		// write disappears from the 16 MiB total and another 8 MiB is admitted.
+		p.releaseClassLocked(len(frame.data), frame.class)
 		p.inflight = 1
 		p.inflightBytes = len(frame.data)
 		p.inflightClass = frame.class
