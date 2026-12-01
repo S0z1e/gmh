@@ -364,7 +364,18 @@ func (s *Server) run() error {
 		s.commitGapLocked()
 	}
 	s.flushDeltaLocked()
-	s.flushHeldLocked()
+	// Push held replies into the writer before it closes. One attempt is not
+	// enough: the reserve may be full until the in-flight write returns.
+	deadline := time.Now().Add(outputWriteTimeout)
+	for len(s.heldOut) > 0 && time.Now().Before(deadline) {
+		s.flushHeldLocked()
+		if len(s.heldOut) == 0 {
+			break
+		}
+		s.writeMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		s.writeMu.Lock()
+	}
 	if s.heldTimer != nil {
 		s.heldTimer.Stop()
 		s.heldTimer = nil
@@ -2915,12 +2926,42 @@ func (s *Server) writeFrameLocked(v any) bool {
 		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
 		return false
 	}
-	if s.gap != nil && gapBefore(v) {
+	if s.gap != nil && (gapBefore(v) || s.responseFollowsGapLocked(v)) {
 		// The gap goes out on its own when the following frame is too large for
-		// both of them to share the reserve. The following frame stays next.
+		// both of them to share the reserve. A response goes first only when the
+		// reserve cannot hold both; otherwise the gap precedes it.
 		s.commitGapLocked()
 	}
 	return s.commitAndSendLocked(v)
+}
+
+// responseFollowsGapLocked reports whether this response should wait for the
+// pending gap. It waits when both fit, or when the response itself cannot go
+// out yet, so the gap stays ahead of it in the hold queue.
+func (s *Server) responseFollowsGapLocked(v any) bool {
+	resp, ok := v.(Response)
+	if !ok || s.gap == nil || s.output == nil || !s.output.usable() {
+		return false
+	}
+	if len(s.heldOut) > 0 || !s.output.canAdmit(s.responseSizeLocked(resp), true) {
+		return true
+	}
+	gapLine, err1 := encodeLine(gapEvent(*s.gap))
+	resp.Sequence = s.sequence + 2
+	replyLine, err2 := encodeLine(resp)
+	if err1 != nil || err2 != nil || len(gapLine) > maxOutputFrameBytes || len(replyLine) > maxOutputFrameBytes {
+		return true
+	}
+	return s.output.canAdmitTwo(len(gapLine), len(replyLine))
+}
+
+func (s *Server) responseSizeLocked(resp Response) int {
+	resp.Sequence = s.sequence + 1
+	line, err := encodeLine(resp)
+	if err != nil {
+		return maxOutputFrameBytes + 1
+	}
+	return len(line)
 }
 
 func isStreamingDelta(v any) bool {
@@ -2956,14 +2997,12 @@ func (s *Server) commitAndSendLocked(v any) bool {
 		return true
 	}
 	if len(s.heldOut) > 0 || !s.output.canAdmit(len(frame.data), frame.critical) {
-		s.holdFrameLocked(frame)
-		return true
+		return s.holdFrameLocked(frame)
 	}
 	if s.enqueueFrameLocked(frame) {
 		return true
 	}
-	s.holdFrameLocked(frame)
-	return true
+	return s.holdFrameLocked(frame)
 }
 
 // commitLocked assigns the sequence and, for an event, writes the durable
@@ -3000,8 +3039,17 @@ func (s *Server) commitLocked(v any) (wireFrame, bool) {
 	}
 	if isEvent {
 		s.retainReplayEvent(b[:len(b)-1])
+	} else if len(b) > maxOutputFrameBytes {
+		// A response larger than one frame can never be written. Say so with a
+		// small error instead of parking it at the head of the hold queue.
+		resp, _ := v.(Response)
+		short, err := encodeLine(Response{ID: resp.ID, Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
+		if err != nil || len(short) > maxOutputFrameBytes {
+			return wireFrame{}, false
+		}
+		b = short
 	}
-	return wireFrame{data: b, critical: critical}, true
+	return wireFrame{data: b, critical: critical, reply: !isEvent}, true
 }
 
 func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
@@ -3011,16 +3059,37 @@ func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
 	return s.output.enqueueNormal(frame.data)
 }
 
-func (s *Server) holdFrameLocked(frame wireFrame) {
+// holdFrameLocked queues a frame for a later stdout write. Event frames may
+// be dropped once the bound is reached, because the durable log still has
+// them. A response is never dropped to make room: replay cannot rebuild it.
+// The newest response is refused instead, which the caller reports as a
+// failed send.
+func (s *Server) holdFrameLocked(frame wireFrame) bool {
+	if len(frame.data) > maxOutputFrameBytes {
+		return false
+	}
 	const maxHeldFrames = 64
-	if len(s.heldOut) >= maxHeldFrames {
-		// The durable log already has the record. Drop the oldest stdout copy
-		// so a stuck frame cannot grow the backlog without a bound. The client
-		// reads the skipped record back with replay.
-		s.heldOut = s.heldOut[1:]
+	for len(s.heldOut) >= maxHeldFrames {
+		dropped := false
+		for i, old := range s.heldOut {
+			if old.reply {
+				continue
+			}
+			s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
+			dropped = true
+			break
+		}
+		if dropped {
+			continue
+		}
+		if frame.reply {
+			return false
+		}
+		return true
 	}
 	s.heldOut = append(s.heldOut, frame)
 	s.armHeldTimerLocked()
+	return true
 }
 
 func (s *Server) armHeldTimerLocked() {
@@ -3034,7 +3103,10 @@ func (s *Server) flushHeldAsync() {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.heldTimer = nil
-	if s.outputDone || (s.output != nil && !s.output.usable()) {
+	if s.outputDone {
+		return
+	}
+	if s.output != nil && !s.output.usable() {
 		s.heldOut = nil
 		return
 	}
@@ -3051,6 +3123,11 @@ func (s *Server) flushHeldLocked() {
 	}
 	for len(s.heldOut) > 0 {
 		frame := s.heldOut[0]
+		if len(frame.data) > maxOutputFrameBytes {
+			// Permanently unsized. Leaving it at the head stalls every later reply.
+			s.heldOut = append([]wireFrame(nil), s.heldOut[1:]...)
+			continue
+		}
 		if s.output != nil && !s.output.canAdmit(len(frame.data), frame.critical) {
 			return
 		}
@@ -3067,6 +3144,7 @@ func (s *Server) flushHeldLocked() {
 type wireFrame struct {
 	data     []byte
 	critical bool
+	reply    bool // a response, which replay cannot reconstruct
 }
 
 // gapBefore reports whether this frame is a boundary the client must not see

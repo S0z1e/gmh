@@ -233,6 +233,23 @@ func (p *protocolOutput) canAdmit(n int, critical bool) bool {
 	return p.usableLocked() && p.fitsLocked(n, class, 0)
 }
 
+// canAdmitTwo reports whether two critical frames can be accepted together.
+// The second check counts the slot and the bytes the first would take.
+func (p *protocolOutput) canAdmitTwo(a, b int) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.usableLocked() || !p.fitsLocked(a, outputCritical, 0) {
+		return false
+	}
+	p.accountLocked(a, outputCritical, 1)
+	ok := p.fitsLocked(b, outputCritical, 1)
+	p.accountLocked(a, outputCritical, -1)
+	return ok
+}
+
 func (p *protocolOutput) usableLocked() bool {
 	select {
 	case <-p.failed:
