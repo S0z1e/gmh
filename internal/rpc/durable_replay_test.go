@@ -1674,6 +1674,89 @@ func tailBytes(b []byte, n int) string {
 	return string(b[len(b)-n:])
 }
 
+func TestRefusedDeltaIsNotWrittenToTheReplayLog(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	chunk := bytes.Repeat([]byte("p"), 64<<10)
+	for s.output.canAdmit(2<<20, false) {
+		if !s.output.enqueueNormal(chunk) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("z", 2<<20)})
+	if s.gap == nil || s.gap.dropped == 0 {
+		t.Fatal("the refused delta was not counted as a gap")
+	}
+	for _, ev := range s.eventHistory {
+		if bytes.Contains(ev.data, []byte("zzzz")) {
+			t.Fatal("a delta stdout refused was still stored for replay")
+		}
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestDisconnectPolicyDoesNotDropSaturatedDeltas(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutputWithPolicy(w, func() { failed.Store(true) }, outputPolicyDisconnect)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(64, false) {
+		if !s.output.enqueueNormal([]byte("delta\n")) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("q", 40<<10)})
+	if !failed.Load() || s.output.usable() {
+		t.Fatal("disconnect policy dropped a saturated delta instead of failing the connection")
+	}
+	w.unblock()
+}
+
+func TestStepDiscardSurvivesAFullDeltaQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, false) {
+		if !s.output.enqueueNormal([]byte("delta\n")) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "step_discard", Text: "drop the partial reply"})
+	if s.output.usable() == false {
+		t.Fatal("step_discard failed the connection")
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(bytes.Join(w.frames(), nil), []byte(`"type":"step_discard"`)) {
+		t.Fatal("step_discard was dropped while deltas filled the ordinary budget")
+	}
+}
+
 func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	log, err := openReplayLog(s.app.Store.ID)
