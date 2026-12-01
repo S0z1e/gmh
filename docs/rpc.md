@@ -49,7 +49,7 @@ drop a partial reply. A frame inside `Write` still counts toward the 16 MiB
 until the write finishes. The
 reserve is admission capacity only: accepted frames still leave in
 `sequence` order, so a lifecycle event never overtakes an earlier frame.
-The ordinary budget is the other 960 frames and 8 MiB. Frames that still do not fit wait in a hold of at most another 16 MiB. Responses and `output_gap` are not dropped from that hold; a response that does not fit it fails the connection. Events already stored for replay may be dropped from the hold. If a response is still held when the process exits, the exit reports `rpc output drain timed out` instead of success. Responses, including a replay
+The ordinary budget is the other 960 frames and 8 MiB. Frames that still do not fit wait in a hold of at most another 16 MiB. Ordinary events already stored for replay may be dropped from that hold. A response, `output_gap`, or critical lifecycle frame is not dropped; if it does not fit, the connection fails. If one of those frames is still held when the process exits, the exit reports `rpc output drain timed out` instead of success. Responses, including a replay
 page and a replay error, use the same reserve, so a full delta queue
 cannot swallow the reply. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
 connection when a frame would exceed those bounds instead of dropping
