@@ -37,7 +37,9 @@ once the ordinary budget is half full. Once a coalesced delta no longer
 fits that budget, it is dropped instead of queued. `output_gap`
 (`count` is the omitted bytes) is sent before the next lifecycle or
 response frame of that turn, so it precedes `tool_end` and
-`agent_settled`. A dropped delta is not assigned a sequence and is not
+`agent_settled`. A response can be sent before a still-pending `output_gap`
+when the reserve cannot hold both; the gap then precedes the next lifecycle
+event. A dropped delta is not assigned a sequence and is not
 written to the durable log. Critical lifecycle events
 (`turn_started`, `tool_start`, `tool_end`, `approval_request`,
 `continuation_request`, `question_request`, `agent_settled`, and

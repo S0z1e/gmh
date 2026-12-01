@@ -1757,6 +1757,70 @@ func TestStepDiscardSurvivesAFullDeltaQueue(t *testing.T) {
 	}
 }
 
+func TestLifecycleEventsStayDurableAfterOutputFails(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.output.fail(errors.New("stdout closed"))
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "kept"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	var sawEnd, sawSettled bool
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(ev.data, &head) != nil {
+			continue
+		}
+		if head.Type == "tool_end" {
+			sawEnd = true
+		}
+		if head.Type == "agent_settled" {
+			sawSettled = true
+		}
+	}
+	if !sawEnd || !sawSettled {
+		t.Fatalf("failed stdout dropped durable lifecycle events: end=%t settled=%t", sawEnd, sawSettled)
+	}
+}
+
+func TestGapAdmittedAheadOfALargeSettledEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.gap = &outputGap{dropped: 10, turn: "t", connection: "live"}
+	s.writeEvent(Event{Type: "agent_settled", Text: strings.Repeat("s", 7<<20), Reason: "end_turn"})
+	var gapSeq, settledSeq uint64
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type     string `json:"type"`
+			Sequence uint64 `json:"sequence"`
+		}
+		if json.Unmarshal(ev.data, &head) != nil {
+			continue
+		}
+		if head.Type == "output_gap" {
+			gapSeq = head.Sequence
+		}
+		if head.Type == "agent_settled" {
+			settledSeq = head.Sequence
+		}
+	}
+	if gapSeq == 0 || settledSeq == 0 || gapSeq > settledSeq {
+		t.Fatalf("gap %d was not retained ahead of agent_settled %d", gapSeq, settledSeq)
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	log, err := openReplayLog(s.app.Store.ID)

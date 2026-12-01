@@ -233,27 +233,6 @@ func (p *protocolOutput) canAdmit(n int, critical bool) bool {
 	return p.usableLocked() && p.fitsLocked(n, class, 0)
 }
 
-// canAdmitTwo reports whether two frames of the same class can be accepted
-// together. The second check counts the slot and the bytes of the first.
-func (p *protocolOutput) canAdmitTwo(a, b int, critical bool) bool {
-	if p == nil {
-		return true
-	}
-	class := outputNormal
-	if critical {
-		class = outputCritical
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.usableLocked() || !p.fitsLocked(a, class, 0) {
-		return false
-	}
-	p.accountLocked(a, class, 1)
-	ok := p.fitsLocked(b, class, 1)
-	p.accountLocked(a, class, -1)
-	return ok
-}
-
 func (p *protocolOutput) usableLocked() bool {
 	select {
 	case <-p.failed:
@@ -293,8 +272,8 @@ func (p *protocolOutput) fitsLocked(n int, class outputClass, extra int) bool {
 
 // enqueueCritical queues a lifecycle frame or a response. It may use the
 // reserved slots and bytes. It returns false when the frame cannot be
-// accepted. The connection stays usable unless the output policy is
-// disconnect or the writer has already failed.
+// accepted. Refusing one does not fail the connection; the caller keeps the
+// durable record and retries stdout.
 func (p *protocolOutput) enqueueCritical(b []byte) bool {
 	return p.enqueue(b, outputCritical)
 }
@@ -311,7 +290,10 @@ func (p *protocolOutput) enqueue(b []byte, class outputClass) bool {
 	if !p.fitsLocked(len(frame.data), class, 0) {
 		policy := p.policy
 		p.mu.Unlock()
-		if policy == outputPolicyDisconnect {
+		// Only ordinary traffic fails the connection. A lifecycle frame or a
+		// response that does not fit is held and retried, including in
+		// disconnect mode, so a full reserve cannot drop a replay error.
+		if class == outputNormal && policy == outputPolicyDisconnect {
 			p.fail(errOutputBackpressure)
 		}
 		return false
@@ -328,7 +310,7 @@ func (p *protocolOutput) enqueue(b []byte, class outputClass) bool {
 		p.accountLocked(len(frame.data), class, -1)
 		policy := p.policy
 		p.mu.Unlock()
-		if policy == outputPolicyDisconnect {
+		if class == outputNormal && policy == outputPolicyDisconnect {
 			p.fail(errOutputBackpressure)
 		}
 		return false
