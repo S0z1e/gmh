@@ -3,26 +3,28 @@
 package session
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 )
 
 func resistWriterTermination(owner LockOwner, write func(LockOwner) error) {
-	// Stay stale until SIGTERM arrives. Refreshing earlier would let the
-	// initial check refuse the steal before the post-SIGTERM revalidation.
+	// Install the handler before the helper says it is ready. Refreshing
+	// earlier would let the initial check refuse the steal, and announcing
+	// ready first can let SIGTERM arrive with no handler.
 	term := make(chan os.Signal, 1)
 	signal.Notify(term, syscall.SIGTERM)
 	go func() {
 		<-term
 		signal.Stop(term)
-		for {
-			refreshed := newLockOwner()
-			refreshed.Started = owner.Started
-			refreshed.ProcessStarted = owner.ProcessStarted
-			_ = write(refreshed)
-			time.Sleep(20 * time.Millisecond)
+		refreshed := newLockOwner()
+		refreshed.Started = owner.Started
+		refreshed.ProcessStarted = owner.ProcessStarted
+		if err := write(refreshed); err != nil {
+			fmt.Println("refresh-failed")
+			return
 		}
+		fmt.Println("refreshed")
 	}()
 }

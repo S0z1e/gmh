@@ -28,11 +28,15 @@ func TestLinuxWriterIdentityIncludesBootID(t *testing.T) {
 	// A pre-boot-id record is only the start ticks. Both a tick match and a
 	// tick mismatch stay unproven while this PID exists, so neither is
 	// signalled or treated as a dead owner.
-	for _, recorded := range []string{ticks, "not-these-ticks"} {
+	for _, recorded := range []string{ticks, ticks + "1"} {
 		alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: recorded})
 		if err != nil || alive || proven {
 			t.Fatalf("legacy identity %q = alive %v proven %v err %v", recorded, alive, proven, err)
 		}
+	}
+	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: "not-these-ticks"})
+	if err != nil || alive || !proven {
+		t.Fatalf("malformed identity = alive %v proven %v err %v", alive, proven, err)
 	}
 	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: "other-boot:" + ticks})
 	if err != nil || alive || !proven {

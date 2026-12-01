@@ -126,7 +126,16 @@ func TestStealRefusesRecoveredHeartbeatBeforeKill(t *testing.T) {
 	if _, err := StealSession("shared", root, false); err == nil || !errors.Is(err, ErrSessionBusy) || !strings.Contains(err.Error(), "still active") {
 		t.Fatalf("recovered heartbeat steal = %v, want an active-owner refusal", err)
 	}
+	if !line.Scan() || line.Text() != "refreshed" {
+		t.Fatalf("resistant writer did not confirm its post-SIGTERM refresh: %q (%v)", line.Text(), line.Err())
+	}
 	if err := child.Process.Signal(unix.Signal(0)); err != nil {
 		t.Fatalf("recovered owner was killed: %v", err)
+	}
+	if _, err := stdin.Write([]byte("q")); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Wait(); err != nil {
+		t.Fatalf("resistant writer did not exit after the refusal: %v", err)
 	}
 }

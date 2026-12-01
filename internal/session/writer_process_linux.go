@@ -34,7 +34,15 @@ func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 }
 
 func linuxLegacyStartTicks(recorded string) bool {
-	return recorded != "" && !strings.Contains(recorded, ":")
+	if recorded == "" || strings.Contains(recorded, ":") {
+		return false
+	}
+	for _, c := range recorded {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func writerProcessIdentity(pid int) (string, error) {
