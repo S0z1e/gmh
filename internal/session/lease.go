@@ -14,6 +14,12 @@ import (
 	"minimalharness/internal/workspace"
 )
 
+// heartbeatFailureReport receives a visible warning when the writer cannot
+// refresh its lock heartbeat. Tests replace it; the default writes stderr.
+var heartbeatFailureReport = func(msg string) {
+	fmt.Fprintln(os.Stderr, msg)
+}
+
 // ErrSessionBusy reports a transcript already owned by another Store/process.
 var ErrSessionBusy = fmt.Errorf("session is already open for writing")
 
@@ -22,8 +28,16 @@ var ErrSessionBusy = fmt.Errorf("session is already open for writing")
 var errWriterExited = fmt.Errorf("writer process has exited")
 
 const (
-	lockHeartbeatInterval = 15 * time.Second
-	lockStaleTTL          = 90 * time.Second
+	lockStaleTTL            = 90 * time.Second
+	lockHeartbeatBackoffMax = 30 * time.Second
+	lockStealTermWait       = 2 * time.Second
+	lockStealKillWait       = 2 * time.Second
+	heartbeatFailureMessage = "harness: writer lock heartbeat failed; retrying. This session can look stalled and become eligible for steal."
+)
+
+var (
+	lockHeartbeatInterval   = 15 * time.Second
+	lockHeartbeatBackoffMin = time.Second
 )
 
 // LockOwner describes the process holding a session writer lock.
@@ -134,18 +148,7 @@ func startWriterHeartbeat(f *os.File) func() {
 	var once sync.Once
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(lockHeartbeatInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-ticker.C:
-				if err := writeLockOwner(f, owner); err != nil {
-					return
-				}
-			}
-		}
+		runWriterHeartbeat(stop, f, owner)
 	}()
 	return func() {
 		once.Do(func() {
@@ -153,6 +156,63 @@ func startWriterHeartbeat(f *os.File) func() {
 			<-done
 		})
 	}
+}
+
+// runWriterHeartbeat keeps refreshing until stop is closed. A write error is
+// retried with backoff instead of ending the goroutine: one failed refresh
+// must not make a live writer look stale after the TTL.
+func runWriterHeartbeat(stop <-chan struct{}, f *os.File, owner LockOwner) {
+	var (
+		reported   bool
+		failures   int
+		retrying   bool
+		backoff    = lockHeartbeatBackoffMin
+		wait       = lockHeartbeatInterval
+		refreshing = true
+	)
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-stop:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		err := writeLockOwnerFn(f, owner)
+		if err == nil {
+			failures = 0
+			retrying = false
+			backoff = lockHeartbeatBackoffMin
+			wait = lockHeartbeatInterval
+			refreshing = true
+			continue
+		}
+		failures++
+		if refreshing {
+			retrying = true
+			refreshing = false
+		}
+		if !reported {
+			reported = true
+			heartbeatFailureReport(heartbeatFailureMessage + ": " + err.Error())
+		}
+		if !retrying {
+			continue
+		}
+		wait = heartbeatBackoff(failures, backoff)
+		backoff = wait
+	}
+}
+
+func heartbeatBackoff(failures int, current time.Duration) time.Duration {
+	if failures <= 1 || current <= 0 {
+		return lockHeartbeatBackoffMin
+	}
+	next := current * 2
+	if next > lockHeartbeatBackoffMax || next <= 0 {
+		return lockHeartbeatBackoffMax
+	}
+	return next
 }
 
 // StealSession takes a session's writer lease and reopens it as one handoff.
@@ -314,21 +374,46 @@ func claimWriterLease(id string) (*os.File, error) {
 		if err := terminateWriterProcess(owner); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, errWriterExited) {
 			return nil, fmt.Errorf("session %q: %w (cannot terminate stalled owner pid=%d: %v)", id, ErrSessionBusy, owner.PID, err)
 		}
+		if lease, ok, err := waitForWriterLease(f, lockStealTermWait); err != nil {
+			return nil, err
+		} else if ok {
+			keep = true
+			return lease, nil
+		}
+		// A stopped process ignores SIGTERM. Escalate only after the verified
+		// identity is still the owner; the helper re-checks before SIGKILL.
+		if err := escalateWriterProcess(owner); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, errWriterExited) {
+			return nil, fmt.Errorf("session %q: %w (cannot terminate stalled owner pid=%d: %v)", id, ErrSessionBusy, owner.PID, err)
+		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	if lease, ok, err := waitForWriterLease(f, lockStealKillWait); err != nil {
+		return nil, err
+	} else if ok {
+		keep = true
+		return lease, nil
+	}
+	return nil, fmt.Errorf("session %q: %w (stalled owner pid=%d did not release lock in time)", id, ErrSessionBusy, owner.PID)
+}
+
+// waitForWriterLease polls until the OS lock is free or the deadline passes.
+// A non-busy error is returned immediately. On success the lease is recorded
+// as owned by this process.
+func waitForWriterLease(f *os.File, timeout time.Duration) (*os.File, bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
 		if err := tryLockWriter(f); err == nil {
 			if err := keepWriterLease(f); err != nil {
-				return nil, err
+				return nil, false, err
 			}
-			keep = true
-			return f, nil
+			return f, true, nil
 		} else if !errors.Is(err, ErrSessionBusy) {
-			return nil, err
+			return nil, false, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, false, nil
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return nil, fmt.Errorf("session %q: %w (stalled owner pid=%d did not release lock in time)", id, ErrSessionBusy, owner.PID)
 }
 
 func keepWriterLease(f *os.File) error {
@@ -350,13 +435,17 @@ func newLockOwner() LockOwner {
 	host, _ := os.Hostname()
 	pid := os.Getpid()
 	return LockOwner{
-		PID: pid, Host: host, Started: time.Now().UTC().Format(time.RFC3339),
+		PID: pid, Host: host, Started: time.Now().UTC().Format(time.RFC3339Nano),
 		ProcessStarted: writerProcessIdentityOrEmpty(pid),
 	}
 }
 
+// writeLockOwnerFn is the heartbeat's write. Tests replace it to inject
+// one failure without stopping later refreshes.
+var writeLockOwnerFn = writeLockOwner
+
 func writeLockOwner(f *os.File, owner LockOwner) error {
-	owner.Heartbeat = time.Now().UTC().Format(time.RFC3339)
+	owner.Heartbeat = time.Now().UTC().Format(time.RFC3339Nano)
 	data, err := json.Marshal(owner)
 	if err != nil {
 		return err
@@ -396,7 +485,7 @@ func parseLockOwner(f *os.File) (LockOwner, bool) {
 }
 
 func lockOwnerStale(owner LockOwner, now time.Time) bool {
-	t, err := time.Parse(time.RFC3339, owner.Heartbeat)
+	t, err := time.Parse(time.RFC3339Nano, owner.Heartbeat)
 	if err != nil {
 		return false
 	}
@@ -409,7 +498,11 @@ func formatLockOwner(f *os.File) string {
 		return readLockOwner(f)
 	}
 	status := "dead"
-	if processAlive(owner.PID) {
+	alive, unknown := processAliveStatus(owner.PID)
+	switch {
+	case unknown:
+		status = "unknown"
+	case alive:
 		status = "alive"
 		if lockOwnerStale(owner, time.Now()) {
 			status = "stalled"

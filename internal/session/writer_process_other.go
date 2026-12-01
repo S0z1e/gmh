@@ -14,3 +14,7 @@ func writerOwnership(LockOwner) (alive, proven bool, err error) {
 func terminateWriterProcess(LockOwner) error {
 	return fmt.Errorf("terminating an active session writer is unsupported on this platform")
 }
+
+func escalateWriterProcess(LockOwner) error {
+	return fmt.Errorf("terminating an active session writer is unsupported on this platform")
+}

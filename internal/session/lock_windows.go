@@ -54,14 +54,28 @@ const metadataReadFlags = 0
 const lockOwnerReadOffset = 1
 
 func processAlive(pid int) bool {
+	alive, _ := processAliveStatus(pid)
+	return alive
+}
+
+// processAliveStatus distinguishes a dead PID from a query that was refused.
+// ERROR_INVALID_PARAMETER means the PID does not exist. Access denied and
+// every other OpenProcess or wait error are unknown, not dead.
+func processAliveStatus(pid int) (alive, unknown bool) {
 	if pid <= 0 {
-		return false
+		return false, false
 	}
-	h, err := openWriterProcess(pid, windowsProcessSynchronize)
+	h, err := openWriterProcessFn(pid, windowsProcessSynchronize)
 	if err != nil {
-		return false
+		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
+			return false, false
+		}
+		return false, true
 	}
 	defer syscall.CloseHandle(h)
 	event, err := syscall.WaitForSingleObject(h, 0)
-	return err == nil && event != syscall.WAIT_OBJECT_0
+	if err != nil {
+		return false, true
+	}
+	return event != syscall.WAIT_OBJECT_0, false
 }
