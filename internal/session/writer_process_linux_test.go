@@ -25,14 +25,17 @@ func TestLinuxWriterIdentityIncludesBootID(t *testing.T) {
 	if err != nil || !alive || !proven {
 		t.Fatalf("self ownership = alive %v proven %v err %v", alive, proven, err)
 	}
-	// A pre-boot-id record is only the start ticks. Matching ticks identify
-	// the upgrade case, but the owner stays unproven so it is not signalled.
-	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: ticks})
-	if err != nil || alive || proven {
-		t.Fatalf("legacy identity = alive %v proven %v err %v", alive, proven, err)
+	// A pre-boot-id record is only the start ticks. Both a tick match and a
+	// tick mismatch stay unproven while this PID exists, so neither is
+	// signalled or treated as a dead owner.
+	for _, recorded := range []string{ticks, "not-these-ticks"} {
+		alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: recorded})
+		if err != nil || alive || proven {
+			t.Fatalf("legacy identity %q = alive %v proven %v err %v", recorded, alive, proven, err)
+		}
 	}
-	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: "not-these-ticks"})
+	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: "other-boot:" + ticks})
 	if err != nil || alive || !proven {
-		t.Fatalf("mismatched identity = alive %v proven %v err %v", alive, proven, err)
+		t.Fatalf("boot-id mismatch = alive %v proven %v err %v", alive, proven, err)
 	}
 }
