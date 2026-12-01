@@ -29,10 +29,12 @@ func TestProtocolOutputBackpressureDisconnectsAndBoundsQueue(t *testing.T) {
 	w := newBlockedProtocolWriter()
 	var calls atomic.Int32
 	p := newProtocolOutputWithPolicy(w, func() { calls.Add(1) }, outputPolicyDisconnect)
-	p.enqueue([]byte("first\n"), false)
+	if !p.enqueue([]byte("first\n"), outputNormal) {
+		t.Fatal("first frame was refused")
+	}
 	<-w.started
-	for i := 0; i < maxOutputFrames+10; i++ {
-		p.enqueue([]byte("frame\n"), false)
+	for i := 0; i < maxOutputFrames-maxCriticalFrames+10; i++ {
+		p.enqueue([]byte("frame\n"), outputNormal)
 	}
 	if err := p.finish(); !errors.Is(err, errOutputBackpressure) {
 		t.Fatalf("backpressure was ignored: %v", err)
@@ -53,7 +55,9 @@ func TestProtocolOutputDeadlineInterruptsWrite(t *testing.T) {
 	w := newBlockedProtocolWriter()
 	p := newProtocolOutput(w, nil)
 	p.timeout = 30 * time.Millisecond
-	p.enqueue([]byte("blocked\n"), false)
+	if !p.enqueue([]byte("blocked\n"), outputNormal) {
+		t.Fatal("blocked frame was refused")
+	}
 	<-w.started
 	start := time.Now()
 	if err := p.finish(); !errors.Is(err, errOutputBackpressure) {
@@ -74,7 +78,9 @@ type shortProtocolWriter struct{}
 func (shortProtocolWriter) Write(b []byte) (int, error) { return len(b) - 1, nil }
 func TestProtocolOutputRejectsShortWrites(t *testing.T) {
 	p := newProtocolOutput(shortProtocolWriter{}, nil)
-	p.enqueue([]byte("frame\n"), false)
+	if !p.enqueue([]byte("frame\n"), outputNormal) {
+		t.Fatal("frame was refused")
+	}
 	if err := p.finish(); !errors.Is(err, io.ErrShortWrite) {
 		t.Fatalf("short write accepted: %v", err)
 	}
@@ -87,6 +93,7 @@ type slowCaptureWriter struct {
 	mu      sync.Mutex
 	started chan struct{}
 	hold    chan struct{}
+	delay   time.Duration
 	start   sync.Once
 	got     [][]byte
 }
@@ -101,12 +108,24 @@ func (w *slowCaptureWriter) Write(p []byte) (int, error) {
 	w.start.Do(func() { close(w.started) })
 	w.mu.Lock()
 	hold := w.hold
+	delay := w.delay
 	w.mu.Unlock()
 	<-hold
+	if delay > 0 {
+		time.Sleep(delay)
+	}
 	w.mu.Lock()
 	w.got = append(w.got, append([]byte(nil), p...))
 	w.mu.Unlock()
 	return len(p), nil
+}
+
+// drip makes each write take d once the writer is released. The queue stays
+// under pressure without a write ever blocking long enough to time out.
+func (w *slowCaptureWriter) drip(d time.Duration) {
+	w.mu.Lock()
+	w.delay = d
+	w.mu.Unlock()
 }
 
 // pause blocks the next Write until unblock. Frames already in the output
@@ -148,9 +167,10 @@ func TestSlowClientDropsDeltasAndKeepsCriticalEvents(t *testing.T) {
 		t.Fatal("first frame was refused")
 	}
 	<-w.started
-	// Fill the ordinary lane. Further deltas must be refused without taking
+	// Fill the ordinary budget. Further deltas must be refused without taking
 	// the critical reserve or failing the connection.
-	for range maxOutputFrames {
+	ordinary := maxOutputFrames - maxCriticalFrames - 1
+	for range ordinary {
 		if !p.enqueueNormal([]byte("delta\n")) {
 			t.Fatal("ordinary queue rejected a frame before it was full")
 		}
@@ -171,5 +191,39 @@ func TestSlowClientDropsDeltasAndKeepsCriticalEvents(t *testing.T) {
 	joined := bytes.Join(w.frames(), nil)
 	if !bytes.Contains(joined, []byte("tool_end")) || !bytes.Contains(joined, []byte("agent_settled")) {
 		t.Fatalf("critical events did not arrive: %s", joined)
+	}
+	// Accepted frames leave in admission order. A later critical frame must
+	// not overtake the ordinary frames already queued ahead of it.
+	if bytes.Index(joined, []byte("delta")) > bytes.Index(joined, []byte("tool_end")) {
+		t.Fatal("a critical frame overtook an earlier ordinary frame")
+	}
+}
+
+func TestCriticalReserveSurvivesFullOrdinaryBytes(t *testing.T) {
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Int32
+	p := newProtocolOutput(w, func() { failed.Add(1) })
+	chunk := bytes.Repeat([]byte("d"), 64<<10)
+	for p.pressure() < 1 {
+		if !p.enqueueNormal(chunk) {
+			break
+		}
+	}
+	if p.pressure() < 1 {
+		t.Fatalf("ordinary budget never filled: %v", p.pressure())
+	}
+	if p.enqueueNormal(chunk) {
+		t.Fatal("ordinary frame accepted after the ordinary budget was full")
+	}
+	if !p.enqueueCritical([]byte("{\"type\":\"tool_end\"}\n")) {
+		t.Fatal("tool_end was refused while critical reserve remained")
+	}
+	if !p.usable() || failed.Load() != 0 {
+		t.Fatal("refusing an ordinary frame failed the connection")
+	}
+	w.unblock()
+	if err := p.finish(); err != nil {
+		t.Fatal(err)
 	}
 }

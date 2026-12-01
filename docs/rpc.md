@@ -33,16 +33,21 @@ to cancel the turn instead. That wait is a separate five-second grace
 once). The write timeout and the grace add only when cancellation is
 enabled. While the client stays connected, a slow reader does not detach
 and does not cancel the turn. `text_delta` and `thinking_delta` coalesce
-once the ordinary queue is half full. Past about 85%, or once the shared
-16 MiB is full, a merged delta that still does not fit is dropped. The
-next frame that fits is preceded by `output_gap` (`count` is the omitted
-bytes); if nothing more is sent, the marker is written when the process
-finishes. Critical lifecycle events
+once the ordinary budget is half full. Once a coalesced delta no longer
+fits that budget, it is dropped instead of queued. `output_gap`
+(`count` is the omitted bytes) is sent before the next lifecycle or
+response frame of that turn, so it precedes `tool_end` and
+`agent_settled`. A dropped delta is not assigned a sequence and is not
+written to the durable log. Critical lifecycle events
 (`turn_started`, `tool_start`, `tool_end`, `approval_request`,
 `continuation_request`, `question_request`, `agent_settled`, and
-`output_gap`) use a reserved queue of 64 frames, so a burst of deltas
-cannot block them. The ordinary queue still holds 1,024 frames and 16 MiB
-in total. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
+`output_gap`) reserve 64 frames and 8 MiB of the 16 MiB total, so a full
+ordinary budget cannot take the bytes a lifecycle frame needs. The
+reserve is admission capacity only: accepted frames still leave in
+`sequence` order, so a lifecycle event never overtakes an earlier frame.
+The ordinary budget is the other 960 frames and 8 MiB. Responses, including a replay
+page and a replay error, use the same reserve, so a full delta queue
+cannot swallow the reply. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
 connection when a frame would exceed those bounds instead of dropping
 deltas. A replay page is sent only when the encoded page fits the
 remaining output budget; otherwise the request returns an error and the
