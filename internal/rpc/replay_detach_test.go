@@ -106,6 +106,7 @@ func TestRPCReplayPagesByBytesWithoutLosingEvents(t *testing.T) {
 
 func TestRPCOutputDisconnectAllowsActiveTurnToFinishInGraceWindow(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "5")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -160,6 +161,7 @@ func TestRPCOutputDisconnectAllowsActiveTurnToFinishInGraceWindow(t *testing.T) 
 
 func TestOutputTimeoutPlusDetachGraceLetsTurnFinish(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "5")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	inR, inW := io.Pipe()
 	out := newBlockingWriter()
