@@ -25,10 +25,14 @@ func TestLinuxWriterIdentityIncludesBootID(t *testing.T) {
 	if err != nil || !alive || !proven {
 		t.Fatalf("self ownership = alive %v proven %v err %v", alive, proven, err)
 	}
-	// A pre-boot-id record is only the start ticks. It must not prove the
-	// current task, or a reboot could match a recycled start time.
+	// A pre-boot-id record is only the start ticks. Matching ticks identify
+	// the upgrade case, but the owner stays unproven so it is not signalled.
 	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: ticks})
-	if err != nil || alive || !proven {
+	if err != nil || alive || proven {
 		t.Fatalf("legacy identity = alive %v proven %v err %v", alive, proven, err)
+	}
+	alive, proven, err = writerOwnership(LockOwner{PID: os.Getpid(), ProcessStarted: "not-these-ticks"})
+	if err != nil || alive || !proven {
+		t.Fatalf("mismatched identity = alive %v proven %v err %v", alive, proven, err)
 	}
 }

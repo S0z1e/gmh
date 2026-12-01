@@ -69,7 +69,7 @@ func (a *Approver) ConfirmSteal(ctx context.Context, id string) (bool, error) {
 
 // StealPrompt is the confirmation shown before a live owner may be signalled.
 func StealPrompt(id string) string {
-	return fmt.Sprintf("Steal session %s? This tries to end a stalled owner when its process identity is proven (SIGTERM, then SIGKILL), and refuses when it is not. The steal can fail if the lock is not released.", id)
+	return fmt.Sprintf("Steal session %s? This tries to end a stalled owner when its process identity is proven, and refuses when it is not. On Unix that is SIGTERM and then SIGKILL. The steal can fail if the lock is not released.", id)
 }
 
 // ConfirmContinuation is the TUI's doom-loop prompt, reusing the
