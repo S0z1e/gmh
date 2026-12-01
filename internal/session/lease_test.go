@@ -174,16 +174,17 @@ func TestWriterLeaseProcessHelper(t *testing.T) {
 		}
 		resistOwner = owner
 	}
-	fmt.Println("ready")
-	if mode == "stall" || mode == "resist" {
-		fmt.Println(resistOwner.ProcessStarted)
-	}
 	if mode == "resist" {
 		// Survive SIGTERM and prove the heartbeat is fresh again before the
-		// stealer may escalate. SIGKILL still ends the helper.
+		// stealer may escalate. The handler is installed before ready.
+		// SIGKILL still ends the helper.
 		resistWriterTermination(resistOwner, func(next LockOwner) error {
 			return writeLockOwner(s.writer, next)
 		})
+	}
+	fmt.Println("ready")
+	if mode == "stall" || mode == "resist" {
+		fmt.Println(resistOwner.ProcessStarted)
 	}
 	// Parent kills this process to prove the OS releases the lease after a crash.
 	var b [1]byte
