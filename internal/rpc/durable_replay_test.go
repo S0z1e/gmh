@@ -1900,6 +1900,7 @@ func TestHoldKeepsTheGapWhenALifecycleFrameNeedsRoom(t *testing.T) {
 	s.done = make(chan struct{})
 	s.writeMu.Lock()
 	s.heldOut = []wireFrame{{data: bytes.Repeat([]byte("e"), maxHeldBytes-8), critical: true}}
+	s.heldBytes = maxHeldBytes - 8
 	if !s.holdFrameLocked(wireFrame{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true}) {
 		s.writeMu.Unlock()
 		t.Fatal("gap was not held")
@@ -1937,6 +1938,7 @@ func TestFullHoldFailsTheConnectionInsteadOfDroppingAReply(t *testing.T) {
 		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
 		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
 	}
+	s.heldBytes = maxHeldBytes
 	s.writeMu.Unlock()
 	s.respond(Request{ID: "quit"}, map[string]any{"ok": true}, nil)
 	if s.output.usable() || !failed.Load() {
@@ -1974,6 +1976,109 @@ func TestShutdownReportsAHeldReply(t *testing.T) {
 	w.unblock()
 	s.output.timeout = 30 * time.Millisecond
 	_ = s.output.finish()
+}
+
+func TestDrainReportsHeldLifecycleEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true},
+		{data: []byte("{\"type\":\"tool_end\"}\n"), critical: true},
+	}
+	s.heldBytes = len(s.heldOut[0].data) + len(s.heldOut[1].data)
+	old := outputDrainTimeout
+	outputDrainTimeout = 30 * time.Millisecond
+	err := s.drainHeldLocked()
+	outputDrainTimeout = old
+	s.writeMu.Unlock()
+	if !errors.Is(err, errOutputBackpressure) {
+		t.Fatalf("held lifecycle frames were not reported: %v", err)
+	}
+	w.unblock()
+	s.output.timeout = 30 * time.Millisecond
+	_ = s.output.finish()
+}
+
+func TestGapIsNotRecordedTwiceWhenStdoutRefusesIt(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	half := maxHeldBytes / 2
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	s.gap = &outputGap{dropped: 3, connection: "live"}
+	s.writeMu.Unlock()
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	gaps := 0
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(ev.data, &head) == nil && head.Type == "output_gap" {
+			gaps++
+		}
+	}
+	if gaps != 1 {
+		t.Fatalf("one dropped run was recorded %d times", gaps)
+	}
+	if !failed.Load() {
+		t.Fatal("refusing the gap left the connection up")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestHoldCompactsWithoutRescanningEveryEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	n := maxHeldBytes / 128
+	frames := make([]wireFrame, n)
+	for i := range frames {
+		frames[i] = wireFrame{data: bytes.Repeat([]byte("e"), 128), critical: true}
+	}
+	s.writeMu.Lock()
+	s.heldOut = frames
+	s.heldBytes = n * 128
+	start := time.Now()
+	ok := s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("r"), 1<<20), reply: true, critical: true})
+	elapsed := time.Since(start)
+	s.writeMu.Unlock()
+	if !ok {
+		t.Fatal("reply did not fit after one compaction")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("compaction took %s", elapsed)
+	}
 }
 
 func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {

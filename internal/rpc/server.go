@@ -189,6 +189,7 @@ type Server struct {
 	// log. A full queue or a dead connection does not drop the record. Guarded
 	// by writeMu.
 	heldOut    []wireFrame
+	heldBytes  int
 	heldTimer  *time.Timer
 	outputDone bool // shutdown has finished the stdout catch-up; do not rearm
 	// detachCancels is read without the server lock. The default keeps a
@@ -356,9 +357,10 @@ func (s *Server) run() error {
 	s.emitPendingAppNotices()
 	go s.readLoop()
 	s.agentLoop()
-	// The turn has settled. Deliver the gap marker for any deltas dropped
-	// while the client was behind, before stdout is closed. Replay reads may
-	// still be formatting a page; they share writeMu with this flush.
+	// Replays already accepted must queue their reply before the final drain.
+	// A replay that finishes after outputDone cannot arm the hold timer, so its
+	// response would be held and then discarded.
+	s.finishReplays()
 	s.writeMu.Lock()
 	if s.gap != nil {
 		s.commitGapLocked()
@@ -371,7 +373,6 @@ func (s *Server) run() error {
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
 	}
-	s.finishReplays()
 	closeErr := s.app.Close()
 	outputErr := s.output.finish()
 	s.mu.Lock()
@@ -2961,10 +2962,15 @@ func (s *Server) commitGapLocked() {
 		return
 	}
 	g := *s.gap
-	s.gap = nil
-	if !s.commitAndSendLocked(gapEvent(g)) {
-		s.gap = &g
+	frame, ok := s.commitLocked(gapEvent(g))
+	if !ok {
+		// Nothing was recorded. Leave the pending gap for the next attempt.
+		return
 	}
+	// The marker is in the durable log. Do not restore it if stdout then
+	// refuses the frame: the next lifecycle event would record it again.
+	s.gap = nil
+	s.sendCommittedLocked(frame)
 }
 
 func (s *Server) commitAndSendLocked(v any) bool {
@@ -2972,6 +2978,10 @@ func (s *Server) commitAndSendLocked(v any) bool {
 	if !ok {
 		return false
 	}
+	return s.sendCommittedLocked(frame)
+}
+
+func (s *Server) sendCommittedLocked(frame wireFrame) bool {
 	if s.output == nil {
 		_, _ = s.out.Write(frame.data)
 		return true
@@ -3061,32 +3071,54 @@ func (s *Server) holdFrameLocked(frame wireFrame) bool {
 	if len(frame.data) > maxOutputFrameBytes || len(frame.data) > maxHeldBytes {
 		return false
 	}
-	for s.heldBytesLocked()+len(frame.data) > maxHeldBytes {
-		if !s.evictHeldEventLocked() {
-			if frame.reply || frame.gap {
-				return false
-			}
-			return true
+	if s.heldBytes+len(frame.data) > maxHeldBytes {
+		s.compactHeldLocked(len(frame.data))
+	}
+	if s.heldBytes+len(frame.data) > maxHeldBytes {
+		if frame.reply || frame.gap {
+			return false
 		}
+		return true
 	}
 	s.heldOut = append(s.heldOut, frame)
+	s.heldBytes += len(frame.data)
 	s.armHeldTimerLocked()
 	return true
 }
 
-func (s *Server) heldBytesLocked() int {
-	n := 0
-	for _, frame := range s.heldOut {
-		n += len(frame.data)
+// compactHeldLocked drops replayable events, oldest first, in one pass so a
+// full hold does not rescan and shift the slice once per event.
+func (s *Server) compactHeldLocked(need int) {
+	drop := s.heldBytes + need - maxHeldBytes
+	if drop <= 0 {
+		return
 	}
-	return n
+	kept := make([]wireFrame, 0, len(s.heldOut))
+	n := 0
+	for _, old := range s.heldOut {
+		if drop > 0 && !old.reply && !old.gap {
+			drop -= len(old.data)
+			continue
+		}
+		kept = append(kept, old)
+		n += len(old.data)
+	}
+	s.heldOut = kept
+	s.heldBytes = n
 }
 
 func (s *Server) drainHeldLocked() error {
+	// Replies are not the only frames the client still needs. A gap and the
+	// lifecycle events behind it are in this queue too, so keep going until the
+	// queue is empty or the deadline passes.
 	deadline := time.Now().Add(outputDrainTimeout)
-	for s.heldRepliesLocked() && time.Now().Before(deadline) {
+	for len(s.heldOut) > 0 && time.Now().Before(deadline) {
+		before := len(s.heldOut)
 		s.flushHeldLocked()
-		if !s.heldRepliesLocked() {
+		if len(s.heldOut) == 0 {
+			break
+		}
+		if len(s.heldOut) == before && s.output != nil && !s.output.usable() {
 			break
 		}
 		s.writeMu.Unlock()
@@ -3097,7 +3129,7 @@ func (s *Server) drainHeldLocked() error {
 		s.heldTimer.Stop()
 		s.heldTimer = nil
 	}
-	if s.heldRepliesLocked() {
+	if s.protectedHeldLocked() {
 		return fmt.Errorf("rpc output drain timed out: %w", errOutputBackpressure)
 	}
 	return nil
@@ -3108,23 +3140,14 @@ func (s *Server) drainHeldLocked() error {
 var outputDrainTimeout = outputWriteTimeout
 
 func (s *Server) heldRepliesLocked() bool {
-	for _, frame := range s.heldOut {
-		if frame.reply {
-			return true
-		}
-	}
-	return false
+	return s.protectedHeldLocked()
 }
 
-// evictHeldEventLocked drops one replayable event. Responses and output_gap
-// stay, so a later tool_end cannot erase the marker the client still needs.
-func (s *Server) evictHeldEventLocked() bool {
-	for i, old := range s.heldOut {
-		if old.reply || old.gap {
-			continue
+func (s *Server) protectedHeldLocked() bool {
+	for _, frame := range s.heldOut {
+		if frame.reply || frame.gap || frame.critical {
+			return true
 		}
-		s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
-		return true
 	}
 	return false
 }
@@ -3152,6 +3175,7 @@ func (s *Server) flushHeldAsync() {
 	}
 	if s.output != nil && !s.output.usable() {
 		s.heldOut = nil
+		s.heldBytes = 0
 		return
 	}
 	s.flushHeldLocked()
@@ -3163,13 +3187,13 @@ func (s *Server) flushHeldAsync() {
 func (s *Server) flushHeldLocked() {
 	if s.output != nil && !s.output.usable() {
 		s.heldOut = nil
+		s.heldBytes = 0
 		return
 	}
 	for len(s.heldOut) > 0 {
 		frame := s.heldOut[0]
 		if len(frame.data) > maxOutputFrameBytes {
-			// Permanently unsized. Leaving it at the head stalls every later reply.
-			s.heldOut = append([]wireFrame(nil), s.heldOut[1:]...)
+			s.dropHeldLocked(0)
 			continue
 		}
 		if s.output != nil && !s.output.canAdmit(len(frame.data), frame.critical) {
@@ -3181,8 +3205,19 @@ func (s *Server) flushHeldLocked() {
 		if s.output == nil {
 			_, _ = s.out.Write(frame.data)
 		}
-		s.heldOut = append([]wireFrame(nil), s.heldOut[1:]...)
+		s.dropHeldLocked(0)
 	}
+}
+
+func (s *Server) dropHeldLocked(i int) {
+	if i < 0 || i >= len(s.heldOut) {
+		return
+	}
+	s.heldBytes -= len(s.heldOut[i].data)
+	if s.heldBytes < 0 {
+		s.heldBytes = 0
+	}
+	s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
 }
 
 type wireFrame struct {

@@ -243,9 +243,9 @@ echoed in the response):
 - `command` `{"name":"plan","message":""}` → `{"ok":true,"output":"..."}`. Runs a plugin command by name (`message` is the raw args string, the text after `/name`); same as typing `/name` in the REPL. A `/name ...` prompt line behaves the same way.
 - `quit` → `{"ok":true}`, then the process exits 0. It waits for the
   current turn; send `abort` first to quit at once. Closing stdin
-  shuts down the same way (orderly). If a response is still waiting behind
-  a full stdout queue when the process exits, the process reports
-  `rpc output drain timed out` instead of a clean success.
+  shuts down the same way (orderly). If a response, `output_gap`, or lifecycle
+  frame is still waiting behind a full stdout queue when the process exits,
+  the process reports `rpc output drain timed out` instead of a clean success.
 
 Events (stdout):
 - `turn_started` `{"text":"<first 200 runes of the task>"}`.
