@@ -114,6 +114,83 @@ func TestHeartbeatRetriesOneWriteFailure(t *testing.T) {
 	}
 }
 
+func TestHeartbeatReportsEachOutage(t *testing.T) {
+	origWait := lockHeartbeatInterval
+	origBackoff := lockHeartbeatBackoffMin
+	lockHeartbeatInterval = 20 * time.Millisecond
+	lockHeartbeatBackoffMin = 20 * time.Millisecond
+	t.Cleanup(func() {
+		lockHeartbeatInterval = origWait
+		lockHeartbeatBackoffMin = origBackoff
+	})
+
+	dir := t.TempDir()
+	f, err := os.OpenFile(dir+"/writer.lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	owner := LockOwner{PID: os.Getpid(), Host: "local", Started: time.Now().UTC().Format(time.RFC3339)}
+
+	var (
+		mu      sync.Mutex
+		reports []string
+		calls   int
+	)
+	origWrite := writeLockOwnerFn
+	origReport := heartbeatFailureReport
+	t.Cleanup(func() {
+		writeLockOwnerFn = origWrite
+		heartbeatFailureReport = origReport
+	})
+	// Fail, recover, then fail again and stay failed. Each outage is visible.
+	failing := map[int]bool{1: true, 3: true, 4: true}
+	writeLockOwnerFn = func(file *os.File, next LockOwner) error {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		if failing[n] {
+			return errors.New("injected write failure")
+		}
+		return origWrite(file, next)
+	}
+	heartbeatFailureReport = func(msg string) {
+		mu.Lock()
+		reports = append(reports, msg)
+		mu.Unlock()
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runWriterHeartbeat(stop, f, owner)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		n, got := calls, len(reports)
+		mu.Unlock()
+		if n >= 4 && got >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(stop)
+			<-done
+			t.Fatalf("calls=%d reports=%d", n, got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(stop)
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reports) != 2 {
+		t.Fatalf("recovered outage was not reported again: %v", reports)
+	}
+}
+
 func TestHeartbeatBackoffGrowsThenCaps(t *testing.T) {
 	if got := heartbeatBackoff(1, 0); got != lockHeartbeatBackoffMin {
 		t.Fatalf("first backoff = %s", got)

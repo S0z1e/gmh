@@ -30,14 +30,14 @@ var errWriterExited = fmt.Errorf("writer process has exited")
 const (
 	lockStaleTTL            = 90 * time.Second
 	lockHeartbeatBackoffMax = 30 * time.Second
-	lockStealTermWait       = 2 * time.Second
-	lockStealKillWait       = 2 * time.Second
 	heartbeatFailureMessage = "harness: writer lock heartbeat failed; retrying. This session can look stalled and become eligible for steal."
 )
 
 var (
 	lockHeartbeatInterval   = 15 * time.Second
 	lockHeartbeatBackoffMin = time.Second
+	lockStealTermWait       = 2 * time.Second
+	lockStealKillWait       = 2 * time.Second
 )
 
 // LockOwner describes the process holding a session writer lock.
@@ -181,6 +181,7 @@ func runWriterHeartbeat(stop <-chan struct{}, f *os.File, owner LockOwner) {
 		err := writeLockOwnerFn(f, owner)
 		if err == nil {
 			failures = 0
+			reported = false
 			retrying = false
 			backoff = lockHeartbeatBackoffMin
 			wait = lockHeartbeatInterval
@@ -380,9 +381,25 @@ func claimWriterLease(id string) (*os.File, error) {
 			keep = true
 			return lease, nil
 		}
-		// A stopped process ignores SIGTERM. Escalate only after the verified
-		// identity is still the owner; the helper re-checks before SIGKILL.
-		if err := escalateWriterProcess(owner); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, errWriterExited) {
+		// A stopped process ignores SIGTERM. Re-read the lease before SIGKILL:
+		// the owner may have caught SIGTERM and refreshed a still-stale heartbeat.
+		if err := tryLockWriter(f); err == nil {
+			if err := keepWriterLease(f); err != nil {
+				return nil, err
+			}
+			keep = true
+			return f, nil
+		} else if !errors.Is(err, ErrSessionBusy) {
+			return nil, err
+		}
+		latest, ok := parseLockOwner(f)
+		if !ok || latest.PID != owner.PID || latest.Host != owner.Host || latest.ProcessStarted != owner.ProcessStarted || latest.Started != owner.Started {
+			return nil, fmt.Errorf("session %q: %w (lock owner or heartbeat changed)", id, ErrSessionBusy)
+		}
+		if !lockOwnerStale(latest, time.Now()) {
+			return nil, fmt.Errorf("session %q: %w (owner pid=%d is still active; refusing to steal)", id, ErrSessionBusy, owner.PID)
+		}
+		if err := escalateWriterProcess(latest); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, errWriterExited) {
 			return nil, fmt.Errorf("session %q: %w (cannot terminate stalled owner pid=%d: %v)", id, ErrSessionBusy, owner.PID, err)
 		}
 	}
