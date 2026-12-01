@@ -32,6 +32,14 @@ func TestDecodeRequestErrors(t *testing.T) {
 	}
 }
 
+func TestDecodeRequestRejectsAnIDThatExpandsPastTheFrame(t *testing.T) {
+	id := strings.Repeat("<", 2<<20)
+	line := `{"id":"` + id + `","type":"get_state"}`
+	if _, err := decodeRequest(line); err == nil {
+		t.Fatal("request id that expands past one output frame was accepted")
+	}
+}
+
 func TestParseToolArgs(t *testing.T) {
 	for _, input := range []string{`{"path":"x"} garbage`, `{} {}`} {
 		if got := parseToolArgs(input); got != input {
