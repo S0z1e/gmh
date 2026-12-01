@@ -53,9 +53,23 @@ const metadataReadFlags = syscall.O_NONBLOCK
 const lockOwnerReadOffset = 0
 
 func processAlive(pid int) bool {
+	alive, _ := processAliveStatus(pid)
+	return alive
+}
+
+// processAliveStatus reports liveness. unknown is true when the query itself
+// failed for a reason other than the process being gone, so diagnostics must
+// not call a live owner dead.
+func processAliveStatus(pid int) (alive, unknown bool) {
 	if pid <= 0 {
-		return false
+		return false, false
 	}
 	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	if err == nil || errors.Is(err, syscall.EPERM) {
+		return true, false
+	}
+	if errors.Is(err, syscall.ESRCH) {
+		return false, false
+	}
+	return false, true
 }
