@@ -49,7 +49,7 @@ drop a partial reply. A frame inside `Write` still counts toward the 16 MiB
 until the write finishes. The
 reserve is admission capacity only: accepted frames still leave in
 `sequence` order, so a lifecycle event never overtakes an earlier frame.
-The ordinary budget is the other 960 frames and 8 MiB. Responses, including a replay
+The ordinary budget is the other 960 frames and 8 MiB. Frames that still do not fit wait in a hold of at most another 16 MiB. Responses and `output_gap` are not dropped from that hold; a response that does not fit it fails the connection. Events already stored for replay may be dropped from the hold. If a response is still held when the process exits, the exit reports `rpc output drain timed out` instead of success. Responses, including a replay
 page and a replay error, use the same reserve, so a full delta queue
 cannot swallow the reply. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
 connection when a frame would exceed those bounds instead of dropping
@@ -243,7 +243,9 @@ echoed in the response):
 - `command` `{"name":"plan","message":""}` → `{"ok":true,"output":"..."}`. Runs a plugin command by name (`message` is the raw args string, the text after `/name`); same as typing `/name` in the REPL. A `/name ...` prompt line behaves the same way.
 - `quit` → `{"ok":true}`, then the process exits 0. It waits for the
   current turn; send `abort` first to quit at once. Closing stdin
-  shuts down the same way (orderly).
+  shuts down the same way (orderly). If a response is still waiting behind
+  a full stdout queue when the process exits, the process reports
+  `rpc output drain timed out` instead of a clean success.
 
 Events (stdout):
 - `turn_started` `{"text":"<first 200 runes of the task>"}`.

@@ -364,22 +364,7 @@ func (s *Server) run() error {
 		s.commitGapLocked()
 	}
 	s.flushDeltaLocked()
-	// Push held replies into the writer before it closes. One attempt is not
-	// enough: the reserve may be full until the in-flight write returns.
-	deadline := time.Now().Add(outputWriteTimeout)
-	for len(s.heldOut) > 0 && time.Now().Before(deadline) {
-		s.flushHeldLocked()
-		if len(s.heldOut) == 0 {
-			break
-		}
-		s.writeMu.Unlock()
-		time.Sleep(5 * time.Millisecond)
-		s.writeMu.Lock()
-	}
-	if s.heldTimer != nil {
-		s.heldTimer.Stop()
-		s.heldTimer = nil
-	}
+	drainErr := s.drainHeldLocked()
 	s.outputDone = true
 	s.writeMu.Unlock()
 	s.doneOnce.Do(func() { close(s.done) })
@@ -392,7 +377,7 @@ func (s *Server) run() error {
 	s.mu.Lock()
 	inputErr := s.inputErr
 	s.mu.Unlock()
-	return errors.Join(closeErr, outputErr, inputErr)
+	return errors.Join(closeErr, outputErr, inputErr, drainErr)
 }
 
 type replayOmission struct {
@@ -2858,7 +2843,7 @@ func (s *Server) flushDeltaLocked() {
 // fails the connection. The size is the text plus a small envelope, so a
 // multi-megabyte delta is not treated as if it were 64 KiB.
 func (s *Server) shouldDropDeltaLocked(ev Event) bool {
-	if ev.Type != "text_delta" && ev.Type != "thinking_delta" {
+	if !isStreamingDelta(ev) {
 		return false
 	}
 	if s.output == nil || !s.output.usable() || s.output.disconnectOnSaturation() {
@@ -2997,12 +2982,18 @@ func (s *Server) commitAndSendLocked(v any) bool {
 		return true
 	}
 	if len(s.heldOut) > 0 || !s.output.canAdmit(len(frame.data), frame.critical) {
-		return s.holdFrameLocked(frame)
+		if s.holdFrameLocked(frame) {
+			return true
+		}
+		return s.refuseUndeliveredLocked(frame)
 	}
 	if s.enqueueFrameLocked(frame) {
 		return true
 	}
-	return s.holdFrameLocked(frame)
+	if s.holdFrameLocked(frame) {
+		return true
+	}
+	return s.refuseUndeliveredLocked(frame)
 }
 
 // commitLocked assigns the sequence and, for an event, writes the durable
@@ -3045,11 +3036,14 @@ func (s *Server) commitLocked(v any) (wireFrame, bool) {
 		resp, _ := v.(Response)
 		short, err := encodeLine(Response{ID: resp.ID, Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
 		if err != nil || len(short) > maxOutputFrameBytes {
+			short, err = encodeLine(Response{Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
+		}
+		if err != nil || len(short) > maxOutputFrameBytes {
 			return wireFrame{}, false
 		}
 		b = short
 	}
-	return wireFrame{data: b, critical: critical, reply: !isEvent}, true
+	return wireFrame{data: b, critical: critical, reply: !isEvent, gap: isEvent && eventTypeOf(v) == "output_gap"}, true
 }
 
 func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
@@ -3059,37 +3053,87 @@ func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
 	return s.output.enqueueNormal(frame.data)
 }
 
-// holdFrameLocked queues a frame for a later stdout write. Event frames may
-// be dropped once the bound is reached, because the durable log still has
-// them. A response is never dropped to make room: replay cannot rebuild it.
-// The newest response is refused instead, which the caller reports as a
-// failed send.
+// holdFrameLocked queues a frame for a later stdout write. The hold shares
+// one 16 MiB budget. Event frames already stored for replay may be dropped to
+// stay inside it. A response or output_gap is never dropped; if it does not
+// fit, the caller fails the connection so the loss is visible.
 func (s *Server) holdFrameLocked(frame wireFrame) bool {
-	if len(frame.data) > maxOutputFrameBytes {
+	if len(frame.data) > maxOutputFrameBytes || len(frame.data) > maxHeldBytes {
 		return false
 	}
-	const maxHeldFrames = 64
-	for len(s.heldOut) >= maxHeldFrames {
-		dropped := false
-		for i, old := range s.heldOut {
-			if old.reply {
-				continue
+	for s.heldBytesLocked()+len(frame.data) > maxHeldBytes {
+		if !s.evictHeldEventLocked() {
+			if frame.reply || frame.gap {
+				return false
 			}
-			s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
-			dropped = true
-			break
+			return true
 		}
-		if dropped {
-			continue
-		}
-		if frame.reply {
-			return false
-		}
-		return true
 	}
 	s.heldOut = append(s.heldOut, frame)
 	s.armHeldTimerLocked()
 	return true
+}
+
+func (s *Server) heldBytesLocked() int {
+	n := 0
+	for _, frame := range s.heldOut {
+		n += len(frame.data)
+	}
+	return n
+}
+
+func (s *Server) drainHeldLocked() error {
+	deadline := time.Now().Add(outputDrainTimeout)
+	for s.heldRepliesLocked() && time.Now().Before(deadline) {
+		s.flushHeldLocked()
+		if !s.heldRepliesLocked() {
+			break
+		}
+		s.writeMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		s.writeMu.Lock()
+	}
+	if s.heldTimer != nil {
+		s.heldTimer.Stop()
+		s.heldTimer = nil
+	}
+	if s.heldRepliesLocked() {
+		return fmt.Errorf("rpc output drain timed out: %w", errOutputBackpressure)
+	}
+	return nil
+}
+
+// outputDrainTimeout is how long shutdown waits for a held response to reach
+// the writer. Tests shorten it. The production value matches the write timeout.
+var outputDrainTimeout = outputWriteTimeout
+
+func (s *Server) heldRepliesLocked() bool {
+	for _, frame := range s.heldOut {
+		if frame.reply {
+			return true
+		}
+	}
+	return false
+}
+
+// evictHeldEventLocked drops one replayable event. Responses and output_gap
+// stay, so a later tool_end cannot erase the marker the client still needs.
+func (s *Server) evictHeldEventLocked() bool {
+	for i, old := range s.heldOut {
+		if old.reply || old.gap {
+			continue
+		}
+		s.heldOut = append(s.heldOut[:i], s.heldOut[i+1:]...)
+		return true
+	}
+	return false
+}
+
+func (s *Server) refuseUndeliveredLocked(frame wireFrame) bool {
+	if (frame.reply || frame.gap) && s.output != nil && s.output.usable() {
+		s.output.fail(fmt.Errorf("rpc output hold is full: %w", errOutputBackpressure))
+	}
+	return false
 }
 
 func (s *Server) armHeldTimerLocked() {
@@ -3145,6 +3189,7 @@ type wireFrame struct {
 	data     []byte
 	critical bool
 	reply    bool // a response, which replay cannot reconstruct
+	gap      bool // output_gap; never evicted ahead of a later lifecycle frame
 }
 
 // gapBefore reports whether this frame is a boundary the client must not see
@@ -3154,16 +3199,11 @@ type wireFrame struct {
 // reserve cannot hold the gap and the response together; the gap then
 // precedes the next lifecycle event.
 func gapBefore(v any) bool {
+	if isStreamingDelta(v) {
+		return false
+	}
 	ev, ok := v.(Event)
-	if !ok {
-		return false
-	}
-	switch ev.Type {
-	case "text_delta", "thinking_delta", "output_gap":
-		return false
-	default:
-		return true
-	}
+	return ok && ev.Type != "output_gap"
 }
 
 func gapEvent(g outputGap) Event {

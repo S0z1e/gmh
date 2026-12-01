@@ -14,6 +14,12 @@ const maxOutputBytes = 16 << 20
 const maxOutputFrameBytes = 8 << 20
 const outputWriteTimeout = 5 * time.Second
 
+// maxHeldBytes bounds frames waiting to enter the live queue. It is separate
+// from the 16 MiB already queued for Write, and it is the only extra stdout
+// memory a slow client can pin. Responses and output_gap are not dropped to
+// stay inside it; a response that does not fit fails the connection.
+const maxHeldBytes = maxOutputBytes
+
 // maxCriticalFrames and maxCriticalBytes are reserved for lifecycle events
 // and for responses. Ordinary frames, including deltas, cannot take them, so
 // a burst of text cannot block a tool_end or a replay error. The reserve is

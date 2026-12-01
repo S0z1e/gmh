@@ -1894,6 +1894,88 @@ func TestResponseWaitsForAPendingGapWhenBothFit(t *testing.T) {
 	}
 }
 
+func TestHoldKeepsTheGapWhenALifecycleFrameNeedsRoom(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.output = newProtocolOutput(io.Discard, nil)
+	s.done = make(chan struct{})
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: bytes.Repeat([]byte("e"), maxHeldBytes-8), critical: true}}
+	if !s.holdFrameLocked(wireFrame{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true}) {
+		s.writeMu.Unlock()
+		t.Fatal("gap was not held")
+	}
+	s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("t"), 64), critical: true})
+	held := append([]wireFrame(nil), s.heldOut...)
+	s.writeMu.Unlock()
+	for _, frame := range held {
+		if frame.gap {
+			return
+		}
+	}
+	t.Fatal("the lifecycle frame evicted the held gap")
+}
+
+func TestFullHoldFailsTheConnectionInsteadOfDroppingAReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	half := maxHeldBytes / 2
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.writeMu.Unlock()
+	s.respond(Request{ID: "quit"}, map[string]any{"ok": true}, nil)
+	if s.output.usable() || !failed.Load() {
+		t.Fatal("a reply that did not fit the hold was dropped while the connection stayed up")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestShutdownReportsAHeldReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: []byte("{\"id\":\"quit\"}\n"), reply: true, critical: true}}
+	old := outputDrainTimeout
+	outputDrainTimeout = 30 * time.Millisecond
+	err := s.drainHeldLocked()
+	outputDrainTimeout = old
+	s.writeMu.Unlock()
+	if !errors.Is(err, errOutputBackpressure) {
+		t.Fatalf("held quit reply was not reported: %v", err)
+	}
+	w.unblock()
+	s.output.timeout = 30 * time.Millisecond
+	_ = s.output.finish()
+}
+
 func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	log, err := openReplayLog(s.app.Store.ID)
