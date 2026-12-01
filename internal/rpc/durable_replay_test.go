@@ -2171,10 +2171,15 @@ func unsafeSliceData(frames []wireFrame) uintptr {
 func TestCompactionKeepsAHeldLifecycleFrame(t *testing.T) {
 	s, _ := usageRegressionServer(t, false)
 	live := []byte(`{"type":"agent_settled"}`)
+	// The lifecycle frame is first. The two ordinary frames behind it are what
+	// compaction has to drop; if the guard is missing, the lifecycle frame is
+	// evicted before those ordinary frames are reached.
+	ordinary := (maxHeldBytes - len(live)) / 2
 	s.writeMu.Lock()
 	s.heldOut = []wireFrame{
-		{data: bytes.Repeat([]byte("o"), maxHeldBytes-len(live))},
-		{data: live, critical: true},
+		{data: append([]byte(nil), live...), critical: true},
+		{data: bytes.Repeat([]byte("o"), ordinary)},
+		{data: bytes.Repeat([]byte("p"), maxHeldBytes-len(live)-ordinary)},
 	}
 	s.heldBytes = maxHeldBytes
 	ok := s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("n"), 32)})
