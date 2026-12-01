@@ -252,7 +252,8 @@
    then sent SIGTERM; if it still holds the lock and its heartbeat is still stale it is
    sent SIGKILL. A heartbeat refreshed during that wait stops the steal. The steal can
    still fail when that process does not release the lock. A Linux record written before
-   boot IDs, containing only start ticks, is unproven and is not signalled. If identity
+   boot IDs, containing only start ticks, is unproven while that PID exists and is not
+   signalled, whether or not the ticks still match. If identity
    cannot be proven,
    including on Windows when the PID cannot be opened or its creation time and image
    path cannot be read, or the recorded identity does not match, the steal is refused.

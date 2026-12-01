@@ -122,8 +122,6 @@ func TestStealRefusesRecoveredHeartbeatBeforeKill(t *testing.T) {
 	if !line.Scan() || line.Text() == "" {
 		t.Fatalf("resistant writer did not publish its process identity: %q", line.Text())
 	}
-	// Let the helper publish its fresh heartbeat after the stalled record.
-	time.Sleep(150 * time.Millisecond)
 
 	if _, err := StealSession("shared", root, false); err == nil || !errors.Is(err, ErrSessionBusy) || !strings.Contains(err.Error(), "still active") {
 		t.Fatalf("recovered heartbeat steal = %v, want an active-owner refusal", err)

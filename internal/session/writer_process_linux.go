@@ -24,20 +24,17 @@ func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 		return processAlive(owner.PID), true, nil
 	}
 	// Records written before the boot ID was added contain only the start
-	// ticks. Match those ticks against the live task, but never call that
-	// owner proven: a recycled PID can share the raw start time.
-	if linuxLegacyStartTicks(owner.ProcessStarted, identity) {
+	// ticks. Their format is unproven whether or not those ticks still match:
+	// a recycled PID can share the raw start time, and a mismatch must not
+	// be read as proof that this PID is a dead owner.
+	if linuxLegacyStartTicks(owner.ProcessStarted) {
 		return false, false, nil
 	}
 	return false, true, nil
 }
 
-func linuxLegacyStartTicks(recorded, current string) bool {
-	if recorded == "" || strings.Contains(recorded, ":") {
-		return false
-	}
-	_, ticks, ok := strings.Cut(current, ":")
-	return ok && ticks != "" && recorded == ticks
+func linuxLegacyStartTicks(recorded string) bool {
+	return recorded != "" && !strings.Contains(recorded, ":")
 }
 
 func writerProcessIdentity(pid int) (string, error) {
