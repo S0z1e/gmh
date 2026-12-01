@@ -24,7 +24,7 @@ var (
 )
 
 func writerProcessIdentity(pid int) (string, error) {
-	h, err := openWriterProcess(pid, windowsProcessQueryLimited)
+	h, err := openWriterProcessFn(pid, windowsProcessQueryLimited)
 	if err != nil {
 		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
 			return "", nil
@@ -62,7 +62,7 @@ func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 	if owner.PID <= 0 || owner.ProcessStarted == "" {
 		return false, false, nil
 	}
-	h, err := openWriterProcess(owner.PID, windowsProcessQueryLimited|windowsProcessSynchronize)
+	h, err := openWriterProcessFn(owner.PID, windowsProcessQueryLimited|windowsProcessSynchronize)
 	if err != nil {
 		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
 			return false, true, nil
@@ -85,7 +85,7 @@ func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 }
 
 func terminateWriterProcess(owner LockOwner) error {
-	h, err := openWriterProcess(owner.PID, windowsProcessQueryLimited|windowsProcessTerminate|windowsProcessSynchronize)
+	h, err := openWriterProcessFn(owner.PID, windowsProcessQueryLimited|windowsProcessTerminate|windowsProcessSynchronize)
 	if err != nil {
 		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
 			return errWriterExited
@@ -125,6 +125,10 @@ func terminateWriterProcess(owner LockOwner) error {
 	return nil
 }
 
+func escalateWriterProcess(owner LockOwner) error {
+	return nil
+}
+
 func writerExited(h syscall.Handle) (bool, error) {
 	event, err := syscall.WaitForSingleObject(h, 0)
 	if err != nil {
@@ -132,6 +136,10 @@ func writerExited(h syscall.Handle) (bool, error) {
 	}
 	return event == syscall.WAIT_OBJECT_0, nil
 }
+
+// openWriterProcessFn opens a process for diagnostics and termination.
+// Tests replace it to simulate access denied without changing steal policy.
+var openWriterProcessFn = openWriterProcess
 
 func openWriterProcess(pid, access int) (syscall.Handle, error) {
 	if pid <= 0 {
