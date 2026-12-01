@@ -248,7 +248,13 @@
    ordinary `--resume` and `/resume` do not take that lock. `harness --resume <id> --steal`
    and `/steal <id>` ask for confirmation, then take the lock and reopen the session
    as one handoff. A live owner is signalled only when its host, heartbeat and process
-   identity all match and the heartbeat is stale. If identity cannot be proven,
+   identity all match and the heartbeat is stale. On Unix the stalled owner is continued,
+   then sent SIGTERM; if it still holds the lock and its heartbeat is still stale it is
+   sent SIGKILL. A heartbeat refreshed during that wait stops the steal. The steal can
+   still fail when that process does not release the lock. A Linux record written before
+   boot IDs, containing only start ticks, is unproven while that PID exists and is not
+   signalled, whether or not the ticks still match. If identity
+   cannot be proven,
    including on Windows when the PID cannot be opened or its creation time and image
    path cannot be read, or the recorded identity does not match, the steal is refused.
    A PID that no longer exists is a dead owner and may be recovered without a signal.

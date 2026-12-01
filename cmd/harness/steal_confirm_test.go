@@ -31,7 +31,7 @@ func TestConfirmStealRequiresExplicitYes(t *testing.T) {
 	if confirmSteal(strings.NewReader("\n"), &out, "held") {
 		t.Fatal("empty answer confirmed a steal")
 	}
-	if !strings.Contains(out.String(), "Steal session held") || !strings.Contains(out.String(), "refuses when it is not") {
+	if !strings.Contains(out.String(), "Steal session held") || !strings.Contains(out.String(), "refuses when it is not") || !strings.Contains(out.String(), "On Unix") || !strings.Contains(out.String(), "can fail") {
 		t.Fatalf("prompt = %q", out.String())
 	}
 	out.Reset()

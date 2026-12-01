@@ -302,7 +302,7 @@ func confirmStealFromScanner(scanner *input.Lines) func(context.Context, string)
 }
 
 func confirmFrom(scanner *input.Lines, out io.Writer, ctx context.Context, id string) (bool, error) {
-	fmt.Fprintf(out, "Steal session %s? This ends a stalled owner when its process identity is proven, and refuses when it is not. [y/N] ", id)
+	fmt.Fprintf(out, "Steal session %s? This tries to end a stalled owner when its process identity is proven, and refuses when it is not. On Unix that is SIGTERM and then SIGKILL. The steal can fail if the lock is not released. [y/N] ", id)
 	line, err := scanner.Read(ctx)
 	if err != nil {
 		return false, err

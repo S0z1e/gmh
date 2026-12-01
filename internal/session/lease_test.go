@@ -152,7 +152,8 @@ func TestWriterLeaseProcessHelper(t *testing.T) {
 		}
 		fmt.Println(s.header.Workspace.Path)
 	}
-	if mode == "stall" {
+	var resistOwner LockOwner
+	if mode == "stall" || mode == "resist" {
 		// Freeze the heartbeat before announcing ready, so a stealer observes
 		// the stalled record and the refresh goroutine cannot rewrite it.
 		if s.stopHeartbeat != nil {
@@ -171,11 +172,19 @@ func TestWriterLeaseProcessHelper(t *testing.T) {
 		if err := writeLockOwnerData(s.writer, data); err != nil {
 			t.Fatal(err)
 		}
+		resistOwner = owner
+	}
+	if mode == "resist" {
+		// Survive SIGTERM and prove the heartbeat is fresh again before the
+		// stealer may escalate. The handler is installed before ready.
+		// SIGKILL still ends the helper.
+		resistWriterTermination(resistOwner, func(next LockOwner) error {
+			return writeLockOwner(s.writer, next)
+		})
 	}
 	fmt.Println("ready")
-	if mode == "stall" {
-		owner, _ := parseLockOwner(s.writer)
-		fmt.Println(owner.ProcessStarted)
+	if mode == "stall" || mode == "resist" {
+		fmt.Println(resistOwner.ProcessStarted)
 	}
 	// Parent kills this process to prove the OS releases the lease after a crash.
 	var b [1]byte
