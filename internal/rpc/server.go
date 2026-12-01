@@ -3141,10 +3141,6 @@ func (s *Server) drainHeldLocked() error {
 // the writer. Tests shorten it. The production value matches the write timeout.
 var outputDrainTimeout = outputWriteTimeout
 
-func (s *Server) heldRepliesLocked() bool {
-	return s.protectedHeldLocked()
-}
-
 func (s *Server) protectedHeldLocked() bool {
 	for _, frame := range s.heldOut {
 		if frame.reply || frame.gap || frame.critical {

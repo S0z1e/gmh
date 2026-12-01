@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
@@ -2134,6 +2135,61 @@ func TestHoldDrainIsLinear(t *testing.T) {
 	}
 	if elapsed > time.Second {
 		t.Fatalf("draining %d frames took %s", n, elapsed)
+	}
+	if s.heldHead != 0 || s.heldOut != nil {
+		t.Fatal("drain left a live prefix instead of retiring the slice")
+	}
+}
+
+func TestHoldPopAdvancesTheHead(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	first := []byte("first")
+	second := []byte("second")
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: first}, {data: second}}
+	s.heldBytes = len(first) + len(second)
+	base := unsafeSliceData(s.heldOut)
+	s.popHeldLocked()
+	if s.heldHead != 1 || s.heldLen() != 1 || string(s.heldOut[s.heldHead].data) != "second" {
+		s.writeMu.Unlock()
+		t.Fatalf("head=%d len=%d", s.heldHead, s.heldLen())
+	}
+	if unsafeSliceData(s.heldOut) != base {
+		s.writeMu.Unlock()
+		t.Fatal("popping one frame copied the live tail")
+	}
+	s.writeMu.Unlock()
+}
+
+func unsafeSliceData(frames []wireFrame) uintptr {
+	if len(frames) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(&frames[0]))
+}
+
+func TestCompactionKeepsAHeldLifecycleFrame(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	live := []byte(`{"type":"agent_settled"}`)
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("o"), maxHeldBytes-len(live))},
+		{data: live, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	ok := s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("n"), 32)})
+	var kept bool
+	for _, frame := range s.heldOut[s.heldHead:] {
+		if frame.critical && bytes.Equal(frame.data, live) {
+			kept = true
+		}
+	}
+	s.writeMu.Unlock()
+	if !ok {
+		t.Fatal("an ordinary frame did not fit after dropping ordinary history")
+	}
+	if !kept {
+		t.Fatal("compaction evicted the held lifecycle frame")
 	}
 }
 
