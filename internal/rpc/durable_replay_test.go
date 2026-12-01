@@ -1821,6 +1821,79 @@ func TestGapAdmittedAheadOfALargeSettledEvent(t *testing.T) {
 	}
 }
 
+func TestResponseIsNotDroppedForLaterEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.respond(Request{ID: "rep"}, nil, errors.New("replay deferred"))
+	for range 80 {
+		s.writeEvent(Event{Type: "turn_started", Text: "later"})
+	}
+	var kept bool
+	for _, frame := range s.heldOut {
+		if bytes.Contains(frame.data, []byte(`"id":"rep"`)) {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("a later lifecycle event evicted the replay reply")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestOversizedResponseDoesNotBlockTheNextReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	huge := strings.Repeat("h", maxOutputFrameBytes)
+	s.respond(Request{ID: "big"}, map[string]any{"text": huge}, nil)
+	s.respond(Request{ID: "next"}, map[string]any{"ok": true}, nil)
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	if !bytes.Contains(joined, []byte(`"id":"next"`)) {
+		t.Fatal("the oversized response blocked the next reply")
+	}
+	if !bytes.Contains(joined, []byte("response exceeds the output frame limit")) {
+		t.Fatal("the oversized response was not reported")
+	}
+}
+
+func TestResponseWaitsForAPendingGapWhenBothFit(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.gap = &outputGap{dropped: 4, connection: "live"}
+	s.respond(Request{ID: "state"}, map[string]any{"ok": true}, nil)
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	gapAt := bytes.Index(joined, []byte(`"type":"output_gap"`))
+	replyAt := bytes.Index(joined, []byte(`"id":"state"`))
+	if gapAt < 0 || replyAt < 0 || gapAt > replyAt {
+		t.Fatalf("response went out before the gap: gap=%d reply=%d", gapAt, replyAt)
+	}
+}
+
 func TestNewSessionWritesTheBoundaryIntoTheNewLog(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	log, err := openReplayLog(s.app.Store.ID)
