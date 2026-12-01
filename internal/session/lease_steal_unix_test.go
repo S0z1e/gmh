@@ -132,10 +132,11 @@ func TestStealRefusesRecoveredHeartbeatBeforeKill(t *testing.T) {
 	if err := child.Process.Signal(unix.Signal(0)); err != nil {
 		t.Fatalf("recovered owner was killed: %v", err)
 	}
-	if _, err := stdin.Write([]byte("q")); err != nil {
+	// EOF, not another signal, is what lets the helper leave.
+	if err := stdin.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := child.Wait(); err != nil {
-		t.Fatalf("resistant writer did not exit after the refusal: %v", err)
+		t.Fatalf("resistant writer did not exit after stdin closed: %v", err)
 	}
 }
