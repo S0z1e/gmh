@@ -9,12 +9,13 @@ package rpc
 import (
 	"encoding/json"
 	"fmt"
-	"minimalharness/internal/textutil"
+	"math"
 	"strings"
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
+	"minimalharness/internal/textutil"
 	"minimalharness/internal/tools"
 )
 
@@ -258,7 +259,21 @@ func decodeRequest(line string) (Request, error) {
 	if req.Type == "" {
 		return req, fmt.Errorf("request has no type")
 	}
+	if !requestIDFits(req.ID) {
+		return Request{}, fmt.Errorf("request id exceeds the output frame limit")
+	}
 	return req, nil
+}
+
+// requestIDFits reports whether an error response can echo id. JSON encoding
+// expands <, > and & to \u escapes, so an id that fit in the 4 MiB input can
+// still make the error envelope larger than one output frame.
+func requestIDFits(id string) bool {
+	if id == "" {
+		return true
+	}
+	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
+	return err == nil && len(line)+1 <= maxOutputFrameBytes
 }
 
 // parseToolArgs decodes a tool-call arguments JSON string for an event.

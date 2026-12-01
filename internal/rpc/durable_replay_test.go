@@ -13,8 +13,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
@@ -367,6 +369,7 @@ func TestDefaultApprovalTimeoutExpires(t *testing.T) {
 
 func TestSlowReaderTimesOutActiveTurnAfterDetachGrace(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "1")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	inR, inW := io.Pipe()
 	started := make(chan struct{})
@@ -641,6 +644,7 @@ func filepathDir(path string) string {
 
 func TestReconnectAfterTransportFailureReplaysDurableEvents(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "3")
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
 	s, _ := usageRegressionServer(t, false)
 	home := os.Getenv("HOME")
 	root := s.app.Root
@@ -1400,6 +1404,797 @@ func TestDeleteClearsAQueuedReplayAndPendingReplaySurvivesAReadError(t *testing.
 	}
 	if len(resp.Data.SkippedSequences) != 1 || resp.Data.SkippedSequences[0] != 7 {
 		t.Fatalf("skipped = %v, want [7]", resp.Data.SkippedSequences)
+	}
+}
+
+func TestSlowReaderKeepsCriticalEventsAndTheTurn(t *testing.T) {
+	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "0")
+	// The burst is larger than the production five-second write budget. Set
+	// the override before Run creates the writer, so nothing races the field.
+	outputTimeoutOverride.Store(time.Duration(0))
+	t.Cleanup(func() { outputTimeoutOverride.Store(time.Duration(0)) })
+	s, _ := usageRegressionServer(t, false)
+	const deltaCalls = 4
+	const deltasPerCall = 2500
+	for i := 1; i <= deltaCalls+1; i++ {
+		if err := os.WriteFile(filepath.Join(s.app.Root, fmt.Sprintf("burst-%d.txt", i)), []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.app.Cfg.Tools = tools.Defs()
+	// A turn with no budget encodes the zero time as a huge year and the
+	// settled event no longer fits one frame. A named token cap opens the
+	// budget at the start, so agent_settled stays a normal lifecycle frame.
+	tokens := int64(1000000000)
+	s.app.Cfg.TurnBudget = &turnbudget.Policy{MaxTokens: &tokens}
+	cancelled := make(chan struct{})
+	var calls atomic.Int32
+	var once sync.Once
+	// Ten thousand deltas across several model calls. Each call's text is
+	// short enough that the following tool_end and the final agent_settled
+	// fit one frame. Together the deltas fill the ordinary budget.
+	chunk := strings.Repeat("x", 1500)
+	s.app.Cfg.MaxSteps = deltaCalls + 3
+	s.app.Cfg.Client.HTTP.Transport = usageRegressionTransport(func(r *http.Request) (*http.Response, error) {
+		n := calls.Add(1)
+
+		if err := r.Context().Err(); err != nil {
+			once.Do(func() { close(cancelled) })
+			return nil, err
+		}
+		tool := func(id, path string) string {
+			args, _ := json.Marshal(fmt.Sprintf(`{"path":%q}`, path))
+			return fmt.Sprintf("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":%s}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n", id, args)
+		}
+		if n == 1 {
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tool("read1", "burst-1.txt")))}, nil
+		}
+		if int(n) <= deltaCalls+1 {
+			var b strings.Builder
+			for range deltasPerCall {
+				fmt.Fprintf(&b, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", chunk)
+			}
+			b.WriteString(tool(fmt.Sprintf("read%d", n), fmt.Sprintf("burst-%d.txt", n)))
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(b.String()))}, nil
+		}
+		body := "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n"
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	w := newSlowCaptureWriter()
+	inR, inW := io.Pipe()
+	defer inW.Close()
+	got := make(chan *Server, 1)
+	observeRPCServer = func(live *Server) { got <- live }
+	t.Cleanup(func() { observeRPCServer = nil })
+	done := make(chan error, 1)
+	go func() { done <- Run(s.app, s.runner, inR, w) }()
+	select {
+	case s = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start")
+	}
+	select {
+	case <-w.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ready was not written")
+	}
+	if _, err := io.WriteString(inW, "{\"id\":\"p\",\"type\":\"prompt\",\"message\":\"burst\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for !bytes.Contains(bytes.Join(w.frames(), nil), []byte(`"type":"turn_started"`)) {
+		select {
+		case <-deadline:
+			t.Fatal("turn did not start")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// The turn is in flight. Keep consuming, but slower than the producer, so
+	// the ordinary budget fills and later deltas are dropped without a write
+	// ever blocking long enough to fail the connection.
+	w.drip(20 * time.Millisecond)
+	settled := time.After(40 * time.Second)
+	for {
+		s.turnMu.Lock()
+		running := s.turnCancel != nil
+		s.turnMu.Unlock()
+		if !running && calls.Load() >= 2 {
+			break
+		}
+		select {
+		case <-cancelled:
+			t.Fatal("slow reader cancelled the active turn")
+		case <-settled:
+			t.Fatal("turn did not finish while the reader was paused")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if s.output == nil || !s.output.usable() {
+		t.Fatalf("dropping deltas failed the connection: %v", s.output.failure())
+	}
+	// The turn has finished producing. Its agent_settled is queued behind the
+	// burst, so keep stdin open until that event is retained, then let the
+	// reader drain.
+	retained := time.After(5 * time.Second)
+	for {
+		s.writeMu.Lock()
+		var last string
+		if n := len(s.eventHistory); n > 0 {
+			var head struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(s.eventHistory[n-1].data, &head)
+			last = head.Type
+		}
+		s.writeMu.Unlock()
+		if last == "agent_settled" {
+			break
+		}
+		select {
+		case <-retained:
+			t.Fatalf("agent_settled was not retained, last=%s", last)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	w.drip(0)
+	w.unblock()
+	_ = inW.Close()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("server did not finish after the reader caught up")
+	}
+	// finish closes the queue and then drains it. Wait until the settled
+	// frame has actually been copied out of Write.
+	deadline = time.After(20 * time.Second)
+	var joined []byte
+	for !bytes.Contains(joined, []byte(`"type":"agent_settled"`)) {
+		joined = bytes.Join(w.frames(), nil)
+		select {
+		case <-deadline:
+			var types []string
+			seen := map[string]bool{}
+			for _, line := range bytes.Split(joined, []byte("\n")) {
+				var head struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(line, &head) == nil && head.Type != "" && !seen[head.Type] {
+					seen[head.Type] = true
+					types = append(types, head.Type)
+				}
+			}
+			s.output.mu.Lock()
+			nf, cf, nb, cb, inf := s.output.normalFrames, s.output.criticalFrames, s.output.normalBytes, s.output.criticalBytes, s.output.inflight
+			s.output.mu.Unlock()
+			var kinds []string
+			for _, ev := range s.eventHistory {
+				var head struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(ev.data, &head) == nil {
+					kinds = append(kinds, head.Type)
+				}
+			}
+			t.Fatalf("agent_settled missing (%d bytes) types=%v normal=%d/%d critical=%d/%d inflight=%d", len(joined), types, nf, nb, cf, cb, inf)
+		default:
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	if !bytes.Contains(joined, []byte(`"type":"tool_end"`)) {
+		t.Fatal("tool_end did not reach the slow reader")
+	}
+	if !bytes.Contains(joined, []byte(`"type":"output_gap"`)) {
+		t.Fatal("dropped deltas were not marked with output_gap")
+	}
+	// The marker is ordered by sequence, not by where its bytes happen to
+	// sit in the capture: a gap for a later step follows the first tool_end.
+	var gapSeq, endSeq uint64
+	for _, line := range bytes.Split(joined, []byte("\n")) {
+		var head struct {
+			Sequence uint64 `json:"sequence"`
+			Type     string `json:"type"`
+		}
+		if json.Unmarshal(line, &head) != nil {
+			continue
+		}
+		if head.Type == "output_gap" && gapSeq == 0 {
+			gapSeq = head.Sequence
+		}
+		if head.Type == "tool_end" {
+			endSeq = head.Sequence
+		}
+	}
+	if gapSeq == 0 || endSeq == 0 || gapSeq > endSeq {
+		t.Fatalf("output_gap sequence %d is not before the last tool_end %d", gapSeq, endSeq)
+	}
+	select {
+	case <-cancelled:
+		t.Fatal("slow reader cancelled the active turn")
+	default:
+	}
+}
+
+func TestReplayPageDoesNotDetachWhenOutputIsPending(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	s.workReady = sync.NewCond(&s.workMu)
+	w.pause()
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("could not fill the writer")
+	}
+	<-w.started
+	// Leave less room than one replay page needs. The page must be refused
+	// with an error the client can retry, not by detaching.
+	chunk := bytes.Repeat([]byte("p"), 64<<10)
+	for s.output.canAdmit(64<<10, false) {
+		if !s.output.enqueueNormal(chunk) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "turn_started", Text: "keep"})
+	// The retained event is larger than the bytes a response may still take.
+	huge := strings.Repeat("H", 6<<20)
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: huge})
+	req := Request{ID: "rep", Type: "replay", AfterSequence: 0}
+	page := replayPage{ConnectionID: "live", Events: []json.RawMessage{json.RawMessage(s.eventHistory[len(s.eventHistory)-1].data)}, HasMore: false}
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Data: page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.output.canAdmit(len(line), true) {
+		t.Fatalf("the pending output still has room for the %d byte page", len(line))
+	}
+	s.handleReplay(req)
+	if failed.Load() || !s.output.usable() {
+		t.Fatal("replay detached the connection while output was still pending")
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	if !bytes.Contains(joined, []byte(`"id":"rep"`)) || !bytes.Contains(joined, []byte("replay deferred")) {
+		t.Fatalf("replay refusal was not delivered: %s", tailBytes(joined, 500))
+	}
+}
+
+func tailBytes(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
+	}
+	return string(b[len(b)-n:])
+}
+
+func TestRefusedDeltaIsNotWrittenToTheReplayLog(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	chunk := bytes.Repeat([]byte("p"), 64<<10)
+	for s.output.canAdmit(2<<20, false) {
+		if !s.output.enqueueNormal(chunk) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("z", 2<<20)})
+	if s.gap == nil || s.gap.dropped == 0 {
+		t.Fatal("the refused delta was not counted as a gap")
+	}
+	for _, ev := range s.eventHistory {
+		if bytes.Contains(ev.data, []byte("zzzz")) {
+			t.Fatal("a delta stdout refused was still stored for replay")
+		}
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestDisconnectPolicyDoesNotDropSaturatedDeltas(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutputWithPolicy(w, func() { failed.Store(true) }, outputPolicyDisconnect)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(64, false) {
+		if !s.output.enqueueNormal([]byte("delta\n")) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "text_delta", Text: strings.Repeat("q", 40<<10)})
+	if !failed.Load() || s.output.usable() {
+		t.Fatal("disconnect policy dropped a saturated delta instead of failing the connection")
+	}
+	w.unblock()
+}
+
+func TestStepDiscardSurvivesAFullDeltaQueue(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueNormal([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, false) {
+		if !s.output.enqueueNormal([]byte("delta\n")) {
+			break
+		}
+	}
+	s.writeEvent(Event{Type: "step_discard", Text: "drop the partial reply"})
+	if s.output.usable() == false {
+		t.Fatal("step_discard failed the connection")
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(bytes.Join(w.frames(), nil), []byte(`"type":"step_discard"`)) {
+		t.Fatal("step_discard was dropped while deltas filled the ordinary budget")
+	}
+}
+
+func TestLifecycleEventsStayDurableAfterOutputFails(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.output.fail(errors.New("stdout closed"))
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "kept"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	var sawEnd, sawSettled bool
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(ev.data, &head) != nil {
+			continue
+		}
+		if head.Type == "tool_end" {
+			sawEnd = true
+		}
+		if head.Type == "agent_settled" {
+			sawSettled = true
+		}
+	}
+	if !sawEnd || !sawSettled {
+		t.Fatalf("failed stdout dropped durable lifecycle events: end=%t settled=%t", sawEnd, sawSettled)
+	}
+}
+
+func TestGapAdmittedAheadOfALargeSettledEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.gap = &outputGap{dropped: 10, turn: "t", connection: "live"}
+	s.writeEvent(Event{Type: "agent_settled", Text: strings.Repeat("s", 7<<20), Reason: "end_turn"})
+	var gapSeq, settledSeq uint64
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type     string `json:"type"`
+			Sequence uint64 `json:"sequence"`
+		}
+		if json.Unmarshal(ev.data, &head) != nil {
+			continue
+		}
+		if head.Type == "output_gap" {
+			gapSeq = head.Sequence
+		}
+		if head.Type == "agent_settled" {
+			settledSeq = head.Sequence
+		}
+	}
+	if gapSeq == 0 || settledSeq == 0 || gapSeq > settledSeq {
+		t.Fatalf("gap %d was not retained ahead of agent_settled %d", gapSeq, settledSeq)
+	}
+	w.unblock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResponseIsNotDroppedForLaterEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.respond(Request{ID: "rep"}, nil, errors.New("replay deferred"))
+	for range 80 {
+		s.writeEvent(Event{Type: "turn_started", Text: "later"})
+	}
+	var kept bool
+	for _, frame := range s.heldOut {
+		if bytes.Contains(frame.data, []byte(`"id":"rep"`)) {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatal("a later lifecycle event evicted the replay reply")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestOversizedResponseDoesNotBlockTheNextReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	huge := strings.Repeat("h", maxOutputFrameBytes)
+	s.respond(Request{ID: "big"}, map[string]any{"text": huge}, nil)
+	s.respond(Request{ID: "next"}, map[string]any{"ok": true}, nil)
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	if !bytes.Contains(joined, []byte(`"id":"next"`)) {
+		t.Fatal("the oversized response blocked the next reply")
+	}
+	if !bytes.Contains(joined, []byte("response exceeds the output frame limit")) {
+		t.Fatal("the oversized response was not reported")
+	}
+}
+
+func TestResponseWaitsForAPendingGapWhenBothFit(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.gap = &outputGap{dropped: 4, connection: "live"}
+	s.respond(Request{ID: "state"}, map[string]any{"ok": true}, nil)
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	joined := bytes.Join(w.frames(), nil)
+	gapAt := bytes.Index(joined, []byte(`"type":"output_gap"`))
+	replyAt := bytes.Index(joined, []byte(`"id":"state"`))
+	if gapAt < 0 || replyAt < 0 || gapAt > replyAt {
+		t.Fatalf("response went out before the gap: gap=%d reply=%d", gapAt, replyAt)
+	}
+}
+
+func TestHoldKeepsTheGapWhenALifecycleFrameNeedsRoom(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.output = newProtocolOutput(io.Discard, nil)
+	s.done = make(chan struct{})
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: bytes.Repeat([]byte("e"), maxHeldBytes-8)}}
+	s.heldBytes = maxHeldBytes - 8
+	if !s.holdFrameLocked(wireFrame{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true}) {
+		s.writeMu.Unlock()
+		t.Fatal("gap was not held")
+	}
+	s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("t"), 64), critical: true})
+	held := append([]wireFrame(nil), s.heldOut...)
+	s.writeMu.Unlock()
+	for _, frame := range held {
+		if frame.gap {
+			return
+		}
+	}
+	t.Fatal("the lifecycle frame evicted the held gap")
+}
+
+func TestFullHoldFailsTheConnectionInsteadOfDroppingAReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	half := maxHeldBytes / 2
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	s.writeMu.Unlock()
+	s.respond(Request{ID: "quit"}, map[string]any{"ok": true}, nil)
+	if s.output.usable() || !failed.Load() {
+		t.Fatal("a reply that did not fit the hold was dropped while the connection stayed up")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestShutdownReportsAHeldReply(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: []byte("{\"id\":\"quit\"}\n"), reply: true, critical: true}}
+	old := outputDrainTimeout
+	outputDrainTimeout = 30 * time.Millisecond
+	err := s.drainHeldLocked()
+	outputDrainTimeout = old
+	s.writeMu.Unlock()
+	if !errors.Is(err, errOutputBackpressure) {
+		t.Fatalf("held quit reply was not reported: %v", err)
+	}
+	w.unblock()
+	s.output.timeout = 30 * time.Millisecond
+	_ = s.output.finish()
+}
+
+func TestDrainReportsHeldLifecycleEvents(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: []byte("{\"type\":\"output_gap\"}\n"), critical: true, gap: true},
+		{data: []byte("{\"type\":\"tool_end\"}\n"), critical: true},
+	}
+	s.heldBytes = len(s.heldOut[0].data) + len(s.heldOut[1].data)
+	old := outputDrainTimeout
+	outputDrainTimeout = 30 * time.Millisecond
+	err := s.drainHeldLocked()
+	outputDrainTimeout = old
+	s.writeMu.Unlock()
+	if !errors.Is(err, errOutputBackpressure) {
+		t.Fatalf("held lifecycle frames were not reported: %v", err)
+	}
+	w.unblock()
+	s.output.timeout = 30 * time.Millisecond
+	_ = s.output.finish()
+}
+
+func TestGapIsNotRecordedTwiceWhenStdoutRefusesIt(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	s.writeMu.Lock()
+	half := maxHeldBytes / 2
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	s.gap = &outputGap{dropped: 3, connection: "live"}
+	s.writeMu.Unlock()
+	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	gaps := 0
+	for _, ev := range s.eventHistory {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(ev.data, &head) == nil && head.Type == "output_gap" {
+			gaps++
+		}
+	}
+	if gaps != 1 {
+		t.Fatalf("one dropped run was recorded %d times", gaps)
+	}
+	if !failed.Load() {
+		t.Fatal("refusing the gap left the connection up")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestHoldCompactsWithoutRescanningEveryEvent(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	n := maxHeldBytes / 128
+	frames := make([]wireFrame, n)
+	for i := range frames {
+		frames[i] = wireFrame{data: bytes.Repeat([]byte("e"), 128)}
+	}
+	s.writeMu.Lock()
+	s.heldOut = frames
+	s.heldBytes = n * 128
+	start := time.Now()
+	ok := s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("r"), 1<<20), reply: true, critical: true})
+	elapsed := time.Since(start)
+	s.writeMu.Unlock()
+	if !ok {
+		t.Fatal("reply did not fit after one compaction")
+	}
+	if elapsed > time.Second {
+		t.Fatalf("compaction took %s", elapsed)
+	}
+}
+
+func TestFullHoldDoesNotDropAgentSettled(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	w := newSlowCaptureWriter()
+	w.pause()
+	var failed atomic.Bool
+	s.output = newProtocolOutput(w, func() { failed.Store(true) })
+	s.done = make(chan struct{})
+	if !s.output.enqueueCritical([]byte("held\n")) {
+		t.Fatal("held")
+	}
+	<-w.started
+	for s.output.canAdmit(32, true) {
+		if !s.output.enqueueCritical([]byte("life\n")) {
+			break
+		}
+	}
+	half := maxHeldBytes / 2
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: bytes.Repeat([]byte("a"), half), reply: true, critical: true},
+		{data: bytes.Repeat([]byte("b"), half), reply: true, critical: true},
+	}
+	s.heldBytes = maxHeldBytes
+	s.writeMu.Unlock()
+	s.writeEvent(Event{Type: "agent_settled", Text: "done", Reason: "end_turn"})
+	if s.output.usable() || !failed.Load() {
+		t.Fatal("a lifecycle frame that did not fit the hold was dropped")
+	}
+	w.unblock()
+	_ = s.output.finish()
+}
+
+func TestHoldDrainIsLinear(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	const n = 65536
+	frames := make([]wireFrame, n)
+	for i := range frames {
+		frames[i] = wireFrame{data: []byte("x")}
+	}
+	s.out = io.Discard
+	s.output = nil
+	s.writeMu.Lock()
+	s.heldOut = frames
+	s.heldBytes = n
+	start := time.Now()
+	s.flushHeldLocked()
+	elapsed := time.Since(start)
+	s.writeMu.Unlock()
+	if s.heldLen() != 0 {
+		t.Fatalf("held left = %d", s.heldLen())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("draining %d frames took %s", n, elapsed)
+	}
+	if s.heldHead != 0 || s.heldOut != nil {
+		t.Fatal("drain left a live prefix instead of retiring the slice")
+	}
+}
+
+func TestHoldPopAdvancesTheHead(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	first := []byte("first")
+	second := []byte("second")
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{{data: first}, {data: second}}
+	s.heldBytes = len(first) + len(second)
+	base := unsafeSliceData(s.heldOut)
+	s.popHeldLocked()
+	if s.heldHead != 1 || s.heldLen() != 1 || string(s.heldOut[s.heldHead].data) != "second" {
+		s.writeMu.Unlock()
+		t.Fatalf("head=%d len=%d", s.heldHead, s.heldLen())
+	}
+	if unsafeSliceData(s.heldOut) != base {
+		s.writeMu.Unlock()
+		t.Fatal("popping one frame copied the live tail")
+	}
+	s.writeMu.Unlock()
+}
+
+func unsafeSliceData(frames []wireFrame) uintptr {
+	if len(frames) == 0 {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(&frames[0]))
+}
+
+func TestCompactionKeepsAHeldLifecycleFrame(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	live := []byte(`{"type":"agent_settled"}`)
+	// The lifecycle frame is first. The two ordinary frames behind it are what
+	// compaction has to drop; if the guard is missing, the lifecycle frame is
+	// evicted before those ordinary frames are reached.
+	ordinary := (maxHeldBytes - len(live)) / 2
+	s.writeMu.Lock()
+	s.heldOut = []wireFrame{
+		{data: append([]byte(nil), live...), critical: true},
+		{data: bytes.Repeat([]byte("o"), ordinary)},
+		{data: bytes.Repeat([]byte("p"), maxHeldBytes-len(live)-ordinary)},
+	}
+	s.heldBytes = maxHeldBytes
+	ok := s.holdFrameLocked(wireFrame{data: bytes.Repeat([]byte("n"), 32)})
+	var kept bool
+	for _, frame := range s.heldOut[s.heldHead:] {
+		if frame.critical && bytes.Equal(frame.data, live) {
+			kept = true
+		}
+	}
+	s.writeMu.Unlock()
+	if !ok {
+		t.Fatal("an ordinary frame did not fit after dropping ordinary history")
+	}
+	if !kept {
+		t.Fatal("compaction evicted the held lifecycle frame")
 	}
 }
 

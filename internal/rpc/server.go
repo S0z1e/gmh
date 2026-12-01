@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"minimalharness/internal/agent"
@@ -44,9 +45,19 @@ const (
 	maxReplayBytes     = 2 * maxOutputFrameBytes
 	maxReplayEventSize = maxOutputFrameBytes - 4096 // leave room for the response envelope
 	defaultDetachGrace = 5 * time.Second
+	// deltaCoalesceAt is the ordinary-queue fill at which streaming deltas
+	// start merging. deltaDropAt is the fill at which a merged delta that
+	// still cannot be queued is dropped, with an output_gap, instead of
+	// failing the connection.
+	deltaCoalesceAt = 0.5
+	deltaDropAt     = 0.85
 )
 
 var maxReplayEvents = 2048
+
+// observeRPCServer, when set by tests, receives the server Run is about to
+// serve. Production leaves it nil.
+var observeRPCServer func(*Server)
 
 // loadReplayHook is a test seam around the durable replay read, which must
 // not hold writeMu. Production leaves it nil.
@@ -170,6 +181,22 @@ type Server struct {
 	deltaEvent   Event
 	deltaBuf     strings.Builder
 	deltaTimer   *time.Timer
+	// gap is the omitted streaming run waiting for its output_gap marker.
+	// The count and the origin are one value: a boundary must not be sent
+	// until this marker is admitted ahead of it. Guarded by writeMu.
+	gap *outputGap
+	// heldOut is stdout backlog for frames already committed to the durable
+	// log. A full queue or a dead connection does not drop the record. Guarded
+	// by writeMu.
+	heldOut    []wireFrame
+	heldHead   int
+	heldBytes  int
+	heldTimer  *time.Timer
+	outputDone bool // shutdown has finished the stdout catch-up; do not rearm
+	// detachCancels is read without the server lock. The default keeps a
+	// detached turn running. Tests and operators set it from
+	// HARNESS_RPC_DETACH_CANCEL before Run.
+	detachCancels atomic.Bool
 
 	workMu        sync.Mutex // guards the work queue and its state
 	work          []workItem
@@ -248,6 +275,10 @@ func (s *Server) onOutputFailure() {
 	if already {
 		return
 	}
+	// Stdout is gone, so this process cannot deliver another frame. The turn
+	// itself keeps running unless HARNESS_RPC_DETACH_CANCEL=1. Pending dialogs
+	// still fail: nobody on this connection can answer them. A later process
+	// reads the durable log.
 	s.detach()
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
@@ -260,6 +291,7 @@ func (s *Server) run() error {
 		return err
 	}
 	applyApprovalTimeout(s)
+	s.detachCancels.Store(rpcDetachCancels())
 	s.connectionID = rand.Text()
 	s.boundReplayID = s.app.Store.ID
 	if log, err := openReplayLog(s.app.Store.ID); err != nil {
@@ -280,7 +312,10 @@ func (s *Server) run() error {
 		}
 		s.writeMu.Unlock()
 	}()
-	s.output = newProtocolOutput(s.out, s.onOutputFailure)
+	s.output = newProtocolOutputWithPolicy(s.out, s.onOutputFailure, rpcOutputPolicy())
+	if observeRPCServer != nil {
+		observeRPCServer(s)
+	}
 	s.app.SetOnEvent(s.onEvent)
 	s.app.Cfg.Ask = s.ask
 	s.app.Cfg.ConfirmContinuation = s.confirmContinuation
@@ -323,18 +358,28 @@ func (s *Server) run() error {
 	s.emitPendingAppNotices()
 	go s.readLoop()
 	s.agentLoop()
+	// Replays already accepted must queue their reply before the final drain.
+	// A replay that finishes after outputDone cannot arm the hold timer, so its
+	// response would be held and then discarded.
+	s.finishReplays()
+	s.writeMu.Lock()
+	if s.gap != nil {
+		s.commitGapLocked()
+	}
+	s.flushDeltaLocked()
+	drainErr := s.drainHeldLocked()
+	s.outputDone = true
+	s.writeMu.Unlock()
 	s.doneOnce.Do(func() { close(s.done) })
 	if c, ok := s.in.(io.Closer); ok {
 		_ = c.Close()
 	}
-	s.finishReplays()
 	closeErr := s.app.Close()
-	s.flushDelta()
 	outputErr := s.output.finish()
 	s.mu.Lock()
 	inputErr := s.inputErr
 	s.mu.Unlock()
-	return errors.Join(closeErr, outputErr, inputErr)
+	return errors.Join(closeErr, outputErr, inputErr, drainErr)
 }
 
 type replayOmission struct {
@@ -942,29 +987,74 @@ func (s *Server) handleReplay(req Request) {
 	if len(history) > 0 {
 		page.OldestSequence = history[0].sequence
 	}
-	envelope, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
-	remaining := maxOutputFrameBytes - len(envelope)
 	page.NextAfterSequence = req.AfterSequence
+	var rest []replayEvent
 	for _, ev := range history {
-		if ev.sequence <= req.AfterSequence {
-			continue
+		if ev.sequence > req.AfterSequence {
+			rest = append(rest, ev)
 		}
-		if len(ev.data)+1 > remaining {
+	}
+	// Size the page from the encoded envelope plus each event's bytes. Encoding
+	// the whole page once per event copies hundreds of megabytes on a long log.
+	empty := page
+	empty.Events = []json.RawMessage{}
+	empty.HasMore = true
+	envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
+	if envErr != nil {
+		s.respond(req, nil, fmt.Errorf("replay page cannot fit the output frame limit"))
+		return
+	}
+	// The empty page already contains "events":[]. Event bytes replace the
+	// brackets' interior. has_more false is one byte longer than true.
+	interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
+	if interior < 0 {
+		interior = 0
+	}
+	used := 0
+	for i, ev := range rest {
+		extra := len(ev.data)
+		if len(page.Events) > 0 {
+			extra++
+		}
+		if used+extra > interior {
 			page.HasMore = true
 			break
 		}
 		page.Events = append(page.Events, json.RawMessage(ev.data))
 		page.NextAfterSequence = ev.sequence
-		remaining -= len(ev.data) + 1
+		page.HasMore = i < len(rest)-1
+		used += extra
 	}
-	if err != nil || len(envelope) > maxOutputFrameBytes || (page.HasMore && len(page.Events) == 0) {
+	for len(page.Events) > 0 && !replayPageFits(req, page) {
+		page.Events = page.Events[:len(page.Events)-1]
+		page.HasMore = true
+		if n := len(page.Events); n > 0 {
+			page.NextAfterSequence = rest[n-1].sequence
+		} else {
+			page.NextAfterSequence = req.AfterSequence
+		}
+	}
+	if page.HasMore && len(page.Events) == 0 {
 		s.respond(req, nil, fmt.Errorf("replay page cannot fit the output frame limit"))
 		return
 	}
 	if !page.HasMore {
 		page.NextAfterSequence = max(req.AfterSequence, page.LatestSequence)
 	}
-	s.writeJSON(Response{ID: req.ID, Type: "response", Data: page})
+	// A page is admitted only when it fits the frame cap and the bytes still
+	// available to a response. A page that does not fit is not sent and does
+	// not detach the connection. The error goes out on the reserved path, so
+	// a queue full of deltas cannot swallow it.
+	if !s.writeReplayPage(req, page) {
+		s.respond(req, nil, fmt.Errorf("replay deferred: output has no room for this page"))
+	}
+}
+
+// replayPageFits reports whether page, once encoded as this request's
+// response, stays inside one output frame.
+func replayPageFits(req Request, page replayPage) bool {
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	return err == nil && len(line) <= maxOutputFrameBytes
 }
 
 func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, string, error) {
@@ -2468,6 +2558,33 @@ func rpcDetachGrace() time.Duration {
 	return defaultDetachGrace
 }
 
+// rpcOutputPolicy is how a slow client is treated while stdout is still open.
+// "drop" (the default) coalesces and drops deltas, then emits output_gap,
+// without failing the connection. "disconnect" restores the old behaviour of
+// failing the connection once the output bounds are exceeded.
+func rpcOutputPolicy() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_OUTPUT_POLICY"))) {
+	case outputPolicyDisconnect, "fail", "detach":
+		return outputPolicyDisconnect
+	default:
+		return outputPolicyDrop
+	}
+}
+
+// rpcDetachCancels reports whether losing stdout should cancel the active
+// turn. The default is no: the turn keeps running and persists, and a new
+// process replays it. Set HARNESS_RPC_DETACH_CANCEL=1 to cancel after the
+// detach grace. "0" and "false" keep the turn running even if a caller set
+// the variable empty-adjacent values.
+func rpcDetachCancels() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_DETACH_CANCEL"))) {
+	case "1", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) isDetached() bool {
 	s.workMu.Lock()
 	d := s.detached
@@ -2475,9 +2592,14 @@ func (s *Server) isDetached() bool {
 	return d
 }
 
-// detach stops accepting new queued turns after an output/client disconnect
-// and gives any already-running turn a bounded grace window to finish and
-// persist its transcript before cancelling.
+// detach stops accepting new queued turns after stdout fails or the client
+// disconnects. Pending dialogs fail immediately: this connection can no
+// longer answer them. The active turn is not cancelled. It keeps running and
+// persists, and a new process replays the durable log. Set
+// HARNESS_RPC_DETACH_CANCEL=1 to cancel that turn after the detach grace
+// (HARNESS_RPC_DETACH_GRACE_SECONDS, default five seconds; zero cancels at
+// once). A slow client that stays connected never reaches detach: deltas are
+// coalesced or dropped first.
 func (s *Server) detach() {
 	s.workMu.Lock()
 	s.detached = true
@@ -2492,6 +2614,9 @@ func (s *Server) detach() {
 	s.failApprovals(agent.ErrApprovalDetached)
 	s.failContinuations(agent.ErrApprovalDetached)
 	s.failQuestions(agent.ErrApprovalDetached)
+	if !s.detachCancels.Load() {
+		return
+	}
 	s.turnMu.Lock()
 	active := s.turnCancel != nil
 	s.turnMu.Unlock()
@@ -2644,9 +2769,23 @@ func (s *Server) writeEvent(ev Event) {
 		s.turnMu.Unlock()
 	}
 	ev.ConnectionID = s.connectionID
-	if (ev.Type == "text_delta" || ev.Type == "thinking_delta") && s.output != nil && s.output.pendingFrames() >= maxOutputFrames/2 {
-		s.coalesceDelta(ev)
-		return
+	if ev.Type == "text_delta" || ev.Type == "thinking_delta" {
+		if s.output != nil && !s.output.usable() {
+			return
+		}
+		s.writeMu.Lock()
+		drop := s.shouldDropDeltaLocked(ev)
+		if drop {
+			s.noteDeltaDropLocked(len(ev.Text), ev)
+		}
+		s.writeMu.Unlock()
+		if drop {
+			return
+		}
+		if s.output != nil && s.output.pressure() >= deltaCoalesceAt {
+			s.coalesceDelta(ev)
+			return
+		}
 	}
 	s.writeJSON(ev)
 }
@@ -2691,7 +2830,58 @@ func (s *Server) flushDeltaLocked() {
 	ev.Text = s.deltaBuf.String()
 	s.deltaBuf.Reset()
 	s.deltaPending = false
+	// The client is still behind. Keep the merged text and count it as a gap
+	// instead of queueing another frame the reader cannot take. A slow client
+	// that stays connected is not a reason to fail the turn.
+	if s.shouldDropDeltaLocked(ev) {
+		s.noteDeltaDropLocked(len(ev.Text), ev)
+		return
+	}
 	s.writeFrameLocked(ev)
+}
+
+// shouldDropDeltaLocked reports whether a delta must be omitted instead of
+// queued. Disconnect mode does not drop: the enqueue applies that policy and
+// fails the connection. The size is the text plus a small envelope, so a
+// multi-megabyte delta is not treated as if it were 64 KiB.
+func (s *Server) shouldDropDeltaLocked(ev Event) bool {
+	if !isStreamingDelta(ev) {
+		return false
+	}
+	if s.output == nil || !s.output.usable() || s.output.disconnectOnSaturation() {
+		return false
+	}
+	if len(s.heldOut) > 0 {
+		return true
+	}
+	return !s.output.canAdmit(deltaWireSize(ev), false)
+}
+
+func deltaWireSize(ev Event) int {
+	n := len(ev.Text) + 512
+	if n > maxOutputFrameBytes {
+		return maxOutputFrameBytes + 1
+	}
+	return n
+}
+
+func (s *Server) noteDeltaDropLocked(n int, ev Event) {
+	if n <= 0 {
+		return
+	}
+	if s.gap == nil {
+		s.gap = &outputGap{turn: ev.TurnID, request: ev.RequestID, step: ev.StepID, session: ev.Session, connection: ev.ConnectionID}
+	}
+	s.gap.dropped += n
+}
+
+type outputGap struct {
+	dropped    int
+	turn       string
+	request    string
+	step       string
+	session    string
+	connection string
 }
 
 func (s *Server) respond(req Request, data map[string]any, err error) {
@@ -2712,36 +2902,399 @@ func (s *Server) writeJSON(v any) {
 	s.writeFrameLocked(v)
 }
 
-func (s *Server) writeFrameLocked(v any) {
+// writeFrameLocked commits an event to the durable log, then queues it for
+// stdout. A delta that does not fit is not committed: it becomes part of the
+// pending output_gap. Anything else is committed even when stdout is full or
+// already dead, and the encoded bytes wait in heldOut until they can be written
+// in order.
+func (s *Server) writeFrameLocked(v any) bool {
+	s.flushHeldLocked()
+	if isStreamingDelta(v) && s.shouldDropDeltaLocked(v.(Event)) {
+		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
+		return false
+	}
+	if s.gap != nil && (gapBefore(v) || s.responseFollowsGapLocked(v)) {
+		// The gap goes out on its own when the following frame is too large for
+		// both of them to share the reserve. A response goes first only when the
+		// reserve cannot hold both; otherwise the gap precedes it.
+		s.commitGapLocked()
+	}
+	return s.commitAndSendLocked(v)
+}
+
+// responseFollowsGapLocked reports whether this response should wait for the
+// pending gap. It waits when both fit, or when the response itself cannot go
+// out yet, so the gap stays ahead of it in the hold queue.
+func (s *Server) responseFollowsGapLocked(v any) bool {
+	resp, ok := v.(Response)
+	if !ok || s.gap == nil || s.output == nil || !s.output.usable() {
+		return false
+	}
+	if len(s.heldOut) > 0 || !s.output.canAdmit(s.responseSizeLocked(resp), true) {
+		return true
+	}
+	gapLine, err1 := encodeLine(gapEvent(*s.gap))
+	resp.Sequence = s.sequence + 2
+	replyLine, err2 := encodeLine(resp)
+	if err1 != nil || err2 != nil || len(gapLine) > maxOutputFrameBytes || len(replyLine) > maxOutputFrameBytes {
+		return true
+	}
+	return s.output.canAdmitTwo(len(gapLine), len(replyLine))
+}
+
+func (s *Server) responseSizeLocked(resp Response) int {
+	resp.Sequence = s.sequence + 1
+	line, err := encodeLine(resp)
+	if err != nil {
+		return maxOutputFrameBytes + 1
+	}
+	return len(line)
+}
+
+func isStreamingDelta(v any) bool {
+	ev, ok := v.(Event)
+	return ok && (ev.Type == "text_delta" || ev.Type == "thinking_delta")
+}
+
+// commitGapLocked records the pending gap and queues it ahead of the next
+// frame. The marker is in the durable log even if stdout cannot take it yet.
+func (s *Server) commitGapLocked() {
+	if s.gap == nil {
+		return
+	}
+	g := *s.gap
+	frame, ok := s.commitLocked(gapEvent(g))
+	if !ok {
+		// Nothing was recorded. Leave the pending gap for the next attempt.
+		return
+	}
+	// The marker is in the durable log. Do not restore it if stdout then
+	// refuses the frame: the next lifecycle event would record it again.
+	s.gap = nil
+	s.sendCommittedLocked(frame)
+}
+
+func (s *Server) commitAndSendLocked(v any) bool {
+	frame, ok := s.commitLocked(v)
+	if !ok {
+		return false
+	}
+	return s.sendCommittedLocked(frame)
+}
+
+func (s *Server) sendCommittedLocked(frame wireFrame) bool {
+	if s.output == nil {
+		_, _ = s.out.Write(frame.data)
+		return true
+	}
+	if !s.output.usable() {
+		// The durable record is already committed. There is no live stdout left
+		// to catch up, so do not keep a retry timer alive.
+		return true
+	}
+	if len(s.heldOut) > 0 || !s.output.canAdmit(len(frame.data), frame.critical) {
+		if s.holdFrameLocked(frame) {
+			return true
+		}
+		return s.refuseUndeliveredLocked(frame)
+	}
+	if s.enqueueFrameLocked(frame) {
+		return true
+	}
+	if s.holdFrameLocked(frame) {
+		return true
+	}
+	return s.refuseUndeliveredLocked(frame)
+}
+
+// commitLocked assigns the sequence and, for an event, writes the durable
+// record. A streaming delta that does not fit is not assigned a sequence.
+func (s *Server) commitLocked(v any) (wireFrame, bool) {
 	s.sequence++
+	seq := s.sequence
 	switch value := v.(type) {
 	case Event:
-		value.Sequence = s.sequence
+		value.Sequence = seq
 		v = value
 	case Response:
-		value.Sequence = s.sequence
+		value.Sequence = seq
 		v = value
 	}
 	b, err := encodeLine(v)
 	if err != nil {
+		s.sequence--
 		if s.output != nil {
 			s.output.fail(fmt.Errorf("encode rpc output: %w", err))
 		}
-		return
+		return wireFrame{}, false
 	}
-	if _, isEvent := v.(Event); isEvent {
+	_, isEvent := v.(Event)
+	critical := !isEvent || criticalEventType(eventTypeOf(v))
+	if isEvent && isStreamingDelta(v) && s.output != nil && !s.output.canAdmit(len(b), false) {
+		s.sequence--
+		if s.output.disconnectOnSaturation() {
+			s.output.fail(errOutputBackpressure)
+			return wireFrame{}, false
+		}
+		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
+		return wireFrame{}, false
+	}
+	if isEvent {
 		s.retainReplayEvent(b[:len(b)-1])
+	} else if len(b) > maxOutputFrameBytes {
+		// A response larger than one frame can never be written. Say so with a
+		// small error instead of parking it at the head of the hold queue.
+		resp, _ := v.(Response)
+		short, err := encodeLine(Response{ID: resp.ID, Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
+		if err != nil || len(short) > maxOutputFrameBytes {
+			short, err = encodeLine(Response{Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
+		}
+		if err != nil || len(short) > maxOutputFrameBytes {
+			return wireFrame{}, false
+		}
+		b = short
 	}
-	if s.output != nil && s.output.usable() {
-		s.output.enqueue(b)
+	return wireFrame{data: b, critical: critical, reply: !isEvent, gap: isEvent && eventTypeOf(v) == "output_gap"}, true
+}
+
+func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
+	if frame.critical {
+		return s.output.enqueueCritical(frame.data)
+	}
+	return s.output.enqueueNormal(frame.data)
+}
+
+// holdFrameLocked queues a frame for a later stdout write. The hold shares
+// one 16 MiB budget. Ordinary events already stored for replay may be dropped
+// to stay inside it. A response, output_gap, or critical lifecycle frame is
+// never dropped; if it does not fit, the caller fails the connection.
+func (s *Server) holdFrameLocked(frame wireFrame) bool {
+	if len(frame.data) > maxOutputFrameBytes || len(frame.data) > maxHeldBytes {
+		return false
+	}
+	if s.heldBytes+len(frame.data) > maxHeldBytes {
+		s.compactHeldLocked(len(frame.data))
+	}
+	if s.heldBytes+len(frame.data) > maxHeldBytes {
+		if frame.reply || frame.gap || frame.critical {
+			return false
+		}
+		return true
+	}
+	s.heldOut = append(s.heldOut, frame)
+	s.heldBytes += len(frame.data)
+	s.armHeldTimerLocked()
+	return true
+}
+
+// compactHeldLocked drops ordinary replayable events, oldest first, in one
+// pass. Replies, gaps, and critical lifecycle frames stay.
+func (s *Server) compactHeldLocked(need int) {
+	drop := s.heldBytes + need - maxHeldBytes
+	if drop <= 0 {
 		return
 	}
-	if s.output != nil {
+	kept := make([]wireFrame, 0, s.heldLen())
+	n := 0
+	for _, old := range s.heldOut[s.heldHead:] {
+		if drop > 0 && !old.reply && !old.gap && !old.critical {
+			drop -= len(old.data)
+			continue
+		}
+		kept = append(kept, old)
+		n += len(old.data)
+	}
+	s.heldOut = kept
+	s.heldHead = 0
+	s.heldBytes = n
+}
+
+func (s *Server) drainHeldLocked() error {
+	// Replies are not the only frames the client still needs. A gap and the
+	// lifecycle events behind it are in this queue too, so keep going until the
+	// queue is empty or the deadline passes.
+	deadline := time.Now().Add(outputDrainTimeout)
+	for s.heldLen() > 0 && time.Now().Before(deadline) {
+		before := s.heldLen()
+		s.flushHeldLocked()
+		if s.heldLen() == 0 {
+			break
+		}
+		if s.heldLen() == before && s.output != nil && !s.output.usable() {
+			break
+		}
+		s.writeMu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		s.writeMu.Lock()
+	}
+	if s.heldTimer != nil {
+		s.heldTimer.Stop()
+		s.heldTimer = nil
+	}
+	if s.protectedHeldLocked() {
+		return fmt.Errorf("rpc output drain timed out: %w", errOutputBackpressure)
+	}
+	return nil
+}
+
+// outputDrainTimeout is how long shutdown waits for a held response to reach
+// the writer. Tests shorten it. The production value matches the write timeout.
+var outputDrainTimeout = outputWriteTimeout
+
+func (s *Server) protectedHeldLocked() bool {
+	for _, frame := range s.heldOut {
+		if frame.reply || frame.gap || frame.critical {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) refuseUndeliveredLocked(frame wireFrame) bool {
+	if (frame.reply || frame.gap || frame.critical) && s.output != nil && s.output.usable() {
+		s.output.fail(fmt.Errorf("rpc output hold is full: %w", errOutputBackpressure))
+	}
+	return false
+}
+
+func (s *Server) armHeldTimerLocked() {
+	if s.outputDone || s.heldTimer != nil || (s.output != nil && !s.output.usable()) {
 		return
 	}
-	// Direct, synchronous helper use in package tests. Run always installs the
-	// bounded writer before starting either producer goroutine.
-	_, _ = s.out.Write(b)
+	s.heldTimer = time.AfterFunc(10*time.Millisecond, s.flushHeldAsync)
+}
+
+func (s *Server) flushHeldAsync() {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.heldTimer = nil
+	if s.outputDone {
+		return
+	}
+	if s.output != nil && !s.output.usable() {
+		s.heldOut = nil
+		s.heldHead = 0
+		s.heldBytes = 0
+		return
+	}
+	s.flushHeldLocked()
+	if len(s.heldOut) > 0 {
+		s.armHeldTimerLocked()
+	}
+}
+
+func (s *Server) flushHeldLocked() {
+	if s.output != nil && !s.output.usable() {
+		s.heldOut = nil
+		s.heldHead = 0
+		s.heldBytes = 0
+		return
+	}
+	for s.heldLen() > 0 {
+		frame := s.heldOut[s.heldHead]
+		if len(frame.data) > maxOutputFrameBytes {
+			s.popHeldLocked()
+			continue
+		}
+		if s.output != nil && !s.output.canAdmit(len(frame.data), frame.critical) {
+			return
+		}
+		if s.output != nil && !s.enqueueFrameLocked(frame) {
+			return
+		}
+		if s.output == nil {
+			_, _ = s.out.Write(frame.data)
+		}
+		s.popHeldLocked()
+	}
+}
+
+func (s *Server) heldLen() int {
+	if s.heldHead >= len(s.heldOut) {
+		return 0
+	}
+	return len(s.heldOut) - s.heldHead
+}
+
+// popHeldLocked drops the oldest held frame in constant time and releases its
+// buffer. The dead prefix is reclaimed once it is half the slice.
+func (s *Server) popHeldLocked() {
+	if s.heldHead >= len(s.heldOut) {
+		return
+	}
+	s.heldBytes -= len(s.heldOut[s.heldHead].data)
+	if s.heldBytes < 0 {
+		s.heldBytes = 0
+	}
+	s.heldOut[s.heldHead] = wireFrame{}
+	s.heldHead++
+	if s.heldHead == len(s.heldOut) {
+		s.heldOut = nil
+		s.heldHead = 0
+		return
+	}
+	if s.heldHead > 64 && s.heldHead*2 >= len(s.heldOut) {
+		s.heldOut = append([]wireFrame(nil), s.heldOut[s.heldHead:]...)
+		s.heldHead = 0
+	}
+}
+
+type wireFrame struct {
+	data     []byte
+	critical bool
+	reply    bool // a response, which replay cannot reconstruct
+	gap      bool // output_gap; never evicted ahead of a later lifecycle frame
+}
+
+// gapBefore reports whether this frame is a boundary the client must not see
+// before learning that deltas were omitted. Streaming deltas themselves are
+// not a boundary: the marker follows the dropped run, ahead of the next
+// lifecycle or response frame. A response may still go out first when the
+// reserve cannot hold the gap and the response together; the gap then
+// precedes the next lifecycle event.
+func gapBefore(v any) bool {
+	if isStreamingDelta(v) {
+		return false
+	}
+	ev, ok := v.(Event)
+	return ok && ev.Type != "output_gap"
+}
+
+func gapEvent(g outputGap) Event {
+	return Event{
+		Type: "output_gap", Count: g.dropped, TurnID: g.turn, RequestID: g.request, StepID: g.step,
+		Session: g.session, ConnectionID: g.connection,
+		Text: "output skipped streaming deltas while the client was behind",
+	}
+}
+
+func eventTypeOf(v any) string {
+	ev, ok := v.(Event)
+	if !ok {
+		return ""
+	}
+	return ev.Type
+}
+
+// writeReplayPage sends one replay response only when the encoded page fits
+// both the frame cap and the bytes still waiting on stdout. It does not
+// detach the connection when the page does not fit; the caller returns an
+// error the client can retry.
+func (s *Server) writeReplayPage(req Request, page replayPage) bool {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	// Held frames are already committed. Send the ones that fit before judging
+	// whether this page still has room, so the check and the enqueue see the
+	// same queue.
+	s.flushHeldLocked()
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	if err != nil || len(line) > maxOutputFrameBytes {
+		return false
+	}
+	if s.output != nil && !s.output.canAdmit(len(line), true) {
+		return false
+	}
+	return s.writeFrameLocked(Response{ID: req.ID, Type: "response", Data: page})
 }
 
 // retainReplayEvent records an encoded event while writeMu is held.
@@ -3019,8 +3572,15 @@ func criticalReplayType(data []byte) bool {
 	if err := json.Unmarshal(data, &head); err != nil {
 		return false
 	}
-	switch head.Type {
-	case "turn_started", "tool_start", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled":
+	return criticalEventType(head.Type)
+}
+
+// criticalEventType is the lifecycle set that keeps a reserved output lane
+// and is never displaced by a delta. output_gap is included so the marker for
+// dropped deltas is not itself dropped.
+func criticalEventType(typ string) bool {
+	switch typ {
+	case "turn_started", "tool_start", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
 		return true
 	default:
 		return false
