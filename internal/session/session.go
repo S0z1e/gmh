@@ -43,6 +43,7 @@ type Store struct {
 	usageChainDigest     string
 	usageChainOn         bool
 	usageCommitted       []string
+	usageNotDispatched   []string
 	recoveredQuarantine  *UsageReconciliation
 }
 

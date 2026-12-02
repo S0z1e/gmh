@@ -12,6 +12,14 @@ import (
 	"minimalharness/internal/llm"
 )
 
+func writeTestPrivateJSON(path string, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0600)
+}
+
 func usageAttempt(id string, tokens int) UsageAttempt {
 	return UsageAttempt{ID: id, Request: llm.RequestTrace{ID: id, TokensComplete: true, Usage: &llm.Usage{PromptTokens: tokens, TotalTokens: tokens}}}
 }
@@ -781,7 +789,7 @@ func TestPendingQuarantinePlanRejectsOutsidePaths(t *testing.T) {
 		Dest:         filepath.Join(usageDir, usageQuarantineDir, "stolen-victim.txt"),
 		StagedHeader: outsideFile,
 	}
-	if err := writePrivateJSON(planPath, badPlan); err != nil {
+	if err := writeTestPrivateJSON(planPath, badPlan); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open("bad-plan", OpenOptions{Workspace: root}); err == nil {
@@ -985,7 +993,7 @@ func TestRecoveryRejectsInstalledHeaderMissingLegacyHistoryFlag(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Replace installed header with LegacyHistory=false.
-	if err := writePrivateJSON(path, UsageAttempt{Version: 1, LegacyHistory: false, CarryForward: plan.CarryForward}); err != nil {
+	if err := writeTestPrivateJSON(path, UsageAttempt{Version: 1, LegacyHistory: false, CarryForward: plan.CarryForward}); err != nil {
 		s.mu.Unlock()
 		t.Fatal(err)
 	}
@@ -1321,5 +1329,169 @@ func TestQuarantineKeepsATornBackupBlocking(t *testing.T) {
 	}
 	if len(report.Quarantined) != 1 || report.Quarantined[0] != path {
 		t.Fatalf("quarantine was not audited: %+v", report.Quarantined)
+	}
+}
+
+func TestOversizedValidJSONLineReportsDamagedJournalAndOpensWithRepair(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("oversized-json", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 15)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := `{"version":1,"id":"SECONDID","operation":"` + strings.Repeat("x", 70*1024) + `","request":{"id":"SECONDID"}}` + "\n"
+	if _, err := f.WriteString(oversized); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	_, openErr := Open("oversized-json", OpenOptions{Workspace: root})
+	if openErr == nil || !errors.Is(openErr, ErrUsageDamaged) || !strings.Contains(openErr.Error(), "damaged_journal") || !strings.Contains(openErr.Error(), path) || !strings.Contains(openErr.Error(), "usage-repair") {
+		t.Fatalf("unexpected error on 70 KiB line: %v", openErr)
+	}
+	repaired, err := Open("oversized-json", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatalf("Open with RepairDamagedUsage failed: %v", err)
+	}
+	defer repaired.Close()
+	recovery, err := repaired.UsageRecovery()
+	if err != nil || !recovery.RecoveryGap || len(recovery.Artifacts) != 1 || recovery.Artifacts[0].Kind != "damaged_journal" || recovery.Artifacts[0].Path != path {
+		t.Fatalf("UsageRecovery did not return structured report for 70 KiB damaged journal: %+v %v", recovery, err)
+	}
+	reconciled, err := repaired.ReconcileUsage()
+	if err != nil || !reconciled.RecoveryGap || len(reconciled.Artifacts) != 1 || reconciled.Artifacts[0].Kind != "damaged_journal" || reconciled.Artifacts[0].Path != path {
+		t.Fatalf("ReconcileUsage did not return structured report for 70 KiB damaged journal: %+v %v", reconciled, err)
+	}
+}
+
+func TestWriterChecksSealedRecordLimitBeforeAppending(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("sealed-limit", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Just under 64 KiB unsealed so sealUsageRecord pushes the final line over 64 KiB.
+	attempt := usageAttempt("TOOLONGID", 10)
+	attempt.Operation = strings.Repeat("a", (64<<10)-150)
+	if err := s.RecordUsage(attempt); err == nil {
+		t.Fatal("writer accepted a record whose sealed form exceeds 64 KiB")
+	}
+	s.Close()
+
+	reopened, err := Open("sealed-limit", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatalf("journal became unreadable after rejected oversized append: %v", err)
+	}
+	reopened.Close()
+}
+
+func TestUsageRecoveryDetectsPostLoadJournalDamageWithoutStaleCache(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("post-load-damage", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 5)); err != nil {
+		t.Fatal(err)
+	}
+	healthy, err := s.UsageRecovery()
+	if err != nil || healthy.RecoveryGap || len(healthy.Artifacts) != 0 {
+		t.Fatalf("expected healthy recovery before damage: %+v %v", healthy, err)
+	}
+	path := s.usagePathLocked()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	damaged, err := s.UsageRecovery()
+	if err != nil || !damaged.RecoveryGap || len(damaged.Artifacts) != 1 || damaged.Artifacts[0].Kind != "damaged_journal" || damaged.Artifacts[0].Path != path {
+		t.Fatalf("UsageRecovery returned stale or missing damage report: %+v %v", damaged, err)
+	}
+	// Ensure read-only UsageRecovery did not create any pending marker.
+	s.mu.Lock()
+	pending, pErr := s.pendingUsageIDsLocked()
+	s.mu.Unlock()
+	if pErr != nil || len(pending) != 0 {
+		t.Fatalf("UsageRecovery created spurious pending markers: %+v %v", pending, pErr)
+	}
+}
+
+func TestNotDispatchedNoteIsRemovedAfterReconciliation(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("note-cleanup", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "NOTSENTID"
+	if err := s.BeginUsageAttempt(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched(id); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(filepath.Dir(s.usagePathLocked()), usageReconcileDir, id+".json")
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("note not written: %v", err)
+	}
+	report, err := s.ReconcileUsage()
+	if err != nil || report.States[id] != usageStateNotDispatched || report.RecoveryGap {
+		t.Fatalf("reconcile failed: %+v %v", report, err)
+	}
+	if _, err := os.Stat(notePath); !os.IsNotExist(err) {
+		t.Fatalf("not-dispatched note was not removed after reconcile: %v", err)
+	}
+	s.Close()
+
+	reopened, err := Open("note-cleanup", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	again, err := reopened.ReconcileUsage()
+	if err != nil || len(again.States) != 0 || again.RecoveryGap {
+		t.Fatalf("reconciled note was re-reported after reopen: %+v %v", again, err)
+	}
+}
+
+func TestMarkUsageNotDispatchedRejectsSymlinkedReconcileDirectory(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	outsideDir := t.TempDir()
+	s, err := Open("sym-reconcile", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	familyDir := filepath.Dir(s.usagePathLocked())
+	if err := os.MkdirAll(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(familyDir, usageReconcileDir)); err != nil {
+		t.Skipf("symlink not permitted: %v", err)
+	}
+	if err := s.MarkUsageNotDispatched("SYMLINKID"); err == nil {
+		t.Fatal("MarkUsageNotDispatched wrote through symlinked usage-reconcile directory")
+	}
+	entries, err := os.ReadDir(outsideDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("note write escaped into symlink target: entries=%v err=%v", entries, err)
 	}
 }

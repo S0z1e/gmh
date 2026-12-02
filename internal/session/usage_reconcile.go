@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"minimalharness/internal/workspace"
 )
 
 const (
@@ -59,33 +61,154 @@ type UsageReconciliation struct {
 	LowerBoundAccepted bool               `json:"lower_bound_accepted,omitempty"`
 }
 
-func (r UsageReconciliation) blockingArtifacts() []UsageArtifact {
-	if r.Artifacts == nil {
-		return []UsageArtifact{}
-	}
-	return r.Artifacts
-}
-
-func (s *Store) reconcilePathLocked() string {
-	return filepath.Join(filepath.Dir(s.usagePathLocked()), usageReconcileDir)
-}
-
 func (s *Store) quarantinePathLocked() string {
 	return filepath.Join(filepath.Dir(s.usagePathLocked()), usageQuarantineDir)
 }
 
+// InspectUsageRecovery returns the current reconciliation report and recorded
+// totals for an existing session without acquiring a writer lease or modifying
+// any files on disk. It works on healthy, gap, and damaged journals.
+func InspectUsageRecovery(id, root string) (UsageReconciliation, UsageTotals, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	canonical, err := canonicalSessionID(id)
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	id = canonical
+	identity, err := workspace.Identify(root)
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	repo := repositoryIdentity(identity.Path)
+	path := filepath.Join(Dir(), id+".jsonl")
+	header, err := readArtifactHeader(path)
+	if os.IsNotExist(err) {
+		return UsageReconciliation{}, UsageTotals{}, fmt.Errorf("unknown session %q", id)
+	}
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	if err := checkBinding(header, identity, repo); err != nil {
+		return UsageReconciliation{}, UsageTotals{}, fmt.Errorf("session %q: %w", id, err)
+	}
+	s := &Store{ID: id, Path: path, header: header}
+	return s.inspectUsageRecoveryLocked(false)
+}
+
 // UsageRecovery identifies every persistent artifact that keeps RecoveryGap set.
-// Strict metering uses this list instead of a bare incomplete flag.
+// It inspects live disk state without mutating artifacts and returns a
+// structured report even when the usage journal is damaged.
 func (s *Store) UsageRecovery() (UsageReconciliation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return UsageReconciliation{}, os.ErrClosed
 	}
-	if err := s.loadUsageLocked(); err != nil {
+	report, _, err := s.inspectUsageRecoveryLocked(true)
+	if err != nil {
 		return UsageReconciliation{}, err
 	}
-	return s.usageRecovery, nil
+	return report, nil
+}
+
+func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReconciliation, UsageTotals, error) {
+	journal, exists, err := s.readUsageJournalWithExistenceLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	if !exists {
+		hasMessages, msgErr := s.transcriptHasMessagesLocked()
+		if msgErr != nil && !os.IsNotExist(msgErr) {
+			return UsageReconciliation{}, UsageTotals{}, msgErr
+		}
+		journal.totals.LegacyHistory = hasMessages
+	}
+	pending, err := s.pendingUsageIDsLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	backups, err := recoveryBackups(s.usagePathLocked())
+	if os.IsNotExist(err) {
+		backups, err = nil, nil
+	}
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	noteIDs, err := s.listNotDispatchedNotesLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	states := map[string]string{}
+	for id := range pending {
+		if journal.ids[id] {
+			states[id] = usageStateCommitted
+			continue
+		}
+		noted, err := s.notDispatchedUsageLocked(id)
+		if err != nil {
+			return UsageReconciliation{}, UsageTotals{}, err
+		}
+		if noted {
+			states[id] = usageStateNotDispatched
+			continue
+		}
+		states[id] = usageStateUnknown
+	}
+	if includeSessionMemory {
+		for _, id := range s.usageCommitted {
+			if _, seen := states[id]; !seen {
+				states[id] = usageStateCommitted
+			}
+		}
+		for _, id := range s.usageNotDispatched {
+			if _, seen := states[id]; !seen {
+				states[id] = usageStateNotDispatched
+			}
+		}
+	}
+	for _, id := range noteIDs {
+		if states[id] == "" {
+			states[id] = usageStateNotDispatched
+		}
+	}
+	report := UsageReconciliation{
+		SessionID:          s.ID,
+		RecordedAt:         time.Now().UTC(),
+		States:             states,
+		ChainSequences:     journal.sequences,
+		CarryForward:       journal.carryForward,
+		LowerBoundAccepted: journal.totals.LowerBoundBaselineReady(),
+	}
+	for id, state := range states {
+		if state != usageStateUnknown {
+			continue
+		}
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   filepath.Join(filepath.Dir(s.usagePathLocked()), usagePendingPrefix+id),
+			Kind:   "pending_marker",
+			Reason: "unmatched crash or discontinuity marker; usage may have been spent",
+		})
+	}
+	for _, path := range backups {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   path,
+			Kind:   "recovery_backup",
+			Reason: "torn tail retained as evidence; RecoveryGap stays until quarantine",
+		})
+	}
+	if journal.damaged {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.usagePathLocked(),
+			Kind:   "damaged_journal",
+			Reason: journal.damageReason,
+		})
+	}
+	slices.SortFunc(report.Artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
+	report.RecoveryGap = len(report.Artifacts) > 0
+	journal.totals.RecoveryGap = report.RecoveryGap
+	return report, journal.totals, nil
 }
 
 // ReconcileUsage clears markers whose journal record is already committed and
@@ -98,11 +221,11 @@ func (s *Store) ReconcileUsage() (UsageReconciliation, error) {
 		return UsageReconciliation{}, os.ErrClosed
 	}
 	if s.usageWriteFailed {
-		if err := s.reopenUsageAfterWriteFailureLocked(); err != nil {
+		if err := s.reopenUsageAfterWriteFailureLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
 			return UsageReconciliation{}, err
 		}
 	}
-	if err := s.loadUsageLocked(); err != nil {
+	if err := s.loadUsageLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
 		return UsageReconciliation{}, err
 	}
 	return s.reconcileUsageLocked(usageRepairClearMarker)
@@ -132,6 +255,7 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 			if err := s.clearPendingUsageLocked(id); err != nil {
 				return UsageReconciliation{}, err
 			}
+			s.rememberCommitted(id)
 			cleared = append(cleared, id)
 			continue
 		}
@@ -144,6 +268,10 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 			if err := s.clearPendingUsageLocked(id); err != nil {
 				return UsageReconciliation{}, err
 			}
+			if err := s.clearNotDispatchedUsageLocked(id); err != nil {
+				return UsageReconciliation{}, err
+			}
+			s.rememberNotDispatched(id)
 			cleared = append(cleared, id)
 			continue
 		}
@@ -156,22 +284,26 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 		states[id] = usageStateCommitted
 		cleared = append(cleared, id)
 	}
-	notes, err := os.ReadDir(s.reconcilePathLocked())
-	if err != nil && !os.IsNotExist(err) {
-		return UsageReconciliation{}, err
-	}
-	for _, note := range notes {
-		id := strings.TrimSuffix(note.Name(), ".json")
-		if !validBackupID(id) || states[id] != "" {
+	for _, id := range s.usageNotDispatched {
+		if _, seen := states[id]; seen {
 			continue
 		}
-		noted, err := s.notDispatchedUsageLocked(id)
-		if err != nil {
+		states[id] = usageStateNotDispatched
+		cleared = append(cleared, id)
+	}
+	noteIDs, err := s.listNotDispatchedNotesLocked()
+	if err != nil {
+		return UsageReconciliation{}, err
+	}
+	for _, id := range noteIDs {
+		if states[id] == "" {
+			states[id] = usageStateNotDispatched
+			cleared = append(cleared, id)
+		}
+		if err := s.clearNotDispatchedUsageLocked(id); err != nil {
 			return UsageReconciliation{}, err
 		}
-		if noted {
-			states[id] = usageStateNotDispatched
-		}
+		s.rememberNotDispatched(id)
 	}
 	slices.Sort(cleared)
 	report := UsageReconciliation{
@@ -322,15 +454,29 @@ func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJourn
 }
 
 func (s *Store) readUsageJournalLocked() (usageJournalScan, error) {
-	f, err := s.openUsageLocked(false)
+	scan, _, err := s.readUsageJournalWithExistenceLocked()
+	return scan, err
+}
+
+func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, error) {
+	f, err := s.openUsageReadOnlyLocked()
 	if os.IsNotExist(err) {
-		return usageJournalScan{ids: map[string]bool{}}, nil
+		return usageJournalScan{ids: map[string]bool{}}, false, nil
 	}
 	if err != nil {
-		return usageJournalScan{}, err
+		return usageJournalScan{}, false, err
 	}
 	defer f.Close()
-	return scanUsageJournal(f, nil)
+	scan, err := scanUsageJournal(f, nil)
+	if err != nil {
+		return usageJournalScan{}, true, err
+	}
+	if !scan.hasHeader && !scan.hasNonHeader && !scan.damaged {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+			scan.totals.LegacyHistory = true
+		}
+	}
+	return scan, true, nil
 }
 
 // MarkUsageNotDispatched records that a pending marker was abandoned before
@@ -345,22 +491,38 @@ func (s *Store) MarkUsageNotDispatched(id string) error {
 	if !validBackupID(id) {
 		return fmt.Errorf("invalid pending usage identity")
 	}
-	dir := s.reconcilePathLocked()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(true)
+	if err != nil {
 		return err
 	}
-	return writePrivateJSON(filepath.Join(dir, id+".json"), map[string]string{
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, true)
+	if err != nil {
+		return err
+	}
+	defer reconcileRoot.Close()
+	return writePrivateJSONInRoot(reconcileRoot, id+".json", map[string]string{
 		"id": id, "state": usageStateNotDispatched,
 	})
 }
 
-func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
-	data, err := os.ReadFile(filepath.Join(s.reconcilePathLocked(), id+".json"))
-	if os.IsNotExist(err) {
-		return false, nil
+func readNotDispatchedNoteInRoot(reconcileRoot *os.Root, id string) (bool, error) {
+	name := id + ".json"
+	info, err := checkRootRegularOrMissing(reconcileRoot, name, "reconcile note")
+	if err != nil || info == nil {
+		return false, err
 	}
+	f, err := reconcileRoot.OpenFile(name, os.O_RDONLY|imageBlobReadFlags, 0)
 	if err != nil {
 		return false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 4096+1))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return false, errors.Join(readErr, closeErr)
+	}
+	if len(data) > 4096 {
+		return false, fmt.Errorf("reconcile note %s exceeds size limit", name)
 	}
 	var note struct {
 		ID    string `json:"id"`
@@ -370,6 +532,109 @@ func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
 		return false, err
 	}
 	return note.ID == id && note.State == usageStateNotDispatched, nil
+}
+
+func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
+	if !validBackupID(id) {
+		return false, nil
+	}
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer reconcileRoot.Close()
+	return readNotDispatchedNoteInRoot(reconcileRoot, id)
+}
+
+func (s *Store) clearNotDispatchedUsageLocked(id string) error {
+	if !validBackupID(id) {
+		return nil
+	}
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer reconcileRoot.Close()
+	if err := reconcileRoot.Remove(id + ".json"); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return syncRootDirectory(reconcileRoot)
+}
+
+func (s *Store) listNotDispatchedNotesLocked() ([]string, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer reconcileRoot.Close()
+	dirFile, err := reconcileRoot.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(100001)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if len(entries) > 100000 {
+		return nil, fmt.Errorf("too many reconcile notes")
+	}
+	var ids []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if !validBackupID(id) {
+			continue
+		}
+		noted, err := readNotDispatchedNoteInRoot(reconcileRoot, id)
+		if err != nil {
+			return nil, err
+		}
+		if noted {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
 }
 
 // RepairUsage quarantines backups and damaged journals, or a named unknown
@@ -409,6 +674,14 @@ func (s *Store) RepairUsageWithOptions(action, artifact string, opts UsageRepair
 			return UsageReconciliation{}, err
 		}
 		if !staged {
+			clean, base, _ := s.validateUsageArtifactPathLocked(artifact)
+			handled, checkErr := s.artifactPreviouslyHandledLocked(clean, base)
+			if checkErr != nil {
+				return UsageReconciliation{}, checkErr
+			}
+			if !handled {
+				return UsageReconciliation{}, fmt.Errorf("usage artifact %s does not exist: %w", clean, os.ErrNotExist)
+			}
 			report, err := s.reconcileUsageLocked(action)
 			if err != nil {
 				return UsageReconciliation{}, err
@@ -1097,39 +1370,85 @@ func (s *Store) hasCommittedAcceptAuditLocked(attemptID string) bool {
 	return false
 }
 
-func writePrivateJSONNoRename(path string, v any) error {
-	data, err := json.Marshal(v)
+func (s *Store) artifactPreviouslyHandledLocked(clean, base string) (bool, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
-	data = append(data, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
+	defer familyRoot.Close()
+	qRoot, qErr := openSessionChildDirRoot(familyRoot, usageQuarantineDir, false)
+	if qErr != nil && !os.IsNotExist(qErr) {
+		return false, qErr
 	}
-	_, writeErr := f.Write(data)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		os.Remove(path)
-		return errors.Join(writeErr, syncErr, closeErr)
+	if qRoot != nil {
+		defer qRoot.Close()
+		qDir, err := qRoot.Open(".")
+		if err != nil {
+			return false, err
+		}
+		entries, readErr := qDir.ReadDir(100001)
+		_ = qDir.Close()
+		if readErr != nil && readErr != io.EOF {
+			return false, readErr
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), "-"+base) {
+				return true, nil
+			}
+		}
 	}
-	return nil
+	var pendingID string
+	if strings.HasPrefix(base, usagePendingPrefix) {
+		pendingID = strings.TrimPrefix(base, usagePendingPrefix)
+		journal, jErr := s.readUsageJournalLocked()
+		if jErr == nil && journal.ids[pendingID] {
+			return true, nil
+		}
+		if slices.Contains(s.usageCommitted, pendingID) || slices.Contains(s.usageNotDispatched, pendingID) {
+			return true, nil
+		}
+		if noted, nErr := s.notDispatchedUsageLocked(pendingID); nErr == nil && noted {
+			return true, nil
+		}
+	}
+	return s.hasAuditedUsageArtifactLocked(clean, base, pendingID), nil
 }
 
-func writePrivateJSON(path string, v any) error {
-	temp := path + ".tmp-" + rand.Text()
-	if err := writePrivateJSONNoRename(temp, v); err != nil {
-		return err
+func (s *Store) hasAuditedUsageArtifactLocked(clean, base, pendingID string) bool {
+	f, err := os.Open(s.AuditPath())
+	if err != nil {
+		return false
 	}
-	if err := os.Rename(temp, path); err != nil {
-		os.Remove(temp)
-		return err
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 4096), 4<<20)
+	for sc.Scan() {
+		var rec struct {
+			Kind   string              `json:"kind"`
+			Report UsageReconciliation `json:"report"`
+		}
+		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Kind != "usage_reconciliation" {
+			continue
+		}
+		for _, q := range rec.Report.Quarantined {
+			if filepath.Clean(q) == clean || filepath.Base(q) == base {
+				return true
+			}
+		}
+		if pendingID != "" {
+			if slices.Contains(rec.Report.Cleared, pendingID) || rec.Report.States[pendingID] != "" {
+				return true
+			}
+		}
 	}
-	return syncRecoveryDirectory(filepath.Dir(path))
+	return false
 }
 
-func formatUsageArtifacts(artifacts []UsageArtifact) string {
+// FormatUsageArtifacts formats blocking usage artifacts as a semicolon-separated summary.
+func FormatUsageArtifacts(artifacts []UsageArtifact) string {
 	if len(artifacts) == 0 {
 		return "none"
 	}
@@ -1146,7 +1465,7 @@ func BlockingUsageError(artifacts []UsageArtifact) error {
 	if len(artifacts) == 0 {
 		return nil
 	}
-	return fmt.Errorf("strict metering blocked by %s; repair: harness usage-repair --root <project> --session <id> --quarantine <artifact>", formatUsageArtifacts(artifacts))
+	return fmt.Errorf("strict metering blocked by %s; repair: harness usage-repair --root <project> --session <id> --quarantine <artifact>", FormatUsageArtifacts(artifacts))
 }
 
 // IncompleteUsageError formats an actionable strict-metering failure when no

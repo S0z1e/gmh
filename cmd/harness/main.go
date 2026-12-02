@@ -53,9 +53,15 @@ func main() {
 	flag.Var(&images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
 	flag.Var(&files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
 	flag.Parse()
-	if len(flag.Args()) > 0 && flag.Arg(0) == "usage-repair" {
-		runUsageRepair(flag.Args()[1:])
-		return
+	if len(flag.Args()) > 0 {
+		switch flag.Arg(0) {
+		case "usage-repair":
+			runUsageRepair(flag.Args()[1:])
+			return
+		case "usage-status":
+			runUsageRepair(append([]string{"--list"}, flag.Args()[1:]...))
+			return
+		}
 	}
 	if *viewSessionID != "" {
 		if *rpcMode || *printMode != "" || *resume != "" || *steal || *sessionID != "" || *rebindSession || len(files) > 0 {

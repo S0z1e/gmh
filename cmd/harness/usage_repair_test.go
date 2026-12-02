@@ -127,13 +127,20 @@ func TestUsageRepairBackupQuarantineIsIdempotent(t *testing.T) {
 	if err := usageRepair(args, &stdout, &stderr); err != nil {
 		t.Fatalf("repair: %v\n%s", err, stderr.String())
 	}
+	if !strings.Contains(stdout.String(), "quarantined "+bakPath) {
+		t.Fatalf("first repair did not report quarantine: %s", stdout.String())
+	}
 	stdout.Reset()
 	stderr.Reset()
 	if err := usageRepair(args, &stdout, &stderr); err != nil {
 		t.Fatalf("second repair: %v\n%s", err, stderr.String())
 	}
-	if !bytes.Contains(stdout.Bytes(), []byte("recovery gap cleared")) {
-		t.Fatalf("stdout=%s", stdout.String())
+	secondOut := stdout.String()
+	if strings.Contains(secondOut, "quarantined ") {
+		t.Fatalf("second repair falsely reported quarantine: %s", secondOut)
+	}
+	if !strings.Contains(secondOut, "already absent") || !strings.Contains(secondOut, "recovery gap cleared") {
+		t.Fatalf("stdout=%s", secondOut)
 	}
 }
 
@@ -189,5 +196,179 @@ func TestUsageRepairDoesNotClearWhenUnpricedAttemptsBlockCostCaps(t *testing.T) 
 	}
 	if !strings.Contains(stdout.String(), "persisted lower-bound usage baseline ready") || strings.Contains(stdout.String(), "strict metering unblocked") || strings.Contains(stdout.String(), "recovery gap cleared") {
 		t.Fatalf("stdout=%s", stdout.String())
+	}
+}
+
+func TestUsageRepairNeverExistedPathFails(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("missing-artifact", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUsage(session.UsageAttempt{ID: "FIRSTID", Request: llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, Usage: &llm.Usage{TotalTokens: 1}}}); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Join(session.Dir(), store.OutputID())
+	store.Close()
+
+	for _, missing := range []string{
+		filepath.Join(familyDir, "usage-pending-TYPOID"),
+		filepath.Join(familyDir, "usage.jsonl-torn-TYPOID.bak"),
+	} {
+		var stdout, stderr bytes.Buffer
+		err := usageRepair([]string{"--session", "missing-artifact", "--root", root, "--quarantine", missing}, &stdout, &stderr)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("missing artifact %s returned %v, want os.ErrNotExist", missing, err)
+		}
+		if strings.Contains(stdout.String(), "quarantined") {
+			t.Fatalf("printed quarantined for nonexistent artifact: %s", stdout.String())
+		}
+	}
+}
+
+func TestUsageRepairListOnHealthyGapAndDamagedJournals(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+
+	// 1. Healthy journal: --list reports healthy without mutating or requiring writer lock.
+	store, err := session.Open("list-healthy", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := 0.01
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:               "FIRSTID",
+		EstimateUSD:      &cost,
+		ExactEstimateUSD: "1/100",
+		Request:          llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, PriceCountsComplete: true, Usage: &llm.Usage{TotalTokens: 12}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "list-healthy", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("list healthy while open failed: %v\n%s", err, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "recovery_gap=false") || !strings.Contains(out, "blocking artifacts: none") || !strings.Contains(out, "status: healthy") {
+		t.Fatalf("unexpected healthy --list output: %s", out)
+	}
+	store.Close()
+
+	// 2. Gap journal (pending marker + torn backup): --list names artifacts and leaves files untouched.
+	gapStore, err := session.Open("list-gap", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gapStore.RecordUsage(session.UsageAttempt{ID: "COMMITTEDID", Request: llm.RequestTrace{ID: "COMMITTEDID", TokensComplete: true, Usage: &llm.Usage{TotalTokens: 5}}}); err != nil {
+		t.Fatal(err)
+	}
+	gapFamily := filepath.Join(session.Dir(), gapStore.OutputID())
+	pendingPath := filepath.Join(gapFamily, "usage-pending-UNKNOWNID")
+	if err := os.WriteFile(pendingPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	backupPath := filepath.Join(gapFamily, "usage.jsonl-torn-BACKUPID.bak")
+	if err := os.WriteFile(backupPath, []byte("torn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	gapStore.Close()
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "list-gap", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("list gap failed: %v\n%s", err, stderr.String())
+	}
+	out = stdout.String()
+	if !strings.Contains(out, "recovery_gap=true") || !strings.Contains(out, pendingPath) || !strings.Contains(out, "pending_marker") || !strings.Contains(out, backupPath) || !strings.Contains(out, "recovery_backup") {
+		t.Fatalf("unexpected gap --list output: %s", out)
+	}
+	if _, err := os.Stat(pendingPath); err != nil {
+		t.Fatalf("read-only --list removed pending marker: %v", err)
+	}
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("read-only --list removed backup: %v", err)
+	}
+
+	// 3. Damaged journal (including 70 KiB valid JSON line): --list works and names damaged_journal without modifying it.
+	dmgStore, err := session.Open("list-damaged", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dmgPath := filepath.Join(session.Dir(), dmgStore.OutputID(), "usage.jsonl")
+	dmgStore.Close()
+	if err := os.MkdirAll(filepath.Dir(dmgPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	oversized := `{"version":1,"id":"BIGID","operation":"` + strings.Repeat("a", 70*1024) + `","request":{"id":"BIGID"}}` + "\n"
+	if err := os.WriteFile(dmgPath, []byte(oversized), 0600); err != nil {
+		t.Fatal(err)
+	}
+	beforeBytes, err := os.ReadFile(dmgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "list-damaged", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("list damaged failed: %v\n%s", err, stderr.String())
+	}
+	out = stdout.String()
+	if !strings.Contains(out, "recovery_gap=true") || !strings.Contains(out, dmgPath) || !strings.Contains(out, "damaged_journal") || !strings.Contains(out, "--quarantine") {
+		t.Fatalf("unexpected damaged --list output: %s", out)
+	}
+	afterBytes, err := os.ReadFile(dmgPath)
+	if err != nil || !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatalf("--list modified damaged journal")
+	}
+}
+
+func TestUsageRepairReconcileCommandClearsCommittedAndNotDispatched(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("reconcile-cli", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := 0.01
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:               "FIRSTID",
+		EstimateUSD:      &cost,
+		ExactEstimateUSD: "1/100",
+		Request:          llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, PriceCountsComplete: true, Usage: &llm.Usage{TotalTokens: 3}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginUsageAttempt("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Join(session.Dir(), store.OutputID())
+	committedMarker := filepath.Join(familyDir, "usage-pending-FIRSTID")
+	if err := os.WriteFile(committedMarker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "reconcile-cli", "--root", root, "--reconcile"}, &stdout, &stderr); err != nil {
+		t.Fatalf("reconcile failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "reconciled") || !strings.Contains(stdout.String(), "recovery gap cleared") {
+		t.Fatalf("unexpected reconcile stdout: %s", stdout.String())
+	}
+	if _, err := os.Stat(committedMarker); !os.IsNotExist(err) {
+		t.Fatalf("committed marker survived reconcile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(familyDir, "usage-reconcile", "NOTSENTID.json")); !os.IsNotExist(err) {
+		t.Fatalf("not-dispatched note survived reconcile: %v", err)
 	}
 }
