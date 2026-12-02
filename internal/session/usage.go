@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -385,7 +386,19 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("usage journal must be a regular file: %v", err)
 	}
+	if err := checkUsageLineLimit(f); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return s.damagedJournal("usage journal record exceeds 64 KiB limit")
+		}
+		return err
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		return err
+	}
 	if err := recoverTail(f); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return s.damagedJournal("usage journal record exceeds 64 KiB limit")
+		}
 		return s.damagedJournal(err.Error())
 	}
 	if _, err := f.Seek(0, 0); err != nil {
@@ -399,13 +412,11 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if err != nil {
 		return err
 	}
+	var committedPending []string
 	scan, err := scanUsageJournal(f, func(a UsageAttempt) error {
 		if a.ID != "" && pending[a.ID] {
-			if err := s.clearPendingUsageLocked(a.ID); err != nil {
-				return err
-			}
+			committedPending = append(committedPending, a.ID)
 			delete(pending, a.ID)
-			s.rememberCommitted(a.ID)
 		}
 		return nil
 	})
@@ -417,6 +428,7 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	}
 	// A marker removed before dispatch is not missing usage. Clear it on open
 	// so a crash cannot leave RecoveryGap set for a request that never left.
+	var notDispatchedPending []string
 	for id := range pending {
 		noted, err := s.notDispatchedUsageLocked(id)
 		if err != nil {
@@ -425,10 +437,39 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		if !noted {
 			continue
 		}
-		if err := s.clearPendingUsageLocked(id); err != nil {
+		notDispatchedPending = append(notDispatchedPending, id)
+		delete(pending, id)
+	}
+	if len(committedPending) > 0 || len(notDispatchedPending) > 0 {
+		autoStates := map[string]string{}
+		autoCleared := make([]string, 0, len(committedPending)+len(notDispatchedPending))
+		for _, id := range committedPending {
+			autoStates[id] = usageStateCommitted
+			autoCleared = append(autoCleared, id)
+		}
+		for _, id := range notDispatchedPending {
+			autoStates[id] = usageStateNotDispatched
+			autoCleared = append(autoCleared, id)
+		}
+		slices.Sort(autoCleared)
+		if err := s.recordReconciledHistoryLocked(usageRepairClearMarker, autoStates, autoCleared, nil, false); err != nil {
 			return err
 		}
-		delete(pending, id)
+		for _, id := range committedPending {
+			if err := s.clearPendingUsageLocked(id); err != nil {
+				return err
+			}
+			s.rememberCommitted(id)
+		}
+		for _, id := range notDispatchedPending {
+			if err := s.clearPendingUsageLocked(id); err != nil {
+				return err
+			}
+			if err := s.clearNotDispatchedUsageLocked(id); err != nil {
+				return err
+			}
+			s.rememberNotDispatched(id)
+		}
 	}
 	if !scan.hasHeader && !scan.hasNonHeader {
 		// An empty file is not history. It is created before the first request
@@ -588,6 +629,26 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	if err := f.Chmod(0600); err != nil {
 		return err
 	}
+	// Journals that already contain unchained records stay unchained. Sealing
+	// only the new tail would look like a deleted middle record on reopen.
+	// Check the 64 KiB limit after sealing so a line cannot outgrow the scanner.
+	seal := s.usageChainOn || info.Size() == 0
+	nextSeq := s.usageChainSeq + 1
+	prevDigest := s.usageChainDigest
+	if info.Size() == 0 {
+		nextSeq = 1
+		prevDigest = ""
+	}
+	if seal {
+		sealed, _, err := sealUsageRecord(data, nextSeq, prevDigest)
+		if err != nil {
+			return err
+		}
+		if len(sealed) >= 64<<10 {
+			return fmt.Errorf("usage record exceeds limit")
+		}
+		data = sealed
+	}
 	if info.Size() == 0 {
 		header, err := json.Marshal(UsageAttempt{Version: 1, LegacyHistory: legacyHistory})
 		if err != nil {
@@ -603,17 +664,6 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
-	}
-	// Journals that already contain unchained records stay unchained. Sealing
-	// only the new tail would look like a deleted middle record on reopen.
-	// info.Size is the size before the header write, so a brand-new journal is
-	// zero here even after the header lands.
-	if s.usageChainOn || info.Size() == 0 {
-		sealed, _, err := sealUsageRecord(data, s.usageChainSeq+1, s.usageChainDigest)
-		if err != nil {
-			return err
-		}
-		data = sealed
 	}
 	if usageAppendFault != nil {
 		if err := usageAppendFault(); err != nil {
@@ -793,6 +843,43 @@ func (s *Store) openUsageLocked(create bool) (*os.File, error) {
 	return f, nil
 }
 
+func (s *Store) openUsageReadOnlyLocked() (*os.File, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if err != nil {
+		return nil, err
+	}
+	defer familyRoot.Close()
+	current, err := familyRoot.Lstat("usage.jsonl")
+	if err != nil {
+		return nil, err
+	}
+	if !current.Mode().IsRegular() {
+		return nil, fmt.Errorf("usage journal must be a regular file without symlinks")
+	}
+	f, err := familyRoot.OpenFile("usage.jsonl", os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("invalid usage journal: %v", err)
+	}
+	if err := checkTranscriptLinks(f); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func checkUsageLineLimit(r io.Reader) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 4096), 64<<10)
+	for sc.Scan() {
+	}
+	return sc.Err()
+}
+
 // TokenCountsComplete describes measured coverage separately from whether the
 // writer/journal is available. A recovery backup is durable evidence that a
 // final attempt was lost, even after its invalid tail has been truncated.
@@ -877,6 +964,15 @@ func (s *Store) rememberCommitted(id string) {
 		}
 	}
 	s.usageCommitted = append(s.usageCommitted, id)
+}
+
+func (s *Store) rememberNotDispatched(id string) {
+	for _, existing := range s.usageNotDispatched {
+		if existing == id {
+			return
+		}
+	}
+	s.usageNotDispatched = append(s.usageNotDispatched, id)
 }
 
 func usageArtifactsLocked(journalPath string, pending map[string]bool, backups []string) []UsageArtifact {

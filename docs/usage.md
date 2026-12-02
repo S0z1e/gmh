@@ -99,7 +99,14 @@
   schedule at all is not enforced: status, `/usage`, and the turn outcome say
   the cap is not enforced and must not present a zero subtotal as a met cap. A damaged usage journal, torn-tail backup, or unmatched
   pending marker keeps that gap until it is quarantined:
-  `harness usage-repair --root <project> --session <id> --quarantine <artifact>`.
+  `harness usage-repair --root <project> --session <id> --list` (or `harness usage-status --root <project> --session <id>`)
+  prints the reconciliation report and blocking artifacts without changing
+  anything, including on damaged journals; `--reconcile` clears committed and
+  not-dispatched markers and writes the reconciliation audit entry. `harness
+  usage-repair --root <project> --session <id> --quarantine <artifact>` moves
+  the named artifact aside (`quarantined <artifact>` when moved, `already absent:
+  <artifact>` on an idempotent rerun, or nonzero for a path that never
+  existed).
   The strict error names the artifact. Quarantine moves the artifact aside into
   `usage-quarantine/` and keeps the bytes; it does not delete evidence. When
   quarantining a damaged `usage.jsonl`, the verified valid prefix (tokens,

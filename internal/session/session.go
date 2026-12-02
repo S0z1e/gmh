@@ -43,6 +43,7 @@ type Store struct {
 	usageChainDigest     string
 	usageChainOn         bool
 	usageCommitted       []string
+	usageNotDispatched   []string
 	recoveredQuarantine  *UsageReconciliation
 }
 
@@ -175,6 +176,8 @@ func (s *Store) lockClosedStore() (func(), error) {
 	}, nil
 }
 
+var errAuditPathOccupied = errors.New("audit path belongs to another session")
+
 func openAuditSidecar(path string) (*os.File, error) {
 	id := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	if _, err := recoverOperations(id); err != nil {
@@ -182,7 +185,7 @@ func openAuditSidecar(path string) (*os.File, error) {
 	}
 	header, err := readArtifactHeader(path)
 	if err == nil && header != nil {
-		return nil, fmt.Errorf("audit path belongs to another session")
+		return nil, errAuditPathOccupied
 	}
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
