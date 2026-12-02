@@ -21,13 +21,13 @@ const (
 	usageReconcileHistoryFile = "usage-reconciled.jsonl"
 	usageQuarantineDir        = "usage-quarantine"
 	usageQuarantinePlanFile   = "usage-quarantine-pending.json"
-	maxQuarantinePlanBytes  = 4 << 20
-	usageStateCommitted     = "committed"
-	usageStateNotDispatched = "not_dispatched"
-	usageStateUnknown       = "unknown"
-	usageRepairQuarantine   = "quarantine"
-	usageRepairClearMarker  = "clear_marker"
-	UsageRepairQuarantine   = usageRepairQuarantine
+	maxQuarantinePlanBytes    = 4 << 20
+	usageStateCommitted       = "committed"
+	usageStateNotDispatched   = "not_dispatched"
+	usageStateUnknown         = "unknown"
+	usageRepairQuarantine     = "quarantine"
+	usageRepairClearMarker    = "clear_marker"
+	UsageRepairQuarantine     = usageRepairQuarantine
 )
 
 // UsageArtifact is one durable file that still blocks complete metering.
