@@ -12,19 +12,22 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"minimalharness/internal/workspace"
 )
 
 const (
-	usageReconcileDir       = "usage-reconcile"
-	usageQuarantineDir      = "usage-quarantine"
-	usageQuarantinePlanFile = "usage-quarantine-pending.json"
-	maxQuarantinePlanBytes  = 4 << 20
-	usageStateCommitted     = "committed"
-	usageStateNotDispatched = "not_dispatched"
-	usageStateUnknown       = "unknown"
-	usageRepairQuarantine   = "quarantine"
-	usageRepairClearMarker  = "clear_marker"
-	UsageRepairQuarantine   = usageRepairQuarantine
+	usageReconcileDir         = "usage-reconcile"
+	usageReconcileHistoryFile = "usage-reconciled.jsonl"
+	usageQuarantineDir        = "usage-quarantine"
+	usageQuarantinePlanFile   = "usage-quarantine-pending.json"
+	maxQuarantinePlanBytes    = 4 << 20
+	usageStateCommitted       = "committed"
+	usageStateNotDispatched   = "not_dispatched"
+	usageStateUnknown         = "unknown"
+	usageRepairQuarantine     = "quarantine"
+	usageRepairClearMarker    = "clear_marker"
+	UsageRepairQuarantine     = usageRepairQuarantine
 )
 
 // UsageArtifact is one durable file that still blocks complete metering.
@@ -57,35 +60,188 @@ type UsageReconciliation struct {
 	CarryForward       *UsageCarryForward `json:"carry_forward,omitempty"`
 	HealthyOverride    bool               `json:"healthy_override,omitempty"`
 	LowerBoundAccepted bool               `json:"lower_bound_accepted,omitempty"`
-}
-
-func (r UsageReconciliation) blockingArtifacts() []UsageArtifact {
-	if r.Artifacts == nil {
-		return []UsageArtifact{}
-	}
-	return r.Artifacts
-}
-
-func (s *Store) reconcilePathLocked() string {
-	return filepath.Join(filepath.Dir(s.usagePathLocked()), usageReconcileDir)
+	RecoveredPriorPlan bool               `json:"-"`
 }
 
 func (s *Store) quarantinePathLocked() string {
 	return filepath.Join(filepath.Dir(s.usagePathLocked()), usageQuarantineDir)
 }
 
+// InspectUsageRecovery returns the current reconciliation report and recorded
+// totals for an existing session without acquiring a writer lease or modifying
+// any files on disk. It works on healthy, gap, and damaged journals.
+func InspectUsageRecovery(id, root string) (UsageReconciliation, UsageTotals, error) {
+	if err := ValidateSessionID(id); err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	canonical, err := canonicalSessionID(id)
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	id = canonical
+	identity, err := workspace.Identify(root)
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	repo := repositoryIdentity(identity.Path)
+	path := filepath.Join(Dir(), id+".jsonl")
+	header, err := readArtifactHeader(path)
+	if os.IsNotExist(err) {
+		return UsageReconciliation{}, UsageTotals{}, fmt.Errorf("unknown session %q", id)
+	}
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	if err := checkBinding(header, identity, repo); err != nil {
+		return UsageReconciliation{}, UsageTotals{}, fmt.Errorf("session %q: %w", id, err)
+	}
+	s := &Store{ID: id, Path: path, header: header}
+	return s.inspectUsageRecoveryLocked(false)
+}
+
 // UsageRecovery identifies every persistent artifact that keeps RecoveryGap set.
-// Strict metering uses this list instead of a bare incomplete flag.
+// It inspects live disk state without mutating artifacts and returns a
+// structured report even when the usage journal is damaged.
 func (s *Store) UsageRecovery() (UsageReconciliation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return UsageReconciliation{}, os.ErrClosed
 	}
-	if err := s.loadUsageLocked(); err != nil {
+	report, _, err := s.inspectUsageRecoveryLocked(true)
+	if err != nil {
 		return UsageReconciliation{}, err
 	}
-	return s.usageRecovery, nil
+	return report, nil
+}
+
+func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReconciliation, UsageTotals, error) {
+	journal, exists, err := s.readUsageJournalWithExistenceLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	if !exists {
+		hasMessages, msgErr := s.transcriptHasMessagesLocked()
+		if msgErr != nil && !os.IsNotExist(msgErr) {
+			return UsageReconciliation{}, UsageTotals{}, msgErr
+		}
+		journal.totals.LegacyHistory = hasMessages
+	}
+	planAssess, planErr := s.readPendingQuarantinePlanReadOnlyLocked()
+	if planErr == nil && planAssess.exists && planAssess.resumable && planAssess.plan.CarryForward != nil && !exists {
+		journal.totals.LegacyHistory = journal.totals.LegacyHistory || planAssess.plan.LegacyHistory
+		if journal.carryForward == nil {
+			journal.carryForward = planAssess.plan.CarryForward
+			_ = journal.totals.addCarryForward(planAssess.plan.CarryForward)
+		}
+	}
+	pending, err := s.pendingUsageIDsLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	backups, err := recoveryBackups(s.usagePathLocked())
+	if os.IsNotExist(err) {
+		backups, err = nil, nil
+	}
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	noteIDs, err := s.listNotDispatchedNotesLocked()
+	if err != nil {
+		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	planCommitted := map[string]bool{}
+	if planErr == nil && planAssess.exists && planAssess.resumable {
+		for _, id := range planAssess.plan.CommittedIDs {
+			planCommitted[id] = true
+		}
+	}
+	states := map[string]string{}
+	for id := range pending {
+		if journal.ids[id] || planCommitted[id] {
+			states[id] = usageStateCommitted
+			continue
+		}
+		noted, err := s.notDispatchedUsageLocked(id)
+		if err != nil {
+			return UsageReconciliation{}, UsageTotals{}, err
+		}
+		if noted {
+			states[id] = usageStateNotDispatched
+			continue
+		}
+		states[id] = usageStateUnknown
+	}
+	if includeSessionMemory {
+		for _, id := range s.usageCommitted {
+			if _, seen := states[id]; !seen {
+				states[id] = usageStateCommitted
+			}
+		}
+		for _, id := range s.usageNotDispatched {
+			if _, seen := states[id]; !seen {
+				states[id] = usageStateNotDispatched
+			}
+		}
+	}
+	for _, id := range noteIDs {
+		if states[id] == "" {
+			states[id] = usageStateNotDispatched
+		}
+	}
+	report := UsageReconciliation{
+		SessionID:          s.ID,
+		RecordedAt:         time.Now().UTC(),
+		States:             states,
+		ChainSequences:     journal.sequences,
+		CarryForward:       journal.carryForward,
+		LowerBoundAccepted: journal.totals.LowerBoundBaselineReady(),
+	}
+	for id, state := range states {
+		if state != usageStateUnknown {
+			continue
+		}
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   filepath.Join(filepath.Dir(s.usagePathLocked()), usagePendingPrefix+id),
+			Kind:   "pending_marker",
+			Reason: "unmatched crash or discontinuity marker; usage may have been spent",
+		})
+	}
+	for _, path := range backups {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   path,
+			Kind:   "recovery_backup",
+			Reason: "torn tail retained as evidence; RecoveryGap stays until quarantine",
+		})
+	}
+	if planErr != nil || (planAssess.exists && !planAssess.resumable && !planAssess.rollbackOnly) {
+		reason := planAssess.invalidReason
+		if planErr != nil {
+			reason = planErr.Error()
+		}
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.quarantinePlanPathLocked(),
+			Kind:   "invalid_quarantine_plan",
+			Reason: reason,
+		})
+	} else if planAssess.exists && planAssess.rollbackOnly {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.quarantinePlanPathLocked(),
+			Kind:   "pending_quarantine_rollback",
+			Reason: fmt.Sprintf("interrupted quarantine of %s before move; next open or --reconcile rolls back the staged plan and leaves the artifact in place", planAssess.plan.Artifact),
+		})
+	} else if planAssess.exists {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.quarantinePlanPathLocked(),
+			Kind:   "pending_quarantine_plan",
+			Reason: fmt.Sprintf("interrupted quarantine of %s pending completion on next open or repair", planAssess.plan.Artifact),
+		})
+	}
+	report.Artifacts = s.appendJournalArtifact(report.Artifacts, journal)
+	slices.SortFunc(report.Artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
+	report.RecoveryGap = len(report.Artifacts) > 0
+	journal.totals.RecoveryGap = report.RecoveryGap
+	return report, journal.totals, nil
 }
 
 // ReconcileUsage clears markers whose journal record is already committed and
@@ -98,11 +254,11 @@ func (s *Store) ReconcileUsage() (UsageReconciliation, error) {
 		return UsageReconciliation{}, os.ErrClosed
 	}
 	if s.usageWriteFailed {
-		if err := s.reopenUsageAfterWriteFailureLocked(); err != nil {
+		if err := s.reopenUsageAfterWriteFailureLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
 			return UsageReconciliation{}, err
 		}
 	}
-	if err := s.loadUsageLocked(); err != nil {
+	if err := s.loadUsageLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
 		return UsageReconciliation{}, err
 	}
 	return s.reconcileUsageLocked(usageRepairClearMarker)
@@ -126,12 +282,13 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 	}
 	states := map[string]string{}
 	var cleared []string
+	var committedToClear []string
+	var notDispatchedToClear []string
+	var orphanNotesToClear []string
 	for id := range pending {
 		if journal.ids[id] {
 			states[id] = usageStateCommitted
-			if err := s.clearPendingUsageLocked(id); err != nil {
-				return UsageReconciliation{}, err
-			}
+			committedToClear = append(committedToClear, id)
 			cleared = append(cleared, id)
 			continue
 		}
@@ -141,9 +298,7 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 		}
 		if noted {
 			states[id] = usageStateNotDispatched
-			if err := s.clearPendingUsageLocked(id); err != nil {
-				return UsageReconciliation{}, err
-			}
+			notDispatchedToClear = append(notDispatchedToClear, id)
 			cleared = append(cleared, id)
 			continue
 		}
@@ -156,22 +311,23 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 		states[id] = usageStateCommitted
 		cleared = append(cleared, id)
 	}
-	notes, err := os.ReadDir(s.reconcilePathLocked())
-	if err != nil && !os.IsNotExist(err) {
-		return UsageReconciliation{}, err
-	}
-	for _, note := range notes {
-		id := strings.TrimSuffix(note.Name(), ".json")
-		if !validBackupID(id) || states[id] != "" {
+	for _, id := range s.usageNotDispatched {
+		if _, seen := states[id]; seen {
 			continue
 		}
-		noted, err := s.notDispatchedUsageLocked(id)
-		if err != nil {
-			return UsageReconciliation{}, err
-		}
-		if noted {
+		states[id] = usageStateNotDispatched
+		cleared = append(cleared, id)
+	}
+	noteIDs, err := s.listNotDispatchedNotesLocked()
+	if err != nil {
+		return UsageReconciliation{}, err
+	}
+	for _, id := range noteIDs {
+		if states[id] == "" {
 			states[id] = usageStateNotDispatched
+			cleared = append(cleared, id)
 		}
+		orphanNotesToClear = append(orphanNotesToClear, id)
 	}
 	slices.Sort(cleared)
 	report := UsageReconciliation{
@@ -194,17 +350,34 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 			Path: path, Kind: "recovery_backup", Reason: "torn tail retained as evidence; RecoveryGap stays until quarantine",
 		})
 	}
-	if journal.damaged {
-		report.Artifacts = append(report.Artifacts, UsageArtifact{
-			Path: s.usagePathLocked(), Kind: "damaged_journal", Reason: journal.damageReason,
-		})
-	}
+	report.Artifacts = s.appendJournalArtifact(report.Artifacts, journal)
 	slices.SortFunc(report.Artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
 	report.RecoveryGap = len(report.Artifacts) > 0
-	if action != usageRepairQuarantine {
-		if err := s.auditUsageActionLocked(action, report); err != nil {
+	if action == usageRepairClearMarker || len(committedToClear) > 0 || len(notDispatchedToClear) > 0 || len(orphanNotesToClear) > 0 {
+		if err := s.recordReconciledHistoryLocked(action, states, cleared, nil, false); err != nil {
 			return UsageReconciliation{}, err
 		}
+	}
+	for _, id := range committedToClear {
+		if err := s.clearPendingUsageLocked(id); err != nil {
+			return UsageReconciliation{}, err
+		}
+		s.rememberCommitted(id)
+	}
+	for _, id := range notDispatchedToClear {
+		if err := s.clearPendingUsageLocked(id); err != nil {
+			return UsageReconciliation{}, err
+		}
+		if err := s.clearNotDispatchedUsageLocked(id); err != nil {
+			return UsageReconciliation{}, err
+		}
+		s.rememberNotDispatched(id)
+	}
+	for _, id := range orphanNotesToClear {
+		if err := s.clearNotDispatchedUsageLocked(id); err != nil {
+			return UsageReconciliation{}, err
+		}
+		s.rememberNotDispatched(id)
 	}
 	s.usageRecovery = report
 	s.usageTotals.RecoveryGap = report.RecoveryGap
@@ -212,16 +385,36 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 }
 
 type usageJournalScan struct {
-	ids          map[string]bool
-	totals       UsageTotals
-	carryForward *UsageCarryForward
-	sequences    int64
-	chainStarted bool
-	lastDigest   string
-	hasHeader    bool
-	hasNonHeader bool
-	damaged      bool
-	damageReason string
+	ids                 map[string]bool
+	totals              UsageTotals
+	carryForward        *UsageCarryForward
+	sequences           int64
+	chainStarted        bool
+	lastDigest          string
+	hasHeader           bool
+	hasNonHeader        bool
+	damaged             bool
+	tooLong             bool
+	recoverableTornTail bool
+	damageReason        string
+}
+
+func (s *Store) appendJournalArtifact(artifacts []UsageArtifact, journal usageJournalScan) []UsageArtifact {
+	if journal.recoverableTornTail {
+		return append(artifacts, UsageArtifact{
+			Path:   s.usagePathLocked(),
+			Kind:   "torn_tail",
+			Reason: "unterminated trailing record; run usage-repair --reconcile to extract recovery_backup before quarantining",
+		})
+	}
+	if journal.damaged {
+		return append(artifacts, UsageArtifact{
+			Path:   s.usagePathLocked(),
+			Kind:   "damaged_journal",
+			Reason: journal.damageReason,
+		})
+	}
+	return artifacts
 }
 
 func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJournalScan, error) {
@@ -313,6 +506,7 @@ func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJourn
 	if err := sc.Err(); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			scan.damaged = true
+			scan.tooLong = true
 			scan.damageReason = "usage journal record exceeds 64 KiB limit"
 			return scan, nil
 		}
@@ -322,15 +516,48 @@ func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJourn
 }
 
 func (s *Store) readUsageJournalLocked() (usageJournalScan, error) {
-	f, err := s.openUsageLocked(false)
+	scan, _, err := s.readUsageJournalWithExistenceLocked()
+	return scan, err
+}
+
+func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, error) {
+	f, err := s.openUsageReadOnlyLocked()
 	if os.IsNotExist(err) {
-		return usageJournalScan{ids: map[string]bool{}}, nil
+		return usageJournalScan{ids: map[string]bool{}}, false, nil
 	}
 	if err != nil {
-		return usageJournalScan{}, err
+		return usageJournalScan{}, false, err
 	}
 	defer f.Close()
-	return scanUsageJournal(f, nil)
+	scan, err := scanUsageJournal(f, nil)
+	if err != nil {
+		return usageJournalScan{}, true, err
+	}
+	if scan.damaged {
+		if !scan.tooLong {
+			if _, seekErr := f.Seek(0, 0); seekErr == nil {
+				if end, _, torn, tailErr := scanRecords(f, nil); tailErr == nil && torn {
+					if _, seekErr := f.Seek(0, 0); seekErr == nil {
+						prefixScan, prefixErr := scanUsageJournal(io.LimitReader(f, end), nil)
+						if prefixErr == nil && !prefixScan.damaged {
+							prefixScan.recoverableTornTail = true
+							if !prefixScan.hasHeader && !prefixScan.hasNonHeader && end > 0 {
+								prefixScan.totals.LegacyHistory = true
+							}
+							return prefixScan, true, nil
+						}
+					}
+				}
+			}
+		}
+		return scan, true, nil
+	}
+	if !scan.hasHeader && !scan.hasNonHeader {
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+			scan.totals.LegacyHistory = true
+		}
+	}
+	return scan, true, nil
 }
 
 // MarkUsageNotDispatched records that a pending marker was abandoned before
@@ -345,22 +572,38 @@ func (s *Store) MarkUsageNotDispatched(id string) error {
 	if !validBackupID(id) {
 		return fmt.Errorf("invalid pending usage identity")
 	}
-	dir := s.reconcilePathLocked()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(true)
+	if err != nil {
 		return err
 	}
-	return writePrivateJSON(filepath.Join(dir, id+".json"), map[string]string{
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, true)
+	if err != nil {
+		return err
+	}
+	defer reconcileRoot.Close()
+	return writePrivateJSONInRoot(reconcileRoot, id+".json", map[string]string{
 		"id": id, "state": usageStateNotDispatched,
 	})
 }
 
-func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
-	data, err := os.ReadFile(filepath.Join(s.reconcilePathLocked(), id+".json"))
-	if os.IsNotExist(err) {
-		return false, nil
+func readNotDispatchedNoteInRoot(reconcileRoot *os.Root, id string) (bool, error) {
+	name := id + ".json"
+	info, err := checkRootRegularOrMissing(reconcileRoot, name, "reconcile note")
+	if err != nil || info == nil {
+		return false, err
 	}
+	f, err := reconcileRoot.OpenFile(name, os.O_RDONLY|imageBlobReadFlags, 0)
 	if err != nil {
 		return false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 4096+1))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return false, errors.Join(readErr, closeErr)
+	}
+	if len(data) > 4096 {
+		return false, fmt.Errorf("reconcile note %s exceeds size limit", name)
 	}
 	var note struct {
 		ID    string `json:"id"`
@@ -370,6 +613,109 @@ func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
 		return false, err
 	}
 	return note.ID == id && note.State == usageStateNotDispatched, nil
+}
+
+func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
+	if !validBackupID(id) {
+		return false, nil
+	}
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer reconcileRoot.Close()
+	return readNotDispatchedNoteInRoot(reconcileRoot, id)
+}
+
+func (s *Store) clearNotDispatchedUsageLocked(id string) error {
+	if !validBackupID(id) {
+		return nil
+	}
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer reconcileRoot.Close()
+	if err := reconcileRoot.Remove(id + ".json"); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return syncRootDirectory(reconcileRoot)
+}
+
+func (s *Store) listNotDispatchedNotesLocked() ([]string, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer familyRoot.Close()
+	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer reconcileRoot.Close()
+	dirFile, err := reconcileRoot.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer dirFile.Close()
+	entries, err := dirFile.ReadDir(100001)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	if len(entries) > 100000 {
+		return nil, fmt.Errorf("too many reconcile notes")
+	}
+	var ids []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".json")
+		if !validBackupID(id) {
+			continue
+		}
+		noted, err := readNotDispatchedNoteInRoot(reconcileRoot, id)
+		if err != nil {
+			return nil, err
+		}
+		if noted {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids, nil
 }
 
 // RepairUsage quarantines backups and damaged journals, or a named unknown
@@ -409,12 +755,20 @@ func (s *Store) RepairUsageWithOptions(action, artifact string, opts UsageRepair
 			return UsageReconciliation{}, err
 		}
 		if !staged {
+			clean, base, _ := s.validateUsageArtifactPathLocked(artifact)
+			handled, checkErr := s.artifactPreviouslyHandledLocked(clean, base)
+			if checkErr != nil {
+				return UsageReconciliation{}, checkErr
+			}
+			if !handled {
+				return UsageReconciliation{}, fmt.Errorf("usage artifact %s does not exist: %w", clean, os.ErrNotExist)
+			}
 			report, err := s.reconcileUsageLocked(action)
 			if err != nil {
 				return UsageReconciliation{}, err
 			}
 			s.usageRecovery = report
-			if err := s.auditUsageActionLocked(action, report); err != nil {
+			if err := s.recordReconciledHistoryLocked(action, report.States, report.Cleared, report.Quarantined, report.HealthyOverride); err != nil {
 				return UsageReconciliation{}, err
 			}
 			return report, nil
@@ -875,6 +1229,13 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 		if err != nil {
 			return UsageReconciliation{}, false, err
 		}
+		committedStates := make(map[string]string, len(plan.CommittedIDs))
+		for _, id := range plan.CommittedIDs {
+			committedStates[id] = usageStateCommitted
+		}
+		if err := s.recordReconciledHistoryLocked(usageRepairQuarantine, committedStates, plan.CommittedIDs, nil, false); err != nil {
+			return UsageReconciliation{}, false, err
+		}
 		for _, id := range plan.CommittedIDs {
 			s.rememberCommitted(id)
 			if pending[id] {
@@ -909,6 +1270,9 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 	if err := s.auditUsageActionWithMgmtLocked(usageRepairQuarantine, report, holdingMgmt); err != nil {
 		return UsageReconciliation{}, false, err
 	}
+	if err := s.recordReconciledHistoryLocked(usageRepairQuarantine, report.States, report.Cleared, report.Quarantined, report.HealthyOverride); err != nil {
+		return UsageReconciliation{}, false, err
+	}
 	if err := familyRoot.Remove(usageQuarantinePlanFile); err != nil && !os.IsNotExist(err) {
 		return UsageReconciliation{}, false, err
 	}
@@ -916,6 +1280,142 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 		return UsageReconciliation{}, false, err
 	}
 	return report, true, nil
+}
+
+func (s *Store) readAndValidatePendingQuarantineLocked(familyRoot *os.Root, planPath string) (pendingUsageQuarantine, bool, error) {
+	info, err := checkRootRegularOrMissing(familyRoot, usageQuarantinePlanFile, "pending quarantine plan")
+	if err != nil {
+		return pendingUsageQuarantine{}, true, err
+	}
+	if info == nil {
+		return pendingUsageQuarantine{}, false, nil
+	}
+	f, err := familyRoot.OpenFile(usageQuarantinePlanFile, os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return pendingUsageQuarantine{}, true, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxQuarantinePlanBytes+1))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("read pending quarantine plan %s: %w", planPath, errors.Join(readErr, closeErr))
+	}
+	if len(data) > maxQuarantinePlanBytes {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("pending quarantine plan %s exceeds %d-byte limit", planPath, maxQuarantinePlanBytes)
+	}
+	var plan pendingUsageQuarantine
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("decode pending quarantine plan %s: %w", planPath, err)
+	}
+	if err := s.validatePendingQuarantineLocked(familyRoot, plan); err != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("invalid pending quarantine plan %s: %w", planPath, err)
+	}
+	return plan, true, nil
+}
+
+type pendingQuarantineAssessment struct {
+	plan           pendingUsageQuarantine
+	exists         bool
+	resumable      bool
+	rollbackOnly   bool
+	invalidReason  string
+	sourceBase     string
+	destBase       string
+	srcInfo        os.FileInfo
+	dstInfo        os.FileInfo
+	stagedBase     string
+	stagedInfo     os.FileInfo
+	stagedValid    bool
+	installedValid bool
+}
+
+func (s *Store) inspectPendingQuarantineLocked(familyRoot *os.Root, planPath string) (pendingQuarantineAssessment, error) {
+	plan, exists, err := s.readAndValidatePendingQuarantineLocked(familyRoot, planPath)
+	if !exists {
+		return pendingQuarantineAssessment{}, nil
+	}
+	if err != nil {
+		return pendingQuarantineAssessment{exists: true, invalidReason: err.Error()}, err
+	}
+	assess := pendingQuarantineAssessment{
+		plan:       plan,
+		exists:     true,
+		sourceBase: filepath.Base(plan.Source),
+		destBase:   filepath.Base(plan.Dest),
+	}
+	assess.srcInfo, err = checkRootRegularOrMissing(familyRoot, assess.sourceBase, "quarantine source")
+	if err != nil {
+		assess.invalidReason = err.Error()
+		return assess, err
+	}
+	qRoot, err := openSessionChildDirRoot(familyRoot, usageQuarantineDir, false)
+	if err != nil && !os.IsNotExist(err) {
+		assess.invalidReason = err.Error()
+		return assess, err
+	}
+	if qRoot != nil {
+		defer qRoot.Close()
+		assess.dstInfo, err = checkRootRegularOrMissing(qRoot, assess.destBase, "quarantine destination")
+		if err != nil {
+			assess.invalidReason = err.Error()
+			return assess, err
+		}
+	}
+	if assess.srcInfo != nil && assess.dstInfo == nil {
+		assess.rollbackOnly = true
+		return assess, nil
+	}
+	if assess.dstInfo == nil {
+		err = fmt.Errorf("pending quarantine plan %s missing quarantined artifact %s", planPath, plan.Dest)
+		assess.invalidReason = err.Error()
+		return assess, err
+	}
+	if plan.StagedHeader != "" {
+		assess.stagedBase = filepath.Base(plan.StagedHeader)
+		assess.stagedInfo, err = checkRootRegularOrMissing(familyRoot, assess.stagedBase, "staged header")
+		if err != nil {
+			assess.invalidReason = err.Error()
+			return assess, err
+		}
+		if assess.stagedInfo != nil {
+			assess.stagedValid, err = verifyReplacementJournalHeader(familyRoot, assess.stagedBase, plan)
+			if err != nil {
+				assess.invalidReason = err.Error()
+				return assess, err
+			}
+		}
+		if assess.srcInfo != nil {
+			assess.installedValid, err = verifyReplacementJournalHeader(familyRoot, assess.sourceBase, plan)
+			if err != nil {
+				assess.invalidReason = err.Error()
+				return assess, err
+			}
+			if !assess.installedValid && assess.srcInfo.Size() != 0 {
+				err = fmt.Errorf("pending quarantine plan %s does not match replacement journal %s", planPath, plan.Source)
+				assess.invalidReason = err.Error()
+				return assess, err
+			}
+		}
+		if (assess.srcInfo == nil || (!assess.installedValid && assess.srcInfo.Size() == 0)) && !assess.stagedValid && plan.CarryForward == nil {
+			err = fmt.Errorf("pending quarantine plan %s missing replacement header and carry-forward data", planPath)
+			assess.invalidReason = err.Error()
+			return assess, err
+		}
+	}
+	assess.resumable = true
+	return assess, nil
+}
+
+func (s *Store) readPendingQuarantinePlanReadOnlyLocked() (pendingQuarantineAssessment, error) {
+	planPath := s.quarantinePlanPathLocked()
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return pendingQuarantineAssessment{}, nil
+	}
+	if err != nil {
+		return pendingQuarantineAssessment{}, err
+	}
+	defer familyRoot.Close()
+	return s.inspectPendingQuarantineLocked(familyRoot, planPath)
 }
 
 func (s *Store) recoverPendingQuarantineLocked() (UsageReconciliation, bool, error) {
@@ -932,51 +1432,12 @@ func (s *Store) recoverPendingQuarantineWithMgmtLocked(holdingMgmt bool) (UsageR
 		return UsageReconciliation{}, false, err
 	}
 	defer familyRoot.Close()
-	info, err := checkRootRegularOrMissing(familyRoot, usageQuarantinePlanFile, "pending quarantine plan")
-	if err != nil {
+	assess, err := s.inspectPendingQuarantineLocked(familyRoot, planPath)
+	if err != nil || !assess.exists {
 		return UsageReconciliation{}, false, err
 	}
-	if info == nil {
-		return UsageReconciliation{}, false, nil
-	}
-	f, err := familyRoot.OpenFile(usageQuarantinePlanFile, os.O_RDONLY|imageBlobReadFlags, 0)
-	if err != nil {
-		return UsageReconciliation{}, false, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(f, maxQuarantinePlanBytes+1))
-	closeErr := f.Close()
-	if readErr != nil || closeErr != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("read pending quarantine plan %s: %w", planPath, errors.Join(readErr, closeErr))
-	}
-	if len(data) > maxQuarantinePlanBytes {
-		return UsageReconciliation{}, false, fmt.Errorf("pending quarantine plan %s exceeds %d-byte limit", planPath, maxQuarantinePlanBytes)
-	}
-	var plan pendingUsageQuarantine
-	if err := json.Unmarshal(data, &plan); err != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("decode pending quarantine plan %s: %w", planPath, err)
-	}
-	if err := s.validatePendingQuarantineLocked(familyRoot, plan); err != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("invalid pending quarantine plan %s: %w", planPath, err)
-	}
-	sourceBase := filepath.Base(plan.Source)
-	destBase := filepath.Base(plan.Dest)
-	srcInfo, err := checkRootRegularOrMissing(familyRoot, sourceBase, "quarantine source")
-	if err != nil {
-		return UsageReconciliation{}, false, err
-	}
-	qRoot, err := openSessionChildDirRoot(familyRoot, usageQuarantineDir, false)
-	if err != nil && !os.IsNotExist(err) {
-		return UsageReconciliation{}, false, err
-	}
-	var dstInfo os.FileInfo
-	if qRoot != nil {
-		defer qRoot.Close()
-		dstInfo, err = checkRootRegularOrMissing(qRoot, destBase, "quarantine destination")
-		if err != nil {
-			return UsageReconciliation{}, false, err
-		}
-	}
-	if srcInfo != nil && dstInfo == nil {
+	plan := assess.plan
+	if assess.rollbackOnly {
 		// Interrupted before moving the original artifact; roll back staged files.
 		if plan.StagedHeader != "" {
 			_ = familyRoot.Remove(filepath.Base(plan.StagedHeader))
@@ -986,73 +1447,50 @@ func (s *Store) recoverPendingQuarantineWithMgmtLocked(holdingMgmt bool) (UsageR
 		}
 		return UsageReconciliation{}, false, syncRootDirectory(familyRoot)
 	}
-	if dstInfo == nil {
-		return UsageReconciliation{}, false, fmt.Errorf("pending quarantine plan %s missing quarantined artifact %s", planPath, plan.Dest)
+	qRoot, err := openSessionChildDirRoot(familyRoot, usageQuarantineDir, false)
+	if err != nil {
+		return UsageReconciliation{}, false, err
 	}
+	defer qRoot.Close()
 	if err := syncRootDirectory(qRoot); err != nil {
 		return UsageReconciliation{}, false, err
 	}
 	if plan.StagedHeader != "" {
-		stagedBase := filepath.Base(plan.StagedHeader)
-		stagedInfo, err := checkRootRegularOrMissing(familyRoot, stagedBase, "staged header")
-		if err != nil {
-			return UsageReconciliation{}, false, err
-		}
-		stagedValid := false
-		if stagedInfo != nil {
-			stagedValid, err = verifyReplacementJournalHeader(familyRoot, stagedBase, plan)
-			if err != nil {
-				return UsageReconciliation{}, false, err
-			}
-		}
 		installReplacement := func() error {
-			if stagedValid {
-				if err := familyRoot.Rename(stagedBase, sourceBase); err != nil {
+			if assess.stagedValid {
+				if err := familyRoot.Rename(assess.stagedBase, assess.sourceBase); err != nil {
 					return err
 				}
 				return syncRootDirectory(familyRoot)
-			}
-			if plan.CarryForward == nil {
-				return fmt.Errorf("pending quarantine plan %s missing replacement header and carry-forward data", planPath)
 			}
 			header := UsageAttempt{
 				Version:       1,
 				LegacyHistory: plan.LegacyHistory,
 				CarryForward:  plan.CarryForward,
 			}
-			if err := writePrivateJSONInRoot(familyRoot, sourceBase, header); err != nil {
+			if err := writePrivateJSONInRoot(familyRoot, assess.sourceBase, header); err != nil {
 				return err
 			}
-			if stagedInfo != nil {
-				_ = familyRoot.Remove(stagedBase)
+			if assess.stagedInfo != nil {
+				_ = familyRoot.Remove(assess.stagedBase)
 				_ = syncRootDirectory(familyRoot)
 			}
 			return nil
 		}
-		if srcInfo == nil {
+		if assess.srcInfo == nil || (!assess.installedValid && assess.srcInfo.Size() == 0) {
 			if err := installReplacement(); err != nil {
 				return UsageReconciliation{}, false, err
 			}
-		} else {
-			installedValid, err := verifyReplacementJournalHeader(familyRoot, sourceBase, plan)
-			if err != nil {
-				return UsageReconciliation{}, false, err
-			}
-			if !installedValid {
-				if srcInfo.Size() == 0 {
-					if err := installReplacement(); err != nil {
-						return UsageReconciliation{}, false, err
-					}
-				} else {
-					return UsageReconciliation{}, false, fmt.Errorf("pending quarantine plan %s does not match replacement journal %s", planPath, plan.Source)
-				}
-			} else if stagedInfo != nil {
-				_ = familyRoot.Remove(stagedBase)
-				_ = syncRootDirectory(familyRoot)
-			}
+		} else if assess.stagedInfo != nil {
+			_ = familyRoot.Remove(assess.stagedBase)
+			_ = syncRootDirectory(familyRoot)
 		}
 	}
-	return s.finishQuarantineLocked(familyRoot, plan, planPath, holdingMgmt)
+	report, ok, err := s.finishQuarantineLocked(familyRoot, plan, planPath, holdingMgmt)
+	if err == nil && ok {
+		report.RecoveredPriorPlan = true
+	}
+	return report, ok, err
 }
 
 func (s *Store) auditUsageActionLocked(action string, report UsageReconciliation) error {
@@ -1060,11 +1498,15 @@ func (s *Store) auditUsageActionLocked(action string, report UsageReconciliation
 }
 
 func (s *Store) auditUsageActionWithMgmtLocked(action string, report UsageReconciliation, holdingMgmt bool) error {
-	return s.auditWithOptionsLocked(struct {
+	err := s.auditWithOptionsLocked(struct {
 		Kind   string              `json:"kind"`
 		Action string              `json:"action"`
 		Report UsageReconciliation `json:"report"`
 	}{"usage_reconciliation", action, report}, holdingMgmt, true)
+	if errors.Is(err, errAuditPathOccupied) {
+		return s.recordReconciledHistoryLocked(action, report.States, report.Cleared, report.Quarantined, report.HealthyOverride)
+	}
+	return err
 }
 
 func (s *Store) auditAcceptLowerBoundLocked(action, attemptID string, report UsageReconciliation) error {
@@ -1097,39 +1539,293 @@ func (s *Store) hasCommittedAcceptAuditLocked(attemptID string) bool {
 	return false
 }
 
-func writePrivateJSONNoRename(path string, v any) error {
-	data, err := json.Marshal(v)
+func (s *Store) artifactPreviouslyHandledLocked(clean, base string) (bool, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer familyRoot.Close()
+	qRoot, qErr := openSessionChildDirRoot(familyRoot, usageQuarantineDir, false)
+	if qErr != nil && !os.IsNotExist(qErr) {
+		return false, qErr
+	}
+	if qRoot != nil {
+		defer qRoot.Close()
+		qDir, err := qRoot.Open(".")
+		if err != nil {
+			return false, err
+		}
+		entries, readErr := qDir.ReadDir(100001)
+		_ = qDir.Close()
+		if readErr != nil && readErr != io.EOF {
+			return false, readErr
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), "-"+base) {
+				return true, nil
+			}
+		}
+	}
+	var pendingID string
+	if strings.HasPrefix(base, usagePendingPrefix) {
+		pendingID = strings.TrimPrefix(base, usagePendingPrefix)
+		if slices.Contains(s.usageCommitted, pendingID) || slices.Contains(s.usageNotDispatched, pendingID) {
+			return true, nil
+		}
+		if noted, nErr := s.notDispatchedUsageLocked(pendingID); nErr == nil && noted {
+			return true, nil
+		}
+		if recorded, rErr := s.hasReconciledMarkerRecordLocked(pendingID); rErr == nil && recorded {
+			return true, nil
+		}
+	}
+	if recorded, rErr := s.hasReconciledQuarantineRecordLocked(clean, base); rErr == nil && recorded {
+		return true, nil
+	}
+	return s.hasAuditedUsageArtifactLocked(clean, base, pendingID), nil
+}
+
+type usageHistoryRecord struct {
+	Kind            string               `json:"kind"`
+	Action          string               `json:"action"`
+	ID              string               `json:"id,omitempty"`
+	State           string               `json:"state,omitempty"`
+	Quarantined     string               `json:"quarantined,omitempty"`
+	HealthyOverride bool                 `json:"healthy_override,omitempty"`
+	RecordedAt      time.Time            `json:"recorded_at"`
+	Report          *UsageReconciliation `json:"report,omitempty"`
+}
+
+func (s *Store) recordReconciledHistoryLocked(action string, states map[string]string, cleared, quarantined []string, healthyOverride bool) error {
+	now := time.Now().UTC()
+	var records []usageHistoryRecord
+	for _, id := range cleared {
+		st := states[id]
+		if st != usageStateCommitted && st != usageStateNotDispatched {
+			continue
+		}
+		records = append(records, usageHistoryRecord{
+			Kind:       "usage_reconciliation",
+			Action:     action,
+			ID:         id,
+			State:      st,
+			RecordedAt: now,
+		})
+	}
+	for _, q := range quarantined {
+		records = append(records, usageHistoryRecord{
+			Kind:            "usage_reconciliation",
+			Action:          action,
+			Quarantined:     q,
+			HealthyOverride: healthyOverride,
+			RecordedAt:      now,
+		})
+	}
+	if len(records) == 0 {
+		records = append(records, usageHistoryRecord{
+			Kind:       "usage_reconciliation",
+			Action:     action,
+			RecordedAt: now,
+		})
+	}
+
+	familyRoot, _, err := s.openUsageFamilyRootLocked(true)
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	defer familyRoot.Close()
+	if _, err := checkRootRegularOrMissing(familyRoot, usageReconcileHistoryFile, "usage reconcile history"); err != nil {
+		return err
+	}
+	f, err := familyRoot.OpenFile(usageReconcileHistoryFile, os.O_CREATE|os.O_RDWR|imageBlobReadFlags, 0600)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.Write(data)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		os.Remove(path)
-		return errors.Join(writeErr, syncErr, closeErr)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("usage reconcile history must be a regular file: %v", err)
 	}
-	return nil
-}
-
-func writePrivateJSON(path string, v any) error {
-	temp := path + ".tmp-" + rand.Text()
-	if err := writePrivateJSONNoRename(temp, v); err != nil {
+	if err := checkTranscriptLinks(f); err != nil {
 		return err
 	}
-	if err := os.Rename(temp, path); err != nil {
-		os.Remove(temp)
+	validEnd, err := recoverHistoryTail(f)
+	if err != nil {
 		return err
 	}
-	return syncRecoveryDirectory(filepath.Dir(path))
+	if _, err := f.Seek(validEnd, io.SeekStart); err != nil {
+		return err
+	}
+	for _, rec := range records {
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return syncRootDirectory(familyRoot)
 }
 
-func formatUsageArtifacts(artifacts []UsageArtifact) string {
+func recoverHistoryTail(f *os.File) (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if info.Size() == 0 {
+		return 0, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	var lastNewlineEnd int64
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return 0, readErr
+		}
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			lastNewlineEnd += int64(len(line))
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	if lastNewlineEnd < info.Size() {
+		if err := f.Truncate(lastNewlineEnd); err != nil {
+			return 0, err
+		}
+		if err := f.Sync(); err != nil {
+			return 0, err
+		}
+	}
+	return lastNewlineEnd, nil
+}
+
+func (s *Store) scanReconciledHistoryLocked(match func(usageHistoryRecord) bool) (bool, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer familyRoot.Close()
+	info, err := checkRootRegularOrMissing(familyRoot, usageReconcileHistoryFile, "usage reconcile history")
+	if err != nil || info == nil {
+		return false, err
+	}
+	f, err := familyRoot.OpenFile(usageReconcileHistoryFile, os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	if err := checkTranscriptLinks(f); err != nil {
+		return false, err
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return false, readErr
+		}
+		if len(line) > 0 {
+			var rec usageHistoryRecord
+			if json.Unmarshal(line, &rec) == nil && rec.Kind == "usage_reconciliation" {
+				if match(rec) {
+					return true, nil
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	return false, nil
+}
+
+func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
+	if !validBackupID(id) {
+		return false, nil
+	}
+	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
+		if rec.ID == id && (rec.State == usageStateCommitted || rec.State == usageStateNotDispatched) {
+			return true
+		}
+		if rec.Report != nil {
+			st := rec.Report.States[id]
+			if slices.Contains(rec.Report.Cleared, id) || st == usageStateCommitted || st == usageStateNotDispatched {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (s *Store) hasReconciledQuarantineRecordLocked(clean, base string) (bool, error) {
+	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
+		if rec.Quarantined != "" && (filepath.Clean(rec.Quarantined) == clean || filepath.Base(rec.Quarantined) == base) {
+			return true
+		}
+		if rec.Report != nil {
+			for _, q := range rec.Report.Quarantined {
+				if filepath.Clean(q) == clean || filepath.Base(q) == base {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
+
+func (s *Store) hasAuditedUsageArtifactLocked(clean, base, pendingID string) bool {
+	f, err := os.Open(s.AuditPath())
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return false
+		}
+		if len(line) > 0 {
+			var rec struct {
+				Kind   string              `json:"kind"`
+				Report UsageReconciliation `json:"report"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Kind == "usage_reconciliation" {
+				for _, q := range rec.Report.Quarantined {
+					if filepath.Clean(q) == clean || filepath.Base(q) == base {
+						return true
+					}
+				}
+				if pendingID != "" {
+					st := rec.Report.States[pendingID]
+					if slices.Contains(rec.Report.Cleared, pendingID) || st == usageStateCommitted || st == usageStateNotDispatched {
+						return true
+					}
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	return false
+}
+
+// FormatUsageArtifacts formats blocking usage artifacts as a semicolon-separated summary.
+func FormatUsageArtifacts(artifacts []UsageArtifact) string {
 	if len(artifacts) == 0 {
 		return "none"
 	}
@@ -1146,7 +1842,7 @@ func BlockingUsageError(artifacts []UsageArtifact) error {
 	if len(artifacts) == 0 {
 		return nil
 	}
-	return fmt.Errorf("strict metering blocked by %s; repair: harness usage-repair --root <project> --session <id> --quarantine <artifact>", formatUsageArtifacts(artifacts))
+	return fmt.Errorf("strict metering blocked by %s; repair: harness usage-repair --root <project> --session <id> --quarantine <artifact>", FormatUsageArtifacts(artifacts))
 }
 
 // IncompleteUsageError formats an actionable strict-metering failure when no

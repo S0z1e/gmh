@@ -122,13 +122,15 @@ func (s *Store) clearPendingUsageLocked(id string) error {
 	if !validBackupID(id) {
 		return nil
 	} // Legacy/direct records never made a marker.
-	dir := filepath.Dir(s.usagePathLocked())
-	root, err := os.OpenRoot(dir)
+	familyRoot, dir, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	defer root.Close()
-	if err := root.Remove(usagePendingPrefix + id); err != nil {
+	defer familyRoot.Close()
+	if err := familyRoot.Remove(usagePendingPrefix + id); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
@@ -150,11 +152,15 @@ func (s *Store) CompleteUsageScope(id string) error {
 
 func (s *Store) pendingUsageIDsLocked() (map[string]bool, error) {
 	ids := map[string]bool{}
-	dir := filepath.Dir(s.usagePathLocked())
-	f, err := os.Open(dir)
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
 	if os.IsNotExist(err) {
 		return ids, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer familyRoot.Close()
+	f, err := familyRoot.Open(".")
 	if err != nil {
 		return nil, err
 	}

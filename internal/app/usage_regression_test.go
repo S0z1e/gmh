@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"minimalharness/internal/agent"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
@@ -94,5 +95,35 @@ func TestUsageRecoveryUnlatchesTheNextTurn(t *testing.T) {
 	session.SetUsageAppendFault(nil)
 	if err := r.RefreshUsage(); err != nil {
 		t.Fatalf("next turn stayed latched after the journal reopened: %v", err)
+	}
+}
+
+func TestSlashUsageListsBlockingRecoveryArtifacts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	store, err := session.Open("usage-blockers", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.BeginUsageAttempt("UNKNOWNID"); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	store, err = session.Open("usage-blockers", session.OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var out strings.Builder
+	r := &Runner{
+		App: &App{Root: root, Store: store, Cfg: &agent.Config{Client: &llm.Client{}, Session: store, Exec: &tools.Executor{Root: root}}},
+		Print: func(format string, args ...any) {
+			fmt.Fprintf(&out, format+"\n", args...)
+		},
+	}
+	r.Handle(context.Background(), "/usage")
+	if !strings.Contains(out.String(), "[usage] blocking artifacts:") || !strings.Contains(out.String(), "usage-pending-UNKNOWNID") {
+		t.Fatalf("/usage did not surface blocking artifacts: %s", out.String())
 	}
 }

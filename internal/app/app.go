@@ -1711,6 +1711,11 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 			return false
 		}
 		r.Print("[usage] session: %s | %s | %s\n[usage] current run: %s | %s", r.sessionUsageLine(), r.sessionCostLine(), r.usageCoverage(), r.runUsageLine(), r.runCostLine())
+		if r.App != nil && r.App.Store != nil {
+			if recovery, err := r.App.Store.UsageRecovery(); err == nil && len(recovery.Artifacts) > 0 {
+				r.Print("[usage] blocking artifacts: %s", session.FormatUsageArtifacts(recovery.Artifacts))
+			}
+		}
 		return false
 	case "/prune-artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
