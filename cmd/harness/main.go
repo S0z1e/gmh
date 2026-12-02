@@ -59,7 +59,7 @@ func main() {
 			runUsageRepair(flag.Args()[1:])
 			return
 		case "usage-status":
-			runUsageRepair(append([]string{"--list"}, flag.Args()[1:]...))
+			runUsageStatus(flag.Args()[1:])
 			return
 		}
 	}

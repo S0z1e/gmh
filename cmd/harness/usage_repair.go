@@ -18,17 +18,38 @@ import (
 // idempotent; quarantining a healthy usage journal is refused unless
 // --allow-healthy is set.
 func usageRepair(args []string, stdout, stderr io.Writer) error {
+	return usageRepairWithMode(args, false, stdout, stderr)
+}
+
+// usageStatus forces read-only listing mode regardless of parsed flags.
+func usageStatus(args []string, stdout, stderr io.Writer) error {
+	return usageRepairWithMode(args, true, stdout, stderr)
+}
+
+func usageRepairWithMode(args []string, forceList bool, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("usage-repair", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	sessionID := fs.String("session", "", "session id whose usage journal is repaired")
 	root := fs.String("root", ".", "workspace root bound to the session")
-	list := fs.Bool("list", false, "print the usage reconciliation report and blocking artifacts without modifying anything")
+	list := fs.Bool("list", forceList, "print the usage reconciliation report and blocking artifacts without modifying anything")
 	reconcile := fs.Bool("reconcile", false, "reconcile committed and not-dispatched pending markers without quarantining")
 	artifact := fs.String("quarantine", "", "artifact path named by the strict metering error")
 	allowHealthy := fs.Bool("allow-healthy", false, "allow quarantining a usage journal that loads cleanly (audited)")
 	acceptLowerBound := fs.Bool("accept-lower-bound", false, "acknowledge an incomplete or quarantined lower-bound baseline so strict metering enforces caps against recorded totals (audited)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if forceList {
+		listDisabled := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "list" && !*list {
+				listDisabled = true
+			}
+		})
+		if listDisabled {
+			return fmt.Errorf("usage-status is read-only and cannot disable --list")
+		}
+		*list = true
 	}
 	if *sessionID == "" {
 		return fmt.Errorf("usage-repair requires --session and one of --list, --reconcile, --quarantine, or --accept-lower-bound")
@@ -77,7 +98,7 @@ func usageRepair(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if len(report.Quarantined) > 0 {
+		if len(report.Quarantined) > 0 && !report.RecoveredPriorPlan {
 			if report.HealthyOverride {
 				fmt.Fprintf(stdout, "quarantined %s (healthy override audited)\n", *artifact)
 			} else {
@@ -86,6 +107,8 @@ func usageRepair(args []string, stdout, stderr io.Writer) error {
 			if report.CarryForward != nil && filepath.Base(report.Quarantined[0]) == "usage.jsonl" {
 				fmt.Fprintf(stdout, "carried forward %d attempt(s), %d tokens ($%.4f) to %s\n", report.CarryForward.Attempts, report.CarryForward.Usage.TotalTokens, report.CarryForward.EstimateUSD, report.CarryForward.QuarantinedFile)
 			}
+		} else if report.RecoveredPriorPlan {
+			fmt.Fprintf(stdout, "already absent: %s (finished prior interrupted quarantine)\n", *artifact)
 		} else {
 			fmt.Fprintf(stdout, "already absent: %s\n", *artifact)
 		}
@@ -108,6 +131,22 @@ func usageRepair(args []string, stdout, stderr io.Writer) error {
 	return printPostRepairStatus(stdout, store, *sessionID, *root, recovery)
 }
 
+func printUsageReadiness(stdout io.Writer, sessionID, root string, totals session.UsageTotals, readyMsg, completeMsg string) {
+	if !totals.TokenCountsComplete() && !totals.LowerBoundTokensAccepted() {
+		fmt.Fprintf(stdout, "strict metering still blocked: %s\n", session.IncompleteUsageError(sessionID, root, totals))
+		return
+	}
+	if totals.UnpricedAttempts() > 0 && !totals.LowerBoundCostAccepted() {
+		fmt.Fprintf(stdout, "strict metering still blocked for cost caps: %s\n", session.IncompleteUsageError(sessionID, root, totals))
+		return
+	}
+	if !totals.TokenCountsComplete() || totals.UnpricedAttempts() > 0 {
+		fmt.Fprintln(stdout, readyMsg)
+		return
+	}
+	fmt.Fprintln(stdout, completeMsg)
+}
+
 func printPostRepairStatus(stdout io.Writer, store *session.Store, sessionID, root string, recovery session.UsageReconciliation) error {
 	if len(recovery.Artifacts) > 0 {
 		fmt.Fprintln(stdout, "still blocking strict metering:")
@@ -120,19 +159,9 @@ func printPostRepairStatus(stdout io.Writer, store *session.Store, sessionID, ro
 	if err != nil {
 		return err
 	}
-	if !totals.TokenCountsComplete() && !totals.LowerBoundTokensAccepted() {
-		fmt.Fprintf(stdout, "strict metering still blocked: %s\n", session.IncompleteUsageError(sessionID, root, totals))
-		return nil
-	}
-	if totals.UnpricedAttempts() > 0 && !totals.LowerBoundCostAccepted() {
-		fmt.Fprintf(stdout, "strict metering still blocked for cost caps: %s\n", session.IncompleteUsageError(sessionID, root, totals))
-		return nil
-	}
-	if !totals.TokenCountsComplete() || totals.UnpricedAttempts() > 0 {
-		fmt.Fprintln(stdout, "persisted lower-bound usage baseline ready (strict session caps enforce against recorded totals when required rates are configured)")
-		return nil
-	}
-	fmt.Fprintln(stdout, "recovery gap cleared")
+	printUsageReadiness(stdout, sessionID, root, totals,
+		"persisted lower-bound usage baseline ready (strict session caps enforce against recorded totals when required rates are configured)",
+		"recovery gap cleared")
 	return nil
 }
 
@@ -156,30 +185,43 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 	}
 	if len(recovery.Artifacts) > 0 {
 		fmt.Fprintln(stdout, "blocking artifacts:")
+		var hasTornTail, hasPendingPlan, hasQuarantinable bool
 		for _, item := range recovery.Artifacts {
 			fmt.Fprintf(stdout, "%s\t%s\t%s\n", item.Path, item.Kind, strings.ReplaceAll(item.Reason, "\n", " "))
+			switch item.Kind {
+			case "torn_tail":
+				hasTornTail = true
+			case "pending_quarantine_plan":
+				hasPendingPlan = true
+			default:
+				hasQuarantinable = true
+			}
 		}
-		fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --quarantine <artifact>\n", root, sessionID)
+		if hasTornTail {
+			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (extracts torn tail into a recovery_backup artifact for --quarantine)\n", root, sessionID)
+		}
+		if hasPendingPlan {
+			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (resumes and finalizes the interrupted quarantine)\n", root, sessionID)
+		}
+		if hasQuarantinable {
+			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --quarantine <artifact>\n", root, sessionID)
+		}
 		return
 	}
 	fmt.Fprintln(stdout, "blocking artifacts: none")
-	if !totals.TokenCountsComplete() && !totals.LowerBoundTokensAccepted() {
-		fmt.Fprintf(stdout, "strict metering blocked: %s\n", session.IncompleteUsageError(sessionID, root, totals))
-		return
-	}
-	if totals.UnpricedAttempts() > 0 && !totals.LowerBoundCostAccepted() {
-		fmt.Fprintf(stdout, "strict metering blocked for cost caps: %s\n", session.IncompleteUsageError(sessionID, root, totals))
-		return
-	}
-	if !totals.TokenCountsComplete() || totals.UnpricedAttempts() > 0 {
-		fmt.Fprintln(stdout, "status: persisted lower-bound usage baseline ready")
-		return
-	}
-	fmt.Fprintln(stdout, "status: healthy")
+	printUsageReadiness(stdout, sessionID, root, totals,
+		"status: persisted lower-bound usage baseline ready",
+		"status: healthy")
 }
 
 func runUsageRepair(args []string) {
 	if err := usageRepair(args, os.Stdout, os.Stderr); err != nil {
+		fatal(err)
+	}
+}
+
+func runUsageStatus(args []string) {
+	if err := usageStatus(args, os.Stdout, os.Stderr); err != nil {
 		fatal(err)
 	}
 }

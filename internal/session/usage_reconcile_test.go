@@ -1495,3 +1495,72 @@ func TestMarkUsageNotDispatchedRejectsSymlinkedReconcileDirectory(t *testing.T) 
 		t.Fatalf("note write escaped into symlink target: entries=%v err=%v", entries, err)
 	}
 }
+
+func TestInspectAndRetryInterruptedQuarantinePlan(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("interrupted-inspect", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 45)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	s, err = Open("interrupted-inspect", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	plan, _, staged, err := s.stageQuarantineLocked(path, UsageRepairOptions{})
+	if err != nil || !staged {
+		s.mu.Unlock()
+		t.Fatalf("stage=%t err=%v", staged, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(plan.Dest), 0700); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	if err := os.Rename(plan.Source, plan.Dest); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
+	s.Close()
+
+	// Read-only inspection must surface the interrupted quarantine plan and preserved carry-forward totals.
+	report, totals, err := InspectUsageRecovery("interrupted-inspect", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "pending_quarantine_plan" {
+		t.Fatalf("InspectUsageRecovery missed interrupted plan: %+v", report)
+	}
+	if totals.Attempts != 1 || totals.Usage.TotalTokens != 45 {
+		t.Fatalf("InspectUsageRecovery lost carry-forward totals: %+v", totals)
+	}
+
+	// Reopen + RepairUsage finishes the prior plan and marks RecoveredPriorPlan=true.
+	reopened, err := Open("interrupted-inspect", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	retried, err := reopened.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !retried.RecoveredPriorPlan {
+		t.Fatalf("expected RecoveredPriorPlan=true when finishing prior plan: %+v", retried)
+	}
+}

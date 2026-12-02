@@ -346,10 +346,10 @@ func (s *Store) loadUsageWithMgmtLocked(holdingMgmt bool) error {
 		cp := report
 		s.recoveredQuarantine = &cp
 	}
-	return s.loadUsageAfterRecoveryLocked()
+	return s.loadUsageAfterRecoveryLocked(holdingMgmt)
 }
 
-func (s *Store) loadUsageAfterRecoveryLocked() error {
+func (s *Store) loadUsageAfterRecoveryLocked(holdingMgmt bool) error {
 	if s.usageLoaded {
 		return nil
 	}
@@ -403,13 +403,11 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if err != nil {
 		return err
 	}
+	var committedPending []string
 	scan, err := scanUsageJournal(f, func(a UsageAttempt) error {
 		if a.ID != "" && pending[a.ID] {
-			if err := s.clearPendingUsageLocked(a.ID); err != nil {
-				return err
-			}
+			committedPending = append(committedPending, a.ID)
 			delete(pending, a.ID)
-			s.rememberCommitted(a.ID)
 		}
 		return nil
 	})
@@ -421,6 +419,7 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	}
 	// A marker removed before dispatch is not missing usage. Clear it on open
 	// so a crash cannot leave RecoveryGap set for a request that never left.
+	var notDispatchedPending []string
 	for id := range pending {
 		noted, err := s.notDispatchedUsageLocked(id)
 		if err != nil {
@@ -429,14 +428,54 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		if !noted {
 			continue
 		}
-		if err := s.clearPendingUsageLocked(id); err != nil {
-			return err
-		}
-		if err := s.clearNotDispatchedUsageLocked(id); err != nil {
-			return err
-		}
+		notDispatchedPending = append(notDispatchedPending, id)
 		delete(pending, id)
-		s.rememberNotDispatched(id)
+	}
+	if len(committedPending) > 0 || len(notDispatchedPending) > 0 {
+		autoStates := map[string]string{}
+		autoCleared := make([]string, 0, len(committedPending)+len(notDispatchedPending))
+		for _, id := range committedPending {
+			autoStates[id] = usageStateCommitted
+			autoCleared = append(autoCleared, id)
+		}
+		for _, id := range notDispatchedPending {
+			autoStates[id] = usageStateNotDispatched
+			autoCleared = append(autoCleared, id)
+		}
+		for id := range pending {
+			autoStates[id] = usageStateUnknown
+		}
+		slices.Sort(autoCleared)
+		autoArtifacts := usageArtifactsLocked(f.Name(), pending, backups)
+		autoReport := UsageReconciliation{
+			SessionID:          s.ID,
+			RecordedAt:         time.Now().UTC(),
+			States:             autoStates,
+			Cleared:            autoCleared,
+			Artifacts:          autoArtifacts,
+			RecoveryGap:        len(autoArtifacts) > 0,
+			ChainSequences:     scan.sequences,
+			CarryForward:       scan.carryForward,
+			LowerBoundAccepted: scan.totals.LowerBoundBaselineReady(),
+		}
+		if err := s.auditUsageActionWithMgmtLocked(usageRepairClearMarker, autoReport, holdingMgmt); err != nil {
+			return err
+		}
+		for _, id := range committedPending {
+			if err := s.clearPendingUsageLocked(id); err != nil {
+				return err
+			}
+			s.rememberCommitted(id)
+		}
+		for _, id := range notDispatchedPending {
+			if err := s.clearPendingUsageLocked(id); err != nil {
+				return err
+			}
+			if err := s.clearNotDispatchedUsageLocked(id); err != nil {
+				return err
+			}
+			s.rememberNotDispatched(id)
+		}
 	}
 	if !scan.hasHeader && !scan.hasNonHeader {
 		// An empty file is not history. It is created before the first request

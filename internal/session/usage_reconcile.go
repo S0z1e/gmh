@@ -59,6 +59,7 @@ type UsageReconciliation struct {
 	CarryForward       *UsageCarryForward `json:"carry_forward,omitempty"`
 	HealthyOverride    bool               `json:"healthy_override,omitempty"`
 	LowerBoundAccepted bool               `json:"lower_bound_accepted,omitempty"`
+	RecoveredPriorPlan bool               `json:"-"`
 }
 
 func (s *Store) quarantinePathLocked() string {
@@ -125,6 +126,14 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 		}
 		journal.totals.LegacyHistory = hasMessages
 	}
+	plan, planExists, planErr := s.readPendingQuarantinePlanReadOnlyLocked()
+	if planErr == nil && planExists && plan.CarryForward != nil && !exists {
+		journal.totals.LegacyHistory = journal.totals.LegacyHistory || plan.LegacyHistory
+		if journal.carryForward == nil {
+			journal.carryForward = plan.CarryForward
+			_ = journal.totals.addCarryForward(plan.CarryForward)
+		}
+	}
 	pending, err := s.pendingUsageIDsLocked()
 	if err != nil {
 		return UsageReconciliation{}, UsageTotals{}, err
@@ -140,9 +149,15 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 	if err != nil {
 		return UsageReconciliation{}, UsageTotals{}, err
 	}
+	planCommitted := map[string]bool{}
+	if planErr == nil && planExists {
+		for _, id := range plan.CommittedIDs {
+			planCommitted[id] = true
+		}
+	}
 	states := map[string]string{}
 	for id := range pending {
-		if journal.ids[id] {
+		if journal.ids[id] || planCommitted[id] {
 			states[id] = usageStateCommitted
 			continue
 		}
@@ -198,7 +213,26 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 			Reason: "torn tail retained as evidence; RecoveryGap stays until quarantine",
 		})
 	}
-	if journal.damaged {
+	if planErr != nil {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.quarantinePlanPathLocked(),
+			Kind:   "pending_quarantine_plan",
+			Reason: planErr.Error(),
+		})
+	} else if planExists {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.quarantinePlanPathLocked(),
+			Kind:   "pending_quarantine_plan",
+			Reason: fmt.Sprintf("interrupted quarantine of %s pending completion on next open or repair", plan.Artifact),
+		})
+	}
+	if journal.recoverableTornTail {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.usagePathLocked(),
+			Kind:   "torn_tail",
+			Reason: "unterminated trailing record; run usage-repair --reconcile to extract recovery_backup before quarantining",
+		})
+	} else if journal.damaged {
 		report.Artifacts = append(report.Artifacts, UsageArtifact{
 			Path:   s.usagePathLocked(),
 			Kind:   "damaged_journal",
@@ -344,16 +378,17 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 }
 
 type usageJournalScan struct {
-	ids          map[string]bool
-	totals       UsageTotals
-	carryForward *UsageCarryForward
-	sequences    int64
-	chainStarted bool
-	lastDigest   string
-	hasHeader    bool
-	hasNonHeader bool
-	damaged      bool
-	damageReason string
+	ids                 map[string]bool
+	totals              UsageTotals
+	carryForward        *UsageCarryForward
+	sequences           int64
+	chainStarted        bool
+	lastDigest          string
+	hasHeader           bool
+	hasNonHeader        bool
+	damaged             bool
+	recoverableTornTail bool
+	damageReason        string
 }
 
 func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJournalScan, error) {
@@ -471,7 +506,24 @@ func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, e
 	if err != nil {
 		return usageJournalScan{}, true, err
 	}
-	if !scan.hasHeader && !scan.hasNonHeader && !scan.damaged {
+	if scan.damaged {
+		if _, seekErr := f.Seek(0, 0); seekErr == nil {
+			if end, _, torn, tailErr := scanRecords(f, nil); tailErr == nil && torn {
+				if _, seekErr := f.Seek(0, 0); seekErr == nil {
+					prefixScan, prefixErr := scanUsageJournal(io.LimitReader(f, end), nil)
+					if prefixErr == nil && !prefixScan.damaged {
+						prefixScan.recoverableTornTail = true
+						if !prefixScan.hasHeader && !prefixScan.hasNonHeader && end > 0 {
+							prefixScan.totals.LegacyHistory = true
+						}
+						return prefixScan, true, nil
+					}
+				}
+			}
+		}
+		return scan, true, nil
+	}
+	if !scan.hasHeader && !scan.hasNonHeader {
 		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
 			scan.totals.LegacyHistory = true
 		}
@@ -666,7 +718,7 @@ func (s *Store) RepairUsageWithOptions(action, artifact string, opts UsageRepair
 		if recovered && len(pendingReport.Quarantined) > 0 && filepath.Clean(pendingReport.Quarantined[0]) == filepath.Clean(artifact) {
 			return pendingReport, nil
 		}
-		if err := s.loadUsageAfterRecoveryLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
+		if err := s.loadUsageAfterRecoveryLocked(false); err != nil && !errors.Is(err, errUsageDamaged) {
 			return UsageReconciliation{}, err
 		}
 		plan, planPath, staged, err := s.stageQuarantineLocked(artifact, opts)
@@ -1163,7 +1215,7 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 	s.usageChainSeq = 0
 	s.usageChainDigest = ""
 	s.usageChainOn = false
-	if err := s.loadUsageAfterRecoveryLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
+	if err := s.loadUsageAfterRecoveryLocked(holdingMgmt); err != nil && !errors.Is(err, errUsageDamaged) {
 		return UsageReconciliation{}, false, err
 	}
 	if plan.CarryForward != nil && (!carryForwardMatches(s.usageRecovery.CarryForward, plan.CarryForward) || s.usageTotals.LegacyHistory != plan.LegacyHistory) {
@@ -1191,6 +1243,49 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 	return report, true, nil
 }
 
+func (s *Store) readAndValidatePendingQuarantineLocked(familyRoot *os.Root, planPath string) (pendingUsageQuarantine, bool, error) {
+	info, err := checkRootRegularOrMissing(familyRoot, usageQuarantinePlanFile, "pending quarantine plan")
+	if err != nil {
+		return pendingUsageQuarantine{}, true, err
+	}
+	if info == nil {
+		return pendingUsageQuarantine{}, false, nil
+	}
+	f, err := familyRoot.OpenFile(usageQuarantinePlanFile, os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return pendingUsageQuarantine{}, true, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxQuarantinePlanBytes+1))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("read pending quarantine plan %s: %w", planPath, errors.Join(readErr, closeErr))
+	}
+	if len(data) > maxQuarantinePlanBytes {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("pending quarantine plan %s exceeds %d-byte limit", planPath, maxQuarantinePlanBytes)
+	}
+	var plan pendingUsageQuarantine
+	if err := json.Unmarshal(data, &plan); err != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("decode pending quarantine plan %s: %w", planPath, err)
+	}
+	if err := s.validatePendingQuarantineLocked(familyRoot, plan); err != nil {
+		return pendingUsageQuarantine{}, true, fmt.Errorf("invalid pending quarantine plan %s: %w", planPath, err)
+	}
+	return plan, true, nil
+}
+
+func (s *Store) readPendingQuarantinePlanReadOnlyLocked() (pendingUsageQuarantine, bool, error) {
+	planPath := s.quarantinePlanPathLocked()
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return pendingUsageQuarantine{}, false, nil
+	}
+	if err != nil {
+		return pendingUsageQuarantine{}, false, err
+	}
+	defer familyRoot.Close()
+	return s.readAndValidatePendingQuarantineLocked(familyRoot, planPath)
+}
+
 func (s *Store) recoverPendingQuarantineLocked() (UsageReconciliation, bool, error) {
 	return s.recoverPendingQuarantineWithMgmtLocked(false)
 }
@@ -1205,31 +1300,9 @@ func (s *Store) recoverPendingQuarantineWithMgmtLocked(holdingMgmt bool) (UsageR
 		return UsageReconciliation{}, false, err
 	}
 	defer familyRoot.Close()
-	info, err := checkRootRegularOrMissing(familyRoot, usageQuarantinePlanFile, "pending quarantine plan")
-	if err != nil {
+	plan, exists, err := s.readAndValidatePendingQuarantineLocked(familyRoot, planPath)
+	if err != nil || !exists {
 		return UsageReconciliation{}, false, err
-	}
-	if info == nil {
-		return UsageReconciliation{}, false, nil
-	}
-	f, err := familyRoot.OpenFile(usageQuarantinePlanFile, os.O_RDONLY|imageBlobReadFlags, 0)
-	if err != nil {
-		return UsageReconciliation{}, false, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(f, maxQuarantinePlanBytes+1))
-	closeErr := f.Close()
-	if readErr != nil || closeErr != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("read pending quarantine plan %s: %w", planPath, errors.Join(readErr, closeErr))
-	}
-	if len(data) > maxQuarantinePlanBytes {
-		return UsageReconciliation{}, false, fmt.Errorf("pending quarantine plan %s exceeds %d-byte limit", planPath, maxQuarantinePlanBytes)
-	}
-	var plan pendingUsageQuarantine
-	if err := json.Unmarshal(data, &plan); err != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("decode pending quarantine plan %s: %w", planPath, err)
-	}
-	if err := s.validatePendingQuarantineLocked(familyRoot, plan); err != nil {
-		return UsageReconciliation{}, false, fmt.Errorf("invalid pending quarantine plan %s: %w", planPath, err)
 	}
 	sourceBase := filepath.Base(plan.Source)
 	destBase := filepath.Base(plan.Dest)
@@ -1325,7 +1398,11 @@ func (s *Store) recoverPendingQuarantineWithMgmtLocked(holdingMgmt bool) (UsageR
 			}
 		}
 	}
-	return s.finishQuarantineLocked(familyRoot, plan, planPath, holdingMgmt)
+	report, ok, err := s.finishQuarantineLocked(familyRoot, plan, planPath, holdingMgmt)
+	if err == nil && ok {
+		report.RecoveredPriorPlan = true
+	}
+	return report, ok, err
 }
 
 func (s *Store) auditUsageActionLocked(action string, report UsageReconciliation) error {
@@ -1403,10 +1480,6 @@ func (s *Store) artifactPreviouslyHandledLocked(clean, base string) (bool, error
 	var pendingID string
 	if strings.HasPrefix(base, usagePendingPrefix) {
 		pendingID = strings.TrimPrefix(base, usagePendingPrefix)
-		journal, jErr := s.readUsageJournalLocked()
-		if jErr == nil && journal.ids[pendingID] {
-			return true, nil
-		}
 		if slices.Contains(s.usageCommitted, pendingID) || slices.Contains(s.usageNotDispatched, pendingID) {
 			return true, nil
 		}

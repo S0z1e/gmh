@@ -372,3 +372,163 @@ func TestUsageRepairReconcileCommandClearsCommittedAndNotDispatched(t *testing.T
 		t.Fatalf("not-dispatched note survived reconcile: %v", err)
 	}
 }
+
+func TestUsageStatusRejectsMutatingFlagsAndListFalse(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("status-readonly", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := 0.01
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:               "FIRSTID",
+		EstimateUSD:      &cost,
+		ExactEstimateUSD: "1/100",
+		Request:          llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, PriceCountsComplete: true, Usage: &llm.Usage{TotalTokens: 4}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")
+	store.Close()
+
+	for _, args := range [][]string{
+		{"--session", "status-readonly", "--root", root, "--list=false"},
+		{"--session", "status-readonly", "--root", root, "--reconcile"},
+		{"--session", "status-readonly", "--root", root, "--quarantine", path},
+		{"--session", "status-readonly", "--root", root, "--accept-lower-bound"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if err := usageStatus(args, &stdout, &stderr); err == nil {
+			t.Fatalf("usageStatus(%v) succeeded, want read-only refusal", args)
+		}
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := usageStatus([]string{"--session", "status-readonly", "--root", root}, &stdout, &stderr); err != nil {
+		t.Fatalf("usageStatus failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "status: healthy") {
+		t.Fatalf("unexpected usageStatus output: %s", stdout.String())
+	}
+}
+
+func TestUsageRepairListTornTailDirectsToReconcileAndBackup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("torn-list", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := 0.01
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:               "FIRSTID",
+		EstimateUSD:      &cost,
+		ExactEstimateUSD: "1/100",
+		Request:          llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, PriceCountsComplete: true, Usage: &llm.Usage{TotalTokens: 5}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")
+	store.Close()
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"version":1,"id":"torn`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "torn-list", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("list torn tail failed: %v\n%s", err, stderr.String())
+	}
+	listOut := stdout.String()
+	if !strings.Contains(listOut, "torn_tail") || !strings.Contains(listOut, "--reconcile") || strings.Contains(listOut, "--quarantine <artifact>") {
+		t.Fatalf("torn tail --list did not direct to --reconcile: %s", listOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "torn-list", "--root", root, "--reconcile"}, &stdout, &stderr); err != nil {
+		t.Fatalf("reconcile torn tail failed: %v\n%s", err, stderr.String())
+	}
+	recOut := stdout.String()
+	if !strings.Contains(recOut, "recovery_backup") {
+		t.Fatalf("reconcile did not list extracted recovery_backup: %s", recOut)
+	}
+	var bakPath string
+	for _, line := range strings.Split(recOut, "\n") {
+		if strings.Contains(line, "\trecovery_backup\t") {
+			bakPath = strings.SplitN(line, "\t", 2)[0]
+		}
+	}
+	if bakPath == "" {
+		t.Fatalf("could not extract backup path from %s", recOut)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "torn-list", "--root", root, "--quarantine", bakPath}, &stdout, &stderr); err != nil {
+		t.Fatalf("quarantine backup failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "quarantined "+bakPath) || !strings.Contains(stdout.String(), "recovery gap cleared") {
+		t.Fatalf("unexpected quarantine output: %s", stdout.String())
+	}
+}
+
+func TestMissingMarkerEvidenceDistinguishesJournalOnlyFromAutoReconciled(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("marker-evidence", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:      "JOURNALONLY",
+		Request: llm.RequestTrace{ID: "JOURNALONLY", TokensComplete: true, Usage: &llm.Usage{TotalTokens: 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginUsageAttempt("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Join(session.Dir(), store.OutputID())
+	store.Close()
+
+	// Reopen automatically clears NOTSENTID marker + note and records durable audit evidence.
+	reopened, err := session.Open("marker-evidence", session.OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.Close()
+
+	// Journal-only ID without marker history must fail with os.ErrNotExist.
+	var stdout, stderr bytes.Buffer
+	err = usageRepair([]string{"--session", "marker-evidence", "--root", root, "--quarantine", filepath.Join(familyDir, "usage-pending-JOURNALONLY")}, &stdout, &stderr)
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("journal-only marker returned %v, want os.ErrNotExist", err)
+	}
+
+	// Real not-dispatched marker that was auto-reconciled on open must report already absent.
+	stdout.Reset()
+	stderr.Reset()
+	err = usageRepair([]string{"--session", "marker-evidence", "--root", root, "--quarantine", filepath.Join(familyDir, "usage-pending-NOTSENTID")}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("auto-reconciled marker failed: %v\n%s", err, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "quarantined") || !strings.Contains(stdout.String(), "already absent") {
+		t.Fatalf("unexpected output for auto-reconciled marker: %s", stdout.String())
+	}
+}
