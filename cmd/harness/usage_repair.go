@@ -185,7 +185,7 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 	}
 	if len(recovery.Artifacts) > 0 {
 		fmt.Fprintln(stdout, "blocking artifacts:")
-		var hasTornTail, hasPendingPlan, hasInvalidPlan, hasQuarantinable bool
+		var hasTornTail, hasPendingPlan, hasRollbackPlan, hasInvalidPlan, hasQuarantinable bool
 		for _, item := range recovery.Artifacts {
 			fmt.Fprintf(stdout, "%s\t%s\t%s\n", item.Path, item.Kind, strings.ReplaceAll(item.Reason, "\n", " "))
 			switch item.Kind {
@@ -193,6 +193,8 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 				hasTornTail = true
 			case "pending_quarantine_plan":
 				hasPendingPlan = true
+			case "pending_quarantine_rollback":
+				hasRollbackPlan = true
 			case "invalid_quarantine_plan":
 				hasInvalidPlan = true
 			default:
@@ -201,6 +203,9 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 		}
 		if hasInvalidPlan {
 			fmt.Fprintln(stdout, "repair blocked: invalid quarantine plan cannot be resumed automatically; inspect or remove the corrupt plan file before opening or reconciling")
+		}
+		if hasRollbackPlan {
+			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (rolls back the staged plan and leaves the artifact in place to quarantine)\n", root, sessionID)
 		}
 		if hasTornTail {
 			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (extracts torn tail into a recovery_backup artifact for --quarantine)\n", root, sessionID)

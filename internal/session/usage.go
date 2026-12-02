@@ -386,6 +386,15 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("usage journal must be a regular file: %v", err)
 	}
+	if err := checkUsageLineLimit(f); err != nil {
+		if errors.Is(err, bufio.ErrTooLong) {
+			return s.damagedJournal("usage journal record exceeds 64 KiB limit")
+		}
+		return err
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		return err
+	}
 	if err := recoverTail(f); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			return s.damagedJournal("usage journal record exceeds 64 KiB limit")
@@ -432,14 +441,33 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		delete(pending, id)
 	}
 	if len(committedPending) > 0 || len(notDispatchedPending) > 0 {
-		clearedStates := map[string]string{}
+		autoStates := map[string]string{}
+		autoCleared := make([]string, 0, len(committedPending)+len(notDispatchedPending))
 		for _, id := range committedPending {
-			clearedStates[id] = usageStateCommitted
+			autoStates[id] = usageStateCommitted
+			autoCleared = append(autoCleared, id)
 		}
 		for _, id := range notDispatchedPending {
-			clearedStates[id] = usageStateNotDispatched
+			autoStates[id] = usageStateNotDispatched
+			autoCleared = append(autoCleared, id)
 		}
-		if err := s.recordReconciledMarkersLocked(clearedStates); err != nil {
+		for id := range pending {
+			autoStates[id] = usageStateUnknown
+		}
+		slices.Sort(autoCleared)
+		autoArtifacts := usageArtifactsLocked(f.Name(), pending, backups)
+		autoReport := UsageReconciliation{
+			SessionID:          s.ID,
+			RecordedAt:         time.Now().UTC(),
+			States:             autoStates,
+			Cleared:            autoCleared,
+			Artifacts:          autoArtifacts,
+			RecoveryGap:        len(autoArtifacts) > 0,
+			ChainSequences:     scan.sequences,
+			CarryForward:       scan.carryForward,
+			LowerBoundAccepted: scan.totals.LowerBoundBaselineReady(),
+		}
+		if err := s.recordReconciledAuditLocked(autoReport); err != nil {
 			return err
 		}
 		for _, id := range committedPending {
@@ -857,6 +885,14 @@ func (s *Store) openUsageReadOnlyLocked() (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+func checkUsageLineLimit(r io.Reader) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 4096), 64<<10)
+	for sc.Scan() {
+	}
+	return sc.Err()
 }
 
 // TokenCountsComplete describes measured coverage separately from whether the

@@ -1677,3 +1677,122 @@ func TestSiblingAuditSessionDoesNotBlockReopenWithNotDispatchedMarker(t *testing
 		t.Fatalf("durable marker history missing after reopen: handled=%t err=%v", handled, hErr)
 	}
 }
+
+func TestInspectClassifiesRollbackAndMismatchedReplacementPlans(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("plan-states", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 20)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// 1. Pre-move interruption (source exists, dest does not): classified as rollback.
+	s, err = Open("plan-states", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	plan, _, staged, err := s.stageQuarantineLocked(path, UsageRepairOptions{})
+	s.mu.Unlock()
+	if err != nil || !staged {
+		t.Fatalf("stage=%t err=%v", staged, err)
+	}
+	s.Close()
+
+	rbReport, _, err := InspectUsageRecovery("plan-states", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rbFound bool
+	for _, a := range rbReport.Artifacts {
+		if a.Kind == "pending_quarantine_rollback" {
+			rbFound = true
+		}
+	}
+	if !rbFound {
+		t.Fatalf("expected pending_quarantine_rollback in %+v", rbReport.Artifacts)
+	}
+
+	// 2. Post-move with mismatched nonempty replacement journal: classified as invalid_quarantine_plan.
+	if err := os.MkdirAll(filepath.Dir(plan.Dest), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(plan.Source, plan.Dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTestPrivateJSON(path, UsageAttempt{Version: 1, LegacyHistory: !plan.LegacyHistory, CarryForward: plan.CarryForward}); err != nil {
+		t.Fatal(err)
+	}
+	invReport, _, err := InspectUsageRecovery("plan-states", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invFound bool
+	for _, a := range invReport.Artifacts {
+		if a.Kind == "invalid_quarantine_plan" {
+			invFound = true
+		}
+	}
+	if !invFound {
+		t.Fatalf("expected invalid_quarantine_plan for mismatched nonempty replacement: %+v", invReport.Artifacts)
+	}
+}
+
+func TestReconcileUsageHistoryWriteFailurePreservesMarkerAndNote(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("hist-fail", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "FAILHIST"
+	if err := s.BeginUsageAttempt(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched(id); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Dir(s.usagePathLocked())
+	markerPath := filepath.Join(familyDir, usagePendingPrefix+id)
+	notePath := filepath.Join(familyDir, usageReconcileDir, id+".json")
+	histBlocker := filepath.Join(familyDir, usageReconcileHistoryFile)
+	if err := os.MkdirAll(histBlocker, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.ReconcileUsage(); err == nil {
+		t.Fatal("ReconcileUsage succeeded when history file was blocked")
+	}
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("pending marker was unlinked before history write succeeded: %v", err)
+	}
+	if _, err := os.Stat(notePath); err != nil {
+		t.Fatalf("not-dispatched note was unlinked before history write succeeded: %v", err)
+	}
+	s.Close()
+
+	if err := os.RemoveAll(histBlocker); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open("hist-fail", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, markerPath); err != nil {
+		t.Fatalf("retry after removing history blocker failed: %v", err)
+	}
+}

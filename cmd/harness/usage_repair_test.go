@@ -565,3 +565,96 @@ func TestInvalidQuarantinePlanNotLabeledResumableInList(t *testing.T) {
 		t.Fatalf("--list falsely claimed corrupt plan can be resumed: %s", out)
 	}
 }
+
+func TestOversizedUnterminatedLineListRepairCommandSucceeds(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("oversized-unterm-cli", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUsage(session.UsageAttempt{
+		ID:      "FIRSTID",
+		Request: llm.RequestTrace{ID: "FIRSTID", TokensComplete: true, Usage: &llm.Usage{TotalTokens: 10}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	journalPath := filepath.Join(session.Dir(), store.OutputID(), "usage.jsonl")
+	store.Close()
+
+	f, err := os.OpenFile(journalPath, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(strings.Repeat("x", 70*1024)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "oversized-unterm-cli", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("--list failed: %v\n%s", err, stderr.String())
+	}
+	listOut := stdout.String()
+	if !strings.Contains(listOut, "damaged_journal") || !strings.Contains(listOut, "--quarantine <artifact>") {
+		t.Fatalf("unexpected --list output for 70 KiB unterminated line: %s", listOut)
+	}
+	var artifact string
+	for _, line := range strings.Split(listOut, "\n") {
+		if strings.Contains(line, "\tdamaged_journal\t") {
+			artifact = strings.SplitN(line, "\t", 2)[0]
+		}
+	}
+	if artifact != journalPath {
+		t.Fatalf("extracted artifact=%q, want %q", artifact, journalPath)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "oversized-unterm-cli", "--root", root, "--quarantine", artifact}, &stdout, &stderr); err != nil {
+		t.Fatalf("quarantine emitted by --list failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "quarantined "+artifact) || !strings.Contains(stdout.String(), "carried forward 1 attempt(s), 10 tokens") {
+		t.Fatalf("unexpected quarantine output: %s", stdout.String())
+	}
+}
+
+func TestSiblingAuditSessionDoesNotBlockExplicitReconcile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	sibling, err := session.Open("sibling-audit", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling.Close()
+
+	store, err := session.Open("sibling", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginUsageAttempt("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Join(session.Dir(), store.OutputID())
+	store.Close()
+
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "sibling", "--root", root, "--reconcile"}, &stdout, &stderr); err != nil {
+		t.Fatalf("--reconcile blocked by sibling-audit session: %v\n%s", err, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := usageRepair([]string{"--session", "sibling", "--root", root, "--quarantine", filepath.Join(familyDir, "usage-pending-NOTSENTID")}, &stdout, &stderr); err != nil {
+		t.Fatalf("idempotent quarantine after sibling reconcile failed: %v\n%s", err, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "already absent") {
+		t.Fatalf("expected already absent, got: %s", stdout.String())
+	}
+}
