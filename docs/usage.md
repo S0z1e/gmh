@@ -163,7 +163,9 @@
   append and quarantine replacement. Together they detect record corruption,
   deleted/reordered/inserted middle chained records, unchained records appended
   after a chain started, tail truncation or shorter chain replacement, header
-  modification, and external deletion of `usage.jsonl`. What they do NOT
+  modification, and external deletion of `usage.jsonl` (quarantining
+  `usage-chain.json` when `usage.jsonl` is missing installs a fresh
+  lower-bound replacement header). What they do NOT
   protect: both files use unkeyed local SHA-256 hashes in the same directory,
   so an adversary with write access to the session directory can rewrite or
   delete `usage-chain.json` alongside `usage.jsonl` (missing `usage-chain.json`

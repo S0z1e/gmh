@@ -302,6 +302,10 @@ func (s *Store) usagePathLocked() string {
 	return filepath.Join(Dir(), id, "usage.jsonl")
 }
 
+func (s *Store) usageChainPathLocked() string {
+	return filepath.Join(filepath.Dir(s.usagePathLocked()), usageChainStateFile)
+}
+
 func (s *Store) transcriptHasMessagesLocked() (bool, error) {
 	r, err := os.Open(s.Path)
 	if err != nil {
@@ -370,20 +374,15 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		tip, tipExists, tipErr := s.readUsageChainTipLocked()
-		if tipErr != nil && !errors.Is(tipErr, errInvalidUsageChainState) {
-			return tipErr
-		}
-		if (errors.Is(tipErr, errInvalidUsageChainState) || (tipExists && (tip.Sequence > 0 || tip.HeaderDigest != ""))) && len(pending) == 0 && len(backups) == 0 {
-			if err := s.recordMissingUsageJournalMarkerLocked(); err != nil {
-				return err
-			}
-			pending, err = s.pendingUsageIDsLocked()
-			if err != nil {
-				return err
-			}
-		}
 		artifacts := usageArtifactsLocked(s.usagePathLocked(), pending, backups)
+		missingArt, hasMissing, err := s.missingUsageJournalArtifactLocked()
+		if err != nil {
+			return err
+		}
+		if hasMissing {
+			artifacts = append(artifacts, missingArt)
+			slices.SortFunc(artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
+		}
 		s.usageTotals.RecoveryGap = len(artifacts) > 0
 		s.usageRecovery = UsageReconciliation{SessionID: s.ID, Artifacts: artifacts, RecoveryGap: s.usageTotals.RecoveryGap}
 		s.usageLoaded = true
@@ -501,7 +500,6 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 			scan.totals.LegacyHistory = true
 		}
 	}
-	s.usageChainOn = true
 	s.usageChainHeaderDigest = scan.headerDigest
 	if scan.chainStarted {
 		s.usageChainSeq = scan.sequences
@@ -694,7 +692,6 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 		headerDigest = hashUsageRecord(headerLine)
 		// The header is not an attempt. The next record starts the chain.
 		s.usageChainSeq = 0
-		s.usageChainOn = true
 		s.usageChainDigest = ""
 		s.usageChainHeaderDigest = headerDigest
 	}
@@ -744,7 +741,6 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	s.usageChainSeq = nextSeq
 	s.usageChainDigest = nextDigest
 	s.usageChainHeaderDigest = headerDigest
-	s.usageChainOn = true
 	return nil
 }
 
@@ -838,15 +834,6 @@ func writeDiscontinuityPendingMarkerInRoot(familyRoot *os.Root, familyDir string
 		return err
 	}
 	return errors.Join(pending.Sync(), pending.Close(), syncRecoveryDirectory(familyDir))
-}
-
-func (s *Store) recordMissingUsageJournalMarkerLocked() error {
-	familyRoot, familyDir, err := s.openUsageFamilyRootLocked(false)
-	if err != nil {
-		return err
-	}
-	defer familyRoot.Close()
-	return writeDiscontinuityPendingMarkerInRoot(familyRoot, familyDir)
 }
 
 // Resolve only within the session root and reject aliasing of another owner's

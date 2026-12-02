@@ -2341,7 +2341,7 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		}
 	})
 
-	t.Run("cold_delete_journal", func(t *testing.T) {
+	t.Run("cold_delete_journal_with_unrelated_pending_marker_and_repair", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
 		root := t.TempDir()
 		s, err := Open("tail-del", OpenOptions{Workspace: root})
@@ -2351,7 +2351,14 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
 			t.Fatal(err)
 		}
+		if err := s.BeginUsageAttempt("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
 		path := s.usagePathLocked()
+		tipPath := s.usageChainPathLocked()
 		s.Close()
 
 		if err := os.Remove(path); err != nil {
@@ -2361,17 +2368,58 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "missing_journal" {
+		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "missing_journal" || report.Artifacts[0].Path != tipPath {
 			t.Fatalf("InspectUsageRecovery missed deleted journal: %+v", report)
 		}
 		reopened, err := Open("tail-del", OpenOptions{Workspace: root})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer reopened.Close()
+		// Reconciling the unrelated not-dispatched marker must NOT clear RecoveryGap while usage.jsonl is missing.
+		recReport, err := reopened.ReconcileUsage()
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if !recReport.RecoveryGap || len(recReport.Artifacts) != 1 || recReport.Artifacts[0].Kind != "missing_journal" {
+			reopened.Close()
+			t.Fatalf("ReconcileUsage cleared missing_journal gap: %+v", recReport)
+		}
 		totals, err := reopened.UsageTotals()
 		if err != nil || !totals.RecoveryGap || totals.TokenCountsComplete() {
+			reopened.Close()
 			t.Fatalf("reopen after cold deletion lost recovery gap: %+v %v", totals, err)
+		}
+		// Quarantining the missing-journal sidecar installs a lower-bound replacement and converges.
+		qReport, err := reopened.RepairUsage(UsageRepairQuarantine, tipPath)
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if qReport.RecoveryGap || qReport.CarryForward == nil || !qReport.CarryForward.LowerBound {
+			reopened.Close()
+			t.Fatalf("missing-journal repair did not clear gap with lower bound: %+v", qReport)
+		}
+		// Retrying the same quarantine path is idempotent and stays clean.
+		retryReport, err := reopened.RepairUsage(UsageRepairQuarantine, tipPath)
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if retryReport.RecoveryGap || len(retryReport.Quarantined) != 0 {
+			reopened.Close()
+			t.Fatalf("missing-journal repair retry did not converge: %+v", retryReport)
+		}
+		reopened.Close()
+
+		reopened2, err := Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		totals2, err := reopened2.UsageTotals()
+		if err != nil || totals2.RecoveryGap || !totals2.LowerBound || totals2.TokenCountsComplete() {
+			t.Fatalf("post-repair reopen state mismatch: %+v %v", totals2, err)
 		}
 	})
 }
@@ -2394,7 +2442,15 @@ func TestUsageHeaderTamperingIsDetected(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	tamperedHeader, err := json.Marshal(UsageAttempt{Version: 1, LegacyHistory: true})
+	tamperedHeader, err := json.Marshal(UsageAttempt{
+		Version:       1,
+		LegacyHistory: true,
+		CarryForward: &UsageCarryForward{
+			QuarantinedFile: "forged.jsonl",
+			Usage:           llm.Usage{PromptTokens: 99, TotalTokens: 99},
+			Attempts:        1,
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2415,6 +2471,75 @@ func TestUsageHeaderTamperingIsDetected(t *testing.T) {
 			reopened.Close()
 		}
 		t.Fatalf("tampered header was accepted on reopen: %v", err)
+	}
+
+	// Quarantine must exclude the mismatched 99-token header from carry-forward.
+	repairStore, err := Open("header-tamper", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included unverified mismatched header data: %+v", qReport.CarryForward)
+	}
+}
+
+func TestQuarantineExcludesChecksumMismatchingChainRecords(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("forged-cf", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"FIRSTID", "SECONDID"} {
+		if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	forged1Raw, err := json.Marshal(usageAttempt("FORGED1", 500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged1, digest1, err := sealUsageRecord(forged1Raw, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged2Raw, err := json.Marshal(usageAttempt("FORGED2", 600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged2, _, err := sealUsageRecord(forged2Raw, 2, digest1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := strings.Join([]string{lines[0], string(forged1), string(forged2)}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(replaced), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	repairStore, err := Open("forged-cf", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included forged chain records: %+v", qReport.CarryForward)
 	}
 }
 

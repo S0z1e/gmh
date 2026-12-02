@@ -34,18 +34,17 @@ type Store struct {
 	usageWriteFailed bool
 	// usageFailureReported is set after the failed turn has already been told
 	// that accounting is incomplete. The next read may reopen the writer.
-	usageFailureReported bool
-	usageLoaded          bool
-	usageTotals          UsageTotals
-	usageInfo            os.FileInfo
-	usageRecovery        UsageReconciliation
+	usageFailureReported   bool
+	usageLoaded            bool
+	usageTotals            UsageTotals
+	usageInfo              os.FileInfo
+	usageRecovery          UsageReconciliation
 	usageChainSeq          int64
 	usageChainDigest       string
 	usageChainHeaderDigest string
-	usageChainOn           bool
-	usageCommitted       []string
-	usageNotDispatched   []string
-	recoveredQuarantine  *UsageReconciliation
+	usageCommitted         []string
+	usageNotDispatched     []string
+	recoveredQuarantine    *UsageReconciliation
 }
 
 // AuditPath is the sidecar file holding approval/bash audit records
