@@ -346,10 +346,10 @@ func (s *Store) loadUsageWithMgmtLocked(holdingMgmt bool) error {
 		cp := report
 		s.recoveredQuarantine = &cp
 	}
-	return s.loadUsageAfterRecoveryLocked(holdingMgmt)
+	return s.loadUsageAfterRecoveryLocked()
 }
 
-func (s *Store) loadUsageAfterRecoveryLocked(holdingMgmt bool) error {
+func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if s.usageLoaded {
 		return nil
 	}
@@ -432,33 +432,14 @@ func (s *Store) loadUsageAfterRecoveryLocked(holdingMgmt bool) error {
 		delete(pending, id)
 	}
 	if len(committedPending) > 0 || len(notDispatchedPending) > 0 {
-		autoStates := map[string]string{}
-		autoCleared := make([]string, 0, len(committedPending)+len(notDispatchedPending))
+		clearedStates := map[string]string{}
 		for _, id := range committedPending {
-			autoStates[id] = usageStateCommitted
-			autoCleared = append(autoCleared, id)
+			clearedStates[id] = usageStateCommitted
 		}
 		for _, id := range notDispatchedPending {
-			autoStates[id] = usageStateNotDispatched
-			autoCleared = append(autoCleared, id)
+			clearedStates[id] = usageStateNotDispatched
 		}
-		for id := range pending {
-			autoStates[id] = usageStateUnknown
-		}
-		slices.Sort(autoCleared)
-		autoArtifacts := usageArtifactsLocked(f.Name(), pending, backups)
-		autoReport := UsageReconciliation{
-			SessionID:          s.ID,
-			RecordedAt:         time.Now().UTC(),
-			States:             autoStates,
-			Cleared:            autoCleared,
-			Artifacts:          autoArtifacts,
-			RecoveryGap:        len(autoArtifacts) > 0,
-			ChainSequences:     scan.sequences,
-			CarryForward:       scan.carryForward,
-			LowerBoundAccepted: scan.totals.LowerBoundBaselineReady(),
-		}
-		if err := s.auditUsageActionWithMgmtLocked(usageRepairClearMarker, autoReport, holdingMgmt); err != nil {
+		if err := s.recordReconciledMarkersLocked(clearedStates); err != nil {
 			return err
 		}
 		for _, id := range committedPending {

@@ -532,3 +532,36 @@ func TestMissingMarkerEvidenceDistinguishesJournalOnlyFromAutoReconciled(t *test
 		t.Fatalf("unexpected output for auto-reconciled marker: %s", stdout.String())
 	}
 }
+
+func TestInvalidQuarantinePlanNotLabeledResumableInList(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	root := t.TempDir()
+	store, err := session.Open("bad-plan-list", session.OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Join(session.Dir(), store.OutputID())
+	store.Close()
+
+	if err := os.MkdirAll(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(familyDir, "usage-quarantine-pending.json")
+	if err := os.WriteFile(planPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := usageRepair([]string{"--session", "bad-plan-list", "--root", root, "--list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("--list failed on corrupt plan: %v\n%s", err, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "invalid_quarantine_plan") || !strings.Contains(out, planPath) {
+		t.Fatalf("missing invalid_quarantine_plan in --list output: %s", out)
+	}
+	if strings.Contains(out, "resumes and finalizes") {
+		t.Fatalf("--list falsely claimed corrupt plan can be resumed: %s", out)
+	}
+}

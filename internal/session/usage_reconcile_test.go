@@ -1564,3 +1564,116 @@ func TestInspectAndRetryInterruptedQuarantinePlan(t *testing.T) {
 		t.Fatalf("expected RecoveredPriorPlan=true when finishing prior plan: %+v", retried)
 	}
 }
+
+func TestLiveTornTailStaysBlockingInReconcileUsage(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("live-torn", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"version":1,"id":"torn`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	rec, err := s.UsageRecovery()
+	if err != nil || !rec.RecoveryGap || len(rec.Artifacts) != 1 || rec.Artifacts[0].Kind != "torn_tail" {
+		t.Fatalf("UsageRecovery missed live torn tail: %+v %v", rec, err)
+	}
+	reconciled, err := s.ReconcileUsage()
+	if err != nil || !reconciled.RecoveryGap || len(reconciled.Artifacts) != 1 || reconciled.Artifacts[0].Kind != "torn_tail" {
+		t.Fatalf("ReconcileUsage cleared RecoveryGap while torn tail remained: %+v %v", reconciled, err)
+	}
+	if !s.usageTotals.RecoveryGap {
+		t.Fatal("cached usageTotals.RecoveryGap was cleared while torn tail remained")
+	}
+}
+
+func TestOversizedUnterminatedLineReportsDamagedJournal(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+	}{
+		{name: "raw", line: strings.Repeat("x", 70*1024)},
+		{name: "json", line: `{"version":1,"id":"SECONDID","operation":"` + strings.Repeat("x", 70*1024) + `","request":{"id":"SECONDID"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setTestHome(t, t.TempDir())
+			root := t.TempDir()
+			s, err := Open("oversized-noterm", OpenOptions{Workspace: root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RecordUsage(usageAttempt("FIRSTID", 5)); err != nil {
+				t.Fatal(err)
+			}
+			path := s.usagePathLocked()
+			s.Close()
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(tc.line); err != nil {
+				t.Fatal(err)
+			}
+			f.Close()
+
+			report, _, err := InspectUsageRecovery("oversized-noterm", root)
+			if err != nil || !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" || report.Artifacts[0].Path != path {
+				t.Fatalf("InspectUsageRecovery misclassified unterminated 70 KiB line: %+v %v", report, err)
+			}
+		})
+	}
+}
+
+func TestSiblingAuditSessionDoesNotBlockReopenWithNotDispatchedMarker(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	sibling, err := Open("review-audit", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling.Close()
+
+	s, err := Open("review", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BeginUsageAttempt("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(filepath.Dir(s.usagePathLocked()), usagePendingPrefix+"NOTSENTID")
+	notePath := filepath.Join(filepath.Dir(s.usagePathLocked()), usageReconcileDir, "NOTSENTID.json")
+	s.Close()
+
+	reopened, err := Open("review", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatalf("reopen blocked by sibling review-audit session: %v", err)
+	}
+	defer reopened.Close()
+	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
+		t.Fatalf("marker survived reopen: %v", err)
+	}
+	if _, err := os.Stat(notePath); !os.IsNotExist(err) {
+		t.Fatalf("note survived reopen: %v", err)
+	}
+	reopened.mu.Lock()
+	handled, hErr := reopened.artifactPreviouslyHandledLocked(markerPath, filepath.Base(markerPath))
+	reopened.mu.Unlock()
+	if hErr != nil || !handled {
+		t.Fatalf("durable marker history missing after reopen: handled=%t err=%v", handled, hErr)
+	}
+}
