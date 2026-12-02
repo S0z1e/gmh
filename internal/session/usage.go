@@ -451,23 +451,8 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 			autoStates[id] = usageStateNotDispatched
 			autoCleared = append(autoCleared, id)
 		}
-		for id := range pending {
-			autoStates[id] = usageStateUnknown
-		}
 		slices.Sort(autoCleared)
-		autoArtifacts := usageArtifactsLocked(f.Name(), pending, backups)
-		autoReport := UsageReconciliation{
-			SessionID:          s.ID,
-			RecordedAt:         time.Now().UTC(),
-			States:             autoStates,
-			Cleared:            autoCleared,
-			Artifacts:          autoArtifacts,
-			RecoveryGap:        len(autoArtifacts) > 0,
-			ChainSequences:     scan.sequences,
-			CarryForward:       scan.carryForward,
-			LowerBoundAccepted: scan.totals.LowerBoundBaselineReady(),
-		}
-		if err := s.recordReconciledAuditLocked(autoReport); err != nil {
+		if err := s.recordReconciledHistoryLocked(usageRepairClearMarker, autoStates, autoCleared, nil, false); err != nil {
 			return err
 		}
 		for _, id := range committedPending {

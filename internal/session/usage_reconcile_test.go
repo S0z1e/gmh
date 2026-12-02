@@ -1796,3 +1796,164 @@ func TestReconcileUsageHistoryWriteFailurePreservesMarkerAndNote(t *testing.T) {
 		t.Fatalf("retry after removing history blocker failed: %v", err)
 	}
 }
+
+func TestReconcileUsageRecoversInterruptedHistoryTail(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("hist-tail", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "NOTSENTTAIL"
+	if err := s.BeginUsageAttempt(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched(id); err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Dir(s.usagePathLocked())
+	markerPath := filepath.Join(familyDir, usagePendingPrefix+id)
+	histPath := filepath.Join(familyDir, usageReconcileHistoryFile)
+	if err := os.WriteFile(histPath, []byte(`{"kind":"usage_reconciliation","partial"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconcileUsage(); err != nil {
+		t.Fatalf("ReconcileUsage failed on torn history tail: %v", err)
+	}
+	s.Close()
+
+	reopened, err := Open("hist-tail", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, markerPath); err != nil {
+		t.Fatalf("quarantine retry after interrupted history tail failed: %v", err)
+	}
+}
+
+func TestReconcileUsageHistoryRemainsReadableWithManyPendingArtifacts(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("many-pending", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Dir(s.usagePathLocked())
+	if err := os.MkdirAll(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 9000; i++ {
+		name := usagePendingPrefix + string([]byte{
+			'M',
+			'A' + byte((i/17576)%26),
+			'A' + byte((i/676)%26),
+			'A' + byte((i/26)%26),
+			'A' + byte(i%26),
+		})
+		if err := os.WriteFile(filepath.Join(familyDir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notSent := "NOTSENTMANY"
+	if err := s.BeginUsageAttempt(notSent); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched(notSent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconcileUsage(); err != nil {
+		t.Fatalf("ReconcileUsage failed with 9,000 pending artifacts: %v", err)
+	}
+	s.Close()
+
+	reopened, err := Open("many-pending", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	markerPath := filepath.Join(familyDir, usagePendingPrefix+notSent)
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, markerPath); err != nil {
+		t.Fatalf("reconciled marker hidden by large report: %v", err)
+	}
+}
+
+func TestQuarantineFinalizesWhenSiblingOwnsAuditPath(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	sibling, err := Open("review-history-audit", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling.Close()
+
+	s, err := Open("review-history", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 35)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	repairStore, err := Open("review-history", OpenOptions{Workspace: root, Existing: true, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatalf("quarantine failed when sibling owned audit path: %v", err)
+	}
+	if len(report.Quarantined) != 1 || report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 35 {
+		t.Fatalf("unexpected quarantine report: %+v", report)
+	}
+	repairStore.Close()
+
+	reopened, err := Open("review-history", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, path); !errors.Is(err, ErrUsageHealthy) {
+		t.Fatalf("expected healthy replacement after quarantine finalization, got: %v", err)
+	}
+}
+
+func TestUnknownMarkerRemovedExternallyFailsWithErrNotExist(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("unknown-gone", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "UNKNOWNID"
+	if err := s.BeginUsageAttempt(id); err != nil {
+		t.Fatal(err)
+	}
+	markerPath := filepath.Join(filepath.Dir(s.usagePathLocked()), usagePendingPrefix+id)
+	if _, err := s.ReconcileUsage(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open("unknown-gone", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, markerPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("externally removed unknown marker returned %v, want os.ErrNotExist", err)
+	}
+}

@@ -354,7 +354,7 @@ func (s *Store) reconcileUsageLocked(action string) (UsageReconciliation, error)
 	slices.SortFunc(report.Artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
 	report.RecoveryGap = len(report.Artifacts) > 0
 	if action == usageRepairClearMarker || len(committedToClear) > 0 || len(notDispatchedToClear) > 0 || len(orphanNotesToClear) > 0 {
-		if err := s.recordReconciledAuditLocked(report); err != nil {
+		if err := s.recordReconciledHistoryLocked(action, states, cleared, nil, false); err != nil {
 			return UsageReconciliation{}, err
 		}
 	}
@@ -768,7 +768,7 @@ func (s *Store) RepairUsageWithOptions(action, artifact string, opts UsageRepair
 				return UsageReconciliation{}, err
 			}
 			s.usageRecovery = report
-			if err := s.recordReconciledAuditLocked(report); err != nil {
+			if err := s.recordReconciledHistoryLocked(action, report.States, report.Cleared, report.Quarantined, report.HealthyOverride); err != nil {
 				return UsageReconciliation{}, err
 			}
 			return report, nil
@@ -1488,11 +1488,15 @@ func (s *Store) auditUsageActionLocked(action string, report UsageReconciliation
 }
 
 func (s *Store) auditUsageActionWithMgmtLocked(action string, report UsageReconciliation, holdingMgmt bool) error {
-	return s.auditWithOptionsLocked(struct {
+	err := s.auditWithOptionsLocked(struct {
 		Kind   string              `json:"kind"`
 		Action string              `json:"action"`
 		Report UsageReconciliation `json:"report"`
 	}{"usage_reconciliation", action, report}, holdingMgmt, true)
+	if errors.Is(err, errAuditPathOccupied) {
+		return s.recordReconciledHistoryLocked(action, report.States, report.Cleared, report.Quarantined, report.HealthyOverride)
+	}
+	return err
 }
 
 func (s *Store) auditAcceptLowerBoundLocked(action, attemptID string, report UsageReconciliation) error {
@@ -1568,16 +1572,55 @@ func (s *Store) artifactPreviouslyHandledLocked(clean, base string) (bool, error
 			return true, nil
 		}
 	}
+	if recorded, rErr := s.hasReconciledQuarantineRecordLocked(clean, base); rErr == nil && recorded {
+		return true, nil
+	}
 	return s.hasAuditedUsageArtifactLocked(clean, base, pendingID), nil
 }
 
-type usageReconcileAuditRecord struct {
-	Kind   string              `json:"kind"`
-	Action string              `json:"action"`
-	Report UsageReconciliation `json:"report"`
+type usageHistoryRecord struct {
+	Kind            string    `json:"kind"`
+	Action          string    `json:"action"`
+	ID              string    `json:"id,omitempty"`
+	State           string    `json:"state,omitempty"`
+	Quarantined     string    `json:"quarantined,omitempty"`
+	HealthyOverride bool      `json:"healthy_override,omitempty"`
+	RecordedAt      time.Time `json:"recorded_at"`
 }
 
-func (s *Store) recordReconciledAuditLocked(report UsageReconciliation) error {
+func (s *Store) recordReconciledHistoryLocked(action string, states map[string]string, cleared, quarantined []string, healthyOverride bool) error {
+	now := time.Now().UTC()
+	var records []usageHistoryRecord
+	for _, id := range cleared {
+		st := states[id]
+		if st != usageStateCommitted && st != usageStateNotDispatched {
+			continue
+		}
+		records = append(records, usageHistoryRecord{
+			Kind:       "usage_reconciliation",
+			Action:     action,
+			ID:         id,
+			State:      st,
+			RecordedAt: now,
+		})
+	}
+	for _, q := range quarantined {
+		records = append(records, usageHistoryRecord{
+			Kind:            "usage_reconciliation",
+			Action:          action,
+			Quarantined:     q,
+			HealthyOverride: healthyOverride,
+			RecordedAt:      now,
+		})
+	}
+	if len(records) == 0 {
+		records = append(records, usageHistoryRecord{
+			Kind:       "usage_reconciliation",
+			Action:     action,
+			RecordedAt: now,
+		})
+	}
+
 	familyRoot, _, err := s.openUsageFamilyRootLocked(true)
 	if err != nil {
 		return err
@@ -1586,7 +1629,7 @@ func (s *Store) recordReconciledAuditLocked(report UsageReconciliation) error {
 	if _, err := checkRootRegularOrMissing(familyRoot, usageReconcileHistoryFile, "usage reconcile history"); err != nil {
 		return err
 	}
-	f, err := familyRoot.OpenFile(usageReconcileHistoryFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY|imageBlobReadFlags, 0600)
+	f, err := familyRoot.OpenFile(usageReconcileHistoryFile, os.O_CREATE|os.O_RDWR|imageBlobReadFlags, 0600)
 	if err != nil {
 		return err
 	}
@@ -1598,16 +1641,21 @@ func (s *Store) recordReconciledAuditLocked(report UsageReconciliation) error {
 	if err := checkTranscriptLinks(f); err != nil {
 		return err
 	}
-	line, err := json.Marshal(usageReconcileAuditRecord{
-		Kind:   "usage_reconciliation",
-		Action: usageRepairClearMarker,
-		Report: report,
-	})
+	validEnd, err := recoverHistoryTail(f)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
+	if _, err := f.Seek(validEnd, io.SeekStart); err != nil {
 		return err
+	}
+	for _, rec := range records {
+		line, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		if _, err := f.Write(append(line, '\n')); err != nil {
+			return err
+		}
 	}
 	if err := f.Sync(); err != nil {
 		return err
@@ -1615,10 +1663,51 @@ func (s *Store) recordReconciledAuditLocked(report UsageReconciliation) error {
 	return syncRootDirectory(familyRoot)
 }
 
-func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
-	if !validBackupID(id) {
-		return false, nil
+func recoverHistoryTail(f *os.File) (int64, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
 	}
+	if info.Size() == 0 {
+		return 0, nil
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, err
+	}
+	r := bufio.NewReaderSize(f, 64<<10)
+	var validEnd int64
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return 0, readErr
+		}
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			var rec usageHistoryRecord
+			if json.Unmarshal(line, &rec) == nil {
+				validEnd += int64(len(line))
+			} else {
+				break
+			}
+		} else {
+			// Unterminated trailing bytes from an interrupted append: truncate back to validEnd.
+			break
+		}
+		if readErr == io.EOF {
+			break
+		}
+	}
+	if validEnd < info.Size() {
+		if err := f.Truncate(validEnd); err != nil {
+			return 0, err
+		}
+		if err := f.Sync(); err != nil {
+			return 0, err
+		}
+	}
+	return validEnd, nil
+}
+
+func (s *Store) scanReconciledHistoryLocked(match func(usageHistoryRecord) bool) (bool, error) {
 	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
 	if os.IsNotExist(err) {
 		return false, nil
@@ -1640,17 +1729,32 @@ func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
 		return false, err
 	}
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), 4<<20)
+	sc.Buffer(make([]byte, 4096), 64<<10)
 	for sc.Scan() {
-		var rec usageReconcileAuditRecord
+		var rec usageHistoryRecord
 		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Kind != "usage_reconciliation" {
 			continue
 		}
-		if slices.Contains(rec.Report.Cleared, id) || rec.Report.States[id] != "" {
+		if match(rec) {
 			return true, nil
 		}
 	}
 	return false, sc.Err()
+}
+
+func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
+	if !validBackupID(id) {
+		return false, nil
+	}
+	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
+		return rec.ID == id && (rec.State == usageStateCommitted || rec.State == usageStateNotDispatched)
+	})
+}
+
+func (s *Store) hasReconciledQuarantineRecordLocked(clean, base string) (bool, error) {
+	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
+		return rec.Quarantined != "" && (filepath.Clean(rec.Quarantined) == clean || filepath.Base(rec.Quarantined) == base)
+	})
 }
 
 func (s *Store) hasAuditedUsageArtifactLocked(clean, base, pendingID string) bool {
@@ -1675,7 +1779,8 @@ func (s *Store) hasAuditedUsageArtifactLocked(clean, base, pendingID string) boo
 			}
 		}
 		if pendingID != "" {
-			if slices.Contains(rec.Report.Cleared, pendingID) || rec.Report.States[pendingID] != "" {
+			st := rec.Report.States[pendingID]
+			if slices.Contains(rec.Report.Cleared, pendingID) || st == usageStateCommitted || st == usageStateNotDispatched {
 				return true
 			}
 		}
