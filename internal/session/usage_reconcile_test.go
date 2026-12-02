@@ -1957,3 +1957,121 @@ func TestUnknownMarkerRemovedExternallyFailsWithErrNotExist(t *testing.T) {
 		t.Fatalf("externally removed unknown marker returned %v, want os.ErrNotExist", err)
 	}
 }
+
+func TestLegacyHistoryFormatAndLargeLinesStillMatchCompactRecords(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("legacy-hist", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	familyDir := filepath.Dir(s.usagePathLocked())
+	if err := os.MkdirAll(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	histPath := filepath.Join(familyDir, usageReconcileHistoryFile)
+	legacyReport := UsageReconciliation{
+		SessionID: "legacy-hist",
+		Cleared:   []string{"OLDNOTSENT"},
+		States:    map[string]string{"OLDNOTSENT": usageStateNotDispatched, "OLDUNKNOWN": usageStateUnknown},
+		Artifacts: []UsageArtifact{{Path: filepath.Join(familyDir, usagePendingPrefix+"OLDUNKNOWN"), Kind: "pending_marker", Reason: strings.Repeat("r", 70*1024)}},
+	}
+	legacyBytes, err := json.Marshal(struct {
+		Kind   string              `json:"kind"`
+		Action string              `json:"action"`
+		Report UsageReconciliation `json:"report"`
+	}{"usage_reconciliation", usageRepairClearMarker, legacyReport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed an interior malformed line followed by a 70 KiB round-4 legacy line.
+	seeded := append([]byte(`{"corrupt"`+"\n"), append(legacyBytes, '\n')...)
+	if err := os.WriteFile(histPath, seeded, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.BeginUsageAttempt("NEWNOTSENT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkUsageNotDispatched("NEWNOTSENT"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReconcileUsage(); err != nil {
+		t.Fatalf("ReconcileUsage failed: %v", err)
+	}
+	s.Close()
+
+	reopened, err := Open("legacy-hist", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+
+	for _, id := range []string{"OLDNOTSENT", "NEWNOTSENT"} {
+		if _, err := reopened.RepairUsage(UsageRepairQuarantine, filepath.Join(familyDir, usagePendingPrefix+id)); err != nil {
+			t.Fatalf("reconciled marker %s lost after legacy/interior-damaged history: %v", id, err)
+		}
+	}
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, filepath.Join(familyDir, usagePendingPrefix+"OLDUNKNOWN")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy unknown marker returned %v, want os.ErrNotExist", err)
+	}
+}
+
+func TestQuarantineWithCommittedMarkerAnd16kPendingMarkersRemainsIdempotent(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("quarantine-16k", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	familyDir := filepath.Dir(path)
+	s.Close()
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("broken\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	committedMarker := filepath.Join(familyDir, usagePendingPrefix+"FIRSTID")
+	if err := os.WriteFile(committedMarker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 16000; i++ {
+		name := usagePendingPrefix + string([]byte{
+			'M',
+			'A' + byte((i/17576)%26),
+			'A' + byte((i/676)%26),
+			'A' + byte((i/26)%26),
+			'A' + byte(i%26),
+		})
+		if err := os.WriteFile(filepath.Join(familyDir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	repairStore, err := Open("quarantine-16k", OpenOptions{Workspace: root, Existing: true, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repairStore.RepairUsage(UsageRepairQuarantine, path); err != nil {
+		t.Fatalf("quarantine failed: %v", err)
+	}
+	repairStore.Close()
+
+	reopened, err := Open("quarantine-16k", OpenOptions{Workspace: root, Existing: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if _, err := reopened.RepairUsage(UsageRepairQuarantine, committedMarker); err != nil {
+		t.Fatalf("committed marker cleared during quarantine was hidden by 16k audit record: %v", err)
+	}
+}

@@ -1229,6 +1229,13 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 		if err != nil {
 			return UsageReconciliation{}, false, err
 		}
+		committedStates := make(map[string]string, len(plan.CommittedIDs))
+		for _, id := range plan.CommittedIDs {
+			committedStates[id] = usageStateCommitted
+		}
+		if err := s.recordReconciledHistoryLocked(usageRepairQuarantine, committedStates, plan.CommittedIDs, nil, false); err != nil {
+			return UsageReconciliation{}, false, err
+		}
 		for _, id := range plan.CommittedIDs {
 			s.rememberCommitted(id)
 			if pending[id] {
@@ -1261,6 +1268,9 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 	}
 	s.usageRecovery = report
 	if err := s.auditUsageActionWithMgmtLocked(usageRepairQuarantine, report, holdingMgmt); err != nil {
+		return UsageReconciliation{}, false, err
+	}
+	if err := s.recordReconciledHistoryLocked(usageRepairQuarantine, report.States, report.Cleared, report.Quarantined, report.HealthyOverride); err != nil {
 		return UsageReconciliation{}, false, err
 	}
 	if err := familyRoot.Remove(usageQuarantinePlanFile); err != nil && !os.IsNotExist(err) {
@@ -1579,13 +1589,14 @@ func (s *Store) artifactPreviouslyHandledLocked(clean, base string) (bool, error
 }
 
 type usageHistoryRecord struct {
-	Kind            string    `json:"kind"`
-	Action          string    `json:"action"`
-	ID              string    `json:"id,omitempty"`
-	State           string    `json:"state,omitempty"`
-	Quarantined     string    `json:"quarantined,omitempty"`
-	HealthyOverride bool      `json:"healthy_override,omitempty"`
-	RecordedAt      time.Time `json:"recorded_at"`
+	Kind            string               `json:"kind"`
+	Action          string               `json:"action"`
+	ID              string               `json:"id,omitempty"`
+	State           string               `json:"state,omitempty"`
+	Quarantined     string               `json:"quarantined,omitempty"`
+	HealthyOverride bool                 `json:"healthy_override,omitempty"`
+	RecordedAt      time.Time            `json:"recorded_at"`
+	Report          *UsageReconciliation `json:"report,omitempty"`
 }
 
 func (s *Store) recordReconciledHistoryLocked(action string, states map[string]string, cleared, quarantined []string, healthyOverride bool) error {
@@ -1675,36 +1686,28 @@ func recoverHistoryTail(f *os.File) (int64, error) {
 		return 0, err
 	}
 	r := bufio.NewReaderSize(f, 64<<10)
-	var validEnd int64
+	var lastNewlineEnd int64
 	for {
 		line, readErr := r.ReadBytes('\n')
 		if readErr != nil && readErr != io.EOF {
 			return 0, readErr
 		}
 		if len(line) > 0 && line[len(line)-1] == '\n' {
-			var rec usageHistoryRecord
-			if json.Unmarshal(line, &rec) == nil {
-				validEnd += int64(len(line))
-			} else {
-				break
-			}
-		} else {
-			// Unterminated trailing bytes from an interrupted append: truncate back to validEnd.
-			break
+			lastNewlineEnd += int64(len(line))
 		}
 		if readErr == io.EOF {
 			break
 		}
 	}
-	if validEnd < info.Size() {
-		if err := f.Truncate(validEnd); err != nil {
+	if lastNewlineEnd < info.Size() {
+		if err := f.Truncate(lastNewlineEnd); err != nil {
 			return 0, err
 		}
 		if err := f.Sync(); err != nil {
 			return 0, err
 		}
 	}
-	return validEnd, nil
+	return lastNewlineEnd, nil
 }
 
 func (s *Store) scanReconciledHistoryLocked(match func(usageHistoryRecord) bool) (bool, error) {
@@ -1728,18 +1731,25 @@ func (s *Store) scanReconciledHistoryLocked(match func(usageHistoryRecord) bool)
 	if err := checkTranscriptLinks(f); err != nil {
 		return false, err
 	}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), 64<<10)
-	for sc.Scan() {
-		var rec usageHistoryRecord
-		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Kind != "usage_reconciliation" {
-			continue
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return false, readErr
 		}
-		if match(rec) {
-			return true, nil
+		if len(line) > 0 {
+			var rec usageHistoryRecord
+			if json.Unmarshal(line, &rec) == nil && rec.Kind == "usage_reconciliation" {
+				if match(rec) {
+					return true, nil
+				}
+			}
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
-	return false, sc.Err()
+	return false, nil
 }
 
 func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
@@ -1747,13 +1757,32 @@ func (s *Store) hasReconciledMarkerRecordLocked(id string) (bool, error) {
 		return false, nil
 	}
 	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
-		return rec.ID == id && (rec.State == usageStateCommitted || rec.State == usageStateNotDispatched)
+		if rec.ID == id && (rec.State == usageStateCommitted || rec.State == usageStateNotDispatched) {
+			return true
+		}
+		if rec.Report != nil {
+			st := rec.Report.States[id]
+			if slices.Contains(rec.Report.Cleared, id) || st == usageStateCommitted || st == usageStateNotDispatched {
+				return true
+			}
+		}
+		return false
 	})
 }
 
 func (s *Store) hasReconciledQuarantineRecordLocked(clean, base string) (bool, error) {
 	return s.scanReconciledHistoryLocked(func(rec usageHistoryRecord) bool {
-		return rec.Quarantined != "" && (filepath.Clean(rec.Quarantined) == clean || filepath.Base(rec.Quarantined) == base)
+		if rec.Quarantined != "" && (filepath.Clean(rec.Quarantined) == clean || filepath.Base(rec.Quarantined) == base) {
+			return true
+		}
+		if rec.Report != nil {
+			for _, q := range rec.Report.Quarantined {
+				if filepath.Clean(q) == clean || filepath.Base(q) == base {
+					return true
+				}
+			}
+		}
+		return false
 	})
 }
 
@@ -1763,26 +1792,33 @@ func (s *Store) hasAuditedUsageArtifactLocked(clean, base, pendingID string) boo
 		return false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), 4<<20)
-	for sc.Scan() {
-		var rec struct {
-			Kind   string              `json:"kind"`
-			Report UsageReconciliation `json:"report"`
+	r := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if readErr != nil && readErr != io.EOF {
+			return false
 		}
-		if json.Unmarshal(sc.Bytes(), &rec) != nil || rec.Kind != "usage_reconciliation" {
-			continue
-		}
-		for _, q := range rec.Report.Quarantined {
-			if filepath.Clean(q) == clean || filepath.Base(q) == base {
-				return true
+		if len(line) > 0 {
+			var rec struct {
+				Kind   string              `json:"kind"`
+				Report UsageReconciliation `json:"report"`
+			}
+			if json.Unmarshal(line, &rec) == nil && rec.Kind == "usage_reconciliation" {
+				for _, q := range rec.Report.Quarantined {
+					if filepath.Clean(q) == clean || filepath.Base(q) == base {
+						return true
+					}
+				}
+				if pendingID != "" {
+					st := rec.Report.States[pendingID]
+					if slices.Contains(rec.Report.Cleared, pendingID) || st == usageStateCommitted || st == usageStateNotDispatched {
+						return true
+					}
+				}
 			}
 		}
-		if pendingID != "" {
-			st := rec.Report.States[pendingID]
-			if slices.Contains(rec.Report.Cleared, pendingID) || st == usageStateCommitted || st == usageStateNotDispatched {
-				return true
-			}
+		if readErr == io.EOF {
+			break
 		}
 	}
 	return false
