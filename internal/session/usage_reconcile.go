@@ -116,7 +116,9 @@ func (s *Store) UsageRecovery() (UsageReconciliation, error) {
 }
 
 func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReconciliation, UsageTotals, error) {
-	journal, exists, err := s.readUsageJournalWithExistenceLocked()
+	planAssess, planErr := s.readPendingQuarantinePlanReadOnlyLocked()
+	skipChainTip := planErr == nil && planAssess.exists && planAssess.resumable && planAssess.plan.CarryForward != nil
+	journal, exists, err := s.readUsageJournalWithOptionsLocked(skipChainTip)
 	if err != nil {
 		return UsageReconciliation{}, UsageTotals{}, err
 	}
@@ -127,8 +129,7 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 		}
 		journal.totals.LegacyHistory = hasMessages
 	}
-	planAssess, planErr := s.readPendingQuarantinePlanReadOnlyLocked()
-	if planErr == nil && planAssess.exists && planAssess.resumable && planAssess.plan.CarryForward != nil && !exists {
+	if skipChainTip && !exists {
 		journal.totals.LegacyHistory = journal.totals.LegacyHistory || planAssess.plan.LegacyHistory
 		if journal.carryForward == nil {
 			journal.carryForward = planAssess.plan.CarryForward
@@ -145,6 +146,19 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 	}
 	if err != nil {
 		return UsageReconciliation{}, UsageTotals{}, err
+	}
+	var missingJournal bool
+	if !skipChainTip && len(pending) == 0 {
+		tip, tipExists, tipErr := s.readUsageChainTipLocked()
+		if tipErr != nil && !errors.Is(tipErr, errInvalidUsageChainState) {
+			return UsageReconciliation{}, UsageTotals{}, tipErr
+		}
+		if !exists && len(backups) == 0 && (errors.Is(tipErr, errInvalidUsageChainState) || (tipExists && (tip.Sequence > 0 || tip.HeaderDigest != ""))) {
+			missingJournal = true
+		} else if exists && !journal.damaged && !journal.recoverableTornTail && !journal.hasHeader && !journal.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") {
+			journal.damaged = true
+			journal.damageReason = "usage journal was truncated"
+		}
 	}
 	noteIDs, err := s.listNotDispatchedNotesLocked()
 	if err != nil {
@@ -235,6 +249,13 @@ func (s *Store) inspectUsageRecoveryLocked(includeSessionMemory bool) (UsageReco
 			Path:   s.quarantinePlanPathLocked(),
 			Kind:   "pending_quarantine_plan",
 			Reason: fmt.Sprintf("interrupted quarantine of %s pending completion on next open or repair", planAssess.plan.Artifact),
+		})
+	}
+	if missingJournal {
+		report.Artifacts = append(report.Artifacts, UsageArtifact{
+			Path:   s.usagePathLocked(),
+			Kind:   "missing_journal",
+			Reason: "usage journal missing while usage-chain.json records prior chain state",
 		})
 	}
 	report.Artifacts = s.appendJournalArtifact(report.Artifacts, journal)
@@ -391,6 +412,9 @@ type usageJournalScan struct {
 	sequences           int64
 	chainStarted        bool
 	lastDigest          string
+	headerDigest        string
+	sawTipSequence      bool
+	tipDigest           string
 	hasHeader           bool
 	hasNonHeader        bool
 	damaged             bool
@@ -418,6 +442,10 @@ func (s *Store) appendJournalArtifact(artifacts []UsageArtifact, journal usageJo
 }
 
 func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJournalScan, error) {
+	return scanUsageJournalWithTip(r, nil, onValid)
+}
+
+func scanUsageJournalWithTip(r io.Reader, tip *usageChainTip, onValid func(UsageAttempt) error) (usageJournalScan, error) {
 	scan := usageJournalScan{ids: map[string]bool{}}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 4096), 64<<10)
@@ -480,15 +508,21 @@ func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJourn
 			break
 		}
 		scan.totals = nextTotals
+		lineDigest := hashUsageRecord(append(append([]byte(nil), line...), '\n'))
 		if chain != nil {
 			scan.chainStarted = true
-			previous = hashUsageRecord(append(append([]byte(nil), line...), '\n'))
+			previous = lineDigest
 			scan.lastDigest = previous
 			want = chain.Sequence + 1
 			scan.sequences = chain.Sequence
+			if tip != nil && tip.Sequence > 0 && chain.Sequence == tip.Sequence {
+				scan.sawTipSequence = true
+				scan.tipDigest = previous
+			}
 		}
 		if first {
 			scan.hasHeader = true
+			scan.headerDigest = lineDigest
 			scan.carryForward = a.CarryForward
 		} else {
 			scan.hasNonHeader = true
@@ -512,7 +546,33 @@ func scanUsageJournal(r io.Reader, onValid func(UsageAttempt) error) (usageJourn
 		}
 		return scan, err
 	}
+	if !scan.damaged {
+		verifyUsageChainTip(&scan, tip)
+	}
 	return scan, nil
+}
+
+func verifyUsageChainTip(scan *usageJournalScan, tip *usageChainTip) {
+	if tip == nil || !scan.hasHeader {
+		return
+	}
+	if tip.HeaderDigest != "" && scan.headerDigest != tip.HeaderDigest {
+		scan.damaged = true
+		scan.damageReason = "usage journal header checksum mismatch"
+		return
+	}
+	if tip.Sequence > 0 {
+		if scan.sequences < tip.Sequence {
+			scan.damaged = true
+			scan.damageReason = fmt.Sprintf("usage journal truncated at sequence %d (expected at least %d)", scan.sequences, tip.Sequence)
+			return
+		}
+		if !scan.sawTipSequence || scan.tipDigest != tip.Digest {
+			scan.damaged = true
+			scan.damageReason = fmt.Sprintf("usage journal checksum mismatch at sequence %d", tip.Sequence)
+			return
+		}
+	}
 }
 
 func (s *Store) readUsageJournalLocked() (usageJournalScan, error) {
@@ -521,6 +581,10 @@ func (s *Store) readUsageJournalLocked() (usageJournalScan, error) {
 }
 
 func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, error) {
+	return s.readUsageJournalWithOptionsLocked(false)
+}
+
+func (s *Store) readUsageJournalWithOptionsLocked(skipChainTip bool) (usageJournalScan, bool, error) {
 	f, err := s.openUsageReadOnlyLocked()
 	if os.IsNotExist(err) {
 		return usageJournalScan{ids: map[string]bool{}}, false, nil
@@ -529,16 +593,31 @@ func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, e
 		return usageJournalScan{}, false, err
 	}
 	defer f.Close()
-	scan, err := scanUsageJournal(f, nil)
+	var tip *usageChainTip
+	var tipErr error
+	if !skipChainTip {
+		tip, _, tipErr = s.readUsageChainTipLocked()
+		if tipErr != nil && !errors.Is(tipErr, errInvalidUsageChainState) {
+			return usageJournalScan{}, true, tipErr
+		}
+	}
+	scan, err := scanUsageJournalWithTip(f, tip, nil)
 	if err != nil {
 		return usageJournalScan{}, true, err
+	}
+	if tipErr != nil {
+		if !scan.damaged {
+			scan.damaged = true
+			scan.damageReason = tipErr.Error()
+		}
+		return scan, true, nil
 	}
 	if scan.damaged {
 		if !scan.tooLong {
 			if _, seekErr := f.Seek(0, 0); seekErr == nil {
 				if end, _, torn, tailErr := scanRecords(f, nil); tailErr == nil && torn {
 					if _, seekErr := f.Seek(0, 0); seekErr == nil {
-						prefixScan, prefixErr := scanUsageJournal(io.LimitReader(f, end), nil)
+						prefixScan, prefixErr := scanUsageJournalWithTip(io.LimitReader(f, end), tip, nil)
 						if prefixErr == nil && !prefixScan.damaged {
 							prefixScan.recoverableTornTail = true
 							if !prefixScan.hasHeader && !prefixScan.hasNonHeader && end > 0 {
@@ -555,6 +634,11 @@ func (s *Store) readUsageJournalWithExistenceLocked() (usageJournalScan, bool, e
 	if !scan.hasHeader && !scan.hasNonHeader {
 		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
 			scan.totals.LegacyHistory = true
+		} else if !skipChainTip && tip != nil && (tip.Sequence > 0 || tip.HeaderDigest != "") {
+			if pending, pErr := s.pendingUsageIDsLocked(); pErr == nil && len(pending) == 0 {
+				scan.damaged = true
+				scan.damageReason = "usage journal was truncated"
+			}
 		}
 	}
 	return scan, true, nil
@@ -1245,11 +1329,25 @@ func (s *Store) finishQuarantineLocked(familyRoot *os.Root, plan pendingUsageQua
 			}
 		}
 	}
+	if plan.CarryForward != nil {
+		headerDigest, err := readUsageHeaderDigestInRoot(familyRoot, filepath.Base(plan.Source))
+		if err != nil {
+			return UsageReconciliation{}, false, err
+		}
+		if err := writeUsageChainTipInRoot(familyRoot, usageChainTip{
+			Version:      1,
+			Sequence:     0,
+			HeaderDigest: headerDigest,
+		}); err != nil {
+			return UsageReconciliation{}, false, err
+		}
+	}
 	s.usageLoaded = false
 	s.usageInfo = nil
 	s.usageTotals = UsageTotals{}
 	s.usageChainSeq = 0
 	s.usageChainDigest = ""
+	s.usageChainHeaderDigest = ""
 	s.usageChainOn = false
 	if err := s.loadUsageAfterRecoveryLocked(); err != nil && !errors.Is(err, errUsageDamaged) {
 		return UsageReconciliation{}, false, err

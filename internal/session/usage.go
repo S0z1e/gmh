@@ -370,6 +370,19 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
+		tip, tipExists, tipErr := s.readUsageChainTipLocked()
+		if tipErr != nil && !errors.Is(tipErr, errInvalidUsageChainState) {
+			return tipErr
+		}
+		if (errors.Is(tipErr, errInvalidUsageChainState) || (tipExists && (tip.Sequence > 0 || tip.HeaderDigest != ""))) && len(pending) == 0 && len(backups) == 0 {
+			if err := s.recordMissingUsageJournalMarkerLocked(); err != nil {
+				return err
+			}
+			pending, err = s.pendingUsageIDsLocked()
+			if err != nil {
+				return err
+			}
+		}
 		artifacts := usageArtifactsLocked(s.usagePathLocked(), pending, backups)
 		s.usageTotals.RecoveryGap = len(artifacts) > 0
 		s.usageRecovery = UsageReconciliation{SessionID: s.ID, Artifacts: artifacts, RecoveryGap: s.usageTotals.RecoveryGap}
@@ -412,8 +425,12 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if err != nil {
 		return err
 	}
+	tip, tipExists, tipErr := s.readUsageChainTipLocked()
+	if tipErr != nil && !errors.Is(tipErr, errInvalidUsageChainState) {
+		return tipErr
+	}
 	var committedPending []string
-	scan, err := scanUsageJournal(f, func(a UsageAttempt) error {
+	scan, err := scanUsageJournalWithTip(f, tip, func(a UsageAttempt) error {
 		if a.ID != "" && pending[a.ID] {
 			committedPending = append(committedPending, a.ID)
 			delete(pending, a.ID)
@@ -422,6 +439,12 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	})
 	if err != nil {
 		return err
+	}
+	if tipErr != nil {
+		return s.damagedJournal(tipErr.Error())
+	}
+	if !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") && len(pending) == 0 {
+		return s.damagedJournal("usage journal was truncated")
 	}
 	if scan.damaged {
 		return s.damagedJournal(scan.damageReason)
@@ -478,16 +501,27 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 			scan.totals.LegacyHistory = true
 		}
 	}
-	s.usageChainOn = scan.chainStarted
-	s.usageChainDigest = scan.lastDigest
+	s.usageChainOn = true
+	s.usageChainHeaderDigest = scan.headerDigest
 	if scan.chainStarted {
 		s.usageChainSeq = scan.sequences
-	} else if scan.hasHeader && !scan.hasNonHeader {
-		// A header written before the first attempt (including carry-forward) is
-		// not a legacy journal. Keep chaining so the next record is sequence 1.
-		s.usageChainOn = true
+		s.usageChainDigest = scan.lastDigest
+	} else {
+		// Old unchained journals and header-only journals start their chain at
+		// sequence 1 on the next append; linkUsageChain accepts an unchained
+		// prefix followed by sequence 1.
 		s.usageChainSeq = 0
 		s.usageChainDigest = ""
+	}
+	if scan.hasHeader && (!tipExists || s.usageChainSeq > tip.Sequence || (tip.HeaderDigest == "" && s.usageChainHeaderDigest != "")) {
+		if err := s.writeUsageChainTipLocked(usageChainTip{
+			Version:      1,
+			Sequence:     s.usageChainSeq,
+			Digest:       s.usageChainDigest,
+			HeaderDigest: s.usageChainHeaderDigest,
+		}); err != nil {
+			return err
+		}
 	}
 	artifacts := usageArtifactsLocked(f.Name(), pending, backups)
 	scan.totals.RecoveryGap = len(artifacts) > 0
@@ -629,38 +663,40 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	if err := f.Chmod(0600); err != nil {
 		return err
 	}
-	// Journals that already contain unchained records stay unchained. Sealing
-	// only the new tail would look like a deleted middle record on reopen.
+	// New records are always sealed. Empty, header-only, and previously
+	// unchained journals start their chain at sequence 1 with an empty previous
+	// digest (linkUsageChain accepts an unchained prefix before sequence 1).
 	// Check the 64 KiB limit after sealing so a line cannot outgrow the scanner.
-	seal := s.usageChainOn || info.Size() == 0
 	nextSeq := s.usageChainSeq + 1
 	prevDigest := s.usageChainDigest
 	if info.Size() == 0 {
 		nextSeq = 1
 		prevDigest = ""
 	}
-	if seal {
-		sealed, _, err := sealUsageRecord(data, nextSeq, prevDigest)
-		if err != nil {
-			return err
-		}
-		if len(sealed) >= 64<<10 {
-			return fmt.Errorf("usage record exceeds limit")
-		}
-		data = sealed
+	sealed, _, err := sealUsageRecord(data, nextSeq, prevDigest)
+	if err != nil {
+		return err
 	}
+	if len(sealed) >= 64<<10 {
+		return fmt.Errorf("usage record exceeds limit")
+	}
+	data = sealed
+	headerDigest := s.usageChainHeaderDigest
 	if info.Size() == 0 {
 		header, err := json.Marshal(UsageAttempt{Version: 1, LegacyHistory: legacyHistory})
 		if err != nil {
 			return err
 		}
-		if _, err := f.Write(append(header, '\n')); err != nil {
+		headerLine := append(header, '\n')
+		if _, err := f.Write(headerLine); err != nil {
 			return err
 		}
+		headerDigest = hashUsageRecord(headerLine)
 		// The header is not an attempt. The next record starts the chain.
 		s.usageChainSeq = 0
 		s.usageChainOn = true
 		s.usageChainDigest = ""
+		s.usageChainHeaderDigest = headerDigest
 	}
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return err
@@ -673,7 +709,8 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 			return err
 		}
 	}
-	if _, err := f.Write(append(data, '\n')); err != nil {
+	line := append(data, '\n')
+	if _, err := f.Write(line); err != nil {
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -686,11 +723,28 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	if err != nil {
 		return err
 	}
-	if s.usageChainOn || info.Size() == 0 {
-		s.usageChainSeq++
-		s.usageChainDigest = hashUsageRecord(append(append([]byte(nil), data...), '\n'))
-		s.usageChainOn = true
+	nextDigest := hashUsageRecord(line)
+	if headerDigest == "" {
+		if _, seekErr := f.Seek(0, 0); seekErr == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 4096), 64<<10)
+			if sc.Scan() {
+				headerDigest = hashUsageRecord(append(append([]byte(nil), sc.Bytes()...), '\n'))
+			}
+		}
 	}
+	if err := s.writeUsageChainTipLocked(usageChainTip{
+		Version:      1,
+		Sequence:     nextSeq,
+		Digest:       nextDigest,
+		HeaderDigest: headerDigest,
+	}); err != nil {
+		return err
+	}
+	s.usageChainSeq = nextSeq
+	s.usageChainDigest = nextDigest
+	s.usageChainHeaderDigest = headerDigest
+	s.usageChainOn = true
 	return nil
 }
 
@@ -778,6 +832,23 @@ func (s *Store) AcceptUsageLowerBound() (totals UsageTotals, changed bool, accep
 	return s.usageTotals, true, nil
 }
 
+func writeDiscontinuityPendingMarkerInRoot(familyRoot *os.Root, familyDir string) error {
+	pending, err := familyRoot.OpenFile(usagePendingPrefix+rand.Text(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(pending.Sync(), pending.Close(), syncRecoveryDirectory(familyDir))
+}
+
+func (s *Store) recordMissingUsageJournalMarkerLocked() error {
+	familyRoot, familyDir, err := s.openUsageFamilyRootLocked(false)
+	if err != nil {
+		return err
+	}
+	defer familyRoot.Close()
+	return writeDiscontinuityPendingMarkerInRoot(familyRoot, familyDir)
+}
+
 // Resolve only within the session root and reject aliasing of another owner's
 // artifact family before opening the nonblocking regular-file journal.
 func (s *Store) openUsageLocked(create bool) (*os.File, error) {
@@ -809,10 +880,10 @@ func (s *Store) openUsageLocked(create bool) (*os.File, error) {
 		// A hot writer must never recreate/rebase a vanished or replaced ledger.
 		// Persist the discontinuity separately before reporting it, so a cold
 		// writer still sees the missing history even when the prefix is gone.
-		pending, markerErr := root.OpenFile(filepath.Join(family, usagePendingPrefix+rand.Text()), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		familyRoot, markerErr := openSessionChildDirRoot(root, family, false)
 		if markerErr == nil {
-			markerErr = pending.Sync()
-			markerErr = errors.Join(markerErr, pending.Close(), syncRecoveryDirectory(filepath.Dir(path)))
+			markerErr = writeDiscontinuityPendingMarkerInRoot(familyRoot, filepath.Dir(path))
+			markerErr = errors.Join(markerErr, familyRoot.Close())
 		}
 		return nil, errors.Join(fmt.Errorf("usage journal changed outside this writer"), markerErr)
 	}

@@ -185,7 +185,7 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 	}
 	if len(recovery.Artifacts) > 0 {
 		fmt.Fprintln(stdout, "blocking artifacts:")
-		var hasTornTail, hasPendingPlan, hasRollbackPlan, hasInvalidPlan, hasQuarantinable bool
+		var hasTornTail, hasPendingPlan, hasRollbackPlan, hasInvalidPlan, hasMissingJournal, hasQuarantinable bool
 		for _, item := range recovery.Artifacts {
 			fmt.Fprintf(stdout, "%s\t%s\t%s\n", item.Path, item.Kind, strings.ReplaceAll(item.Reason, "\n", " "))
 			switch item.Kind {
@@ -197,6 +197,8 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 				hasRollbackPlan = true
 			case "invalid_quarantine_plan":
 				hasInvalidPlan = true
+			case "missing_journal":
+				hasMissingJournal = true
 			default:
 				hasQuarantinable = true
 			}
@@ -209,6 +211,9 @@ func printUsageListReport(stdout io.Writer, sessionID, root string, recovery ses
 		}
 		if hasTornTail {
 			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (extracts torn tail into a recovery_backup artifact for --quarantine)\n", root, sessionID)
+		}
+		if hasMissingJournal {
+			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (records a discontinuity marker for the missing journal)\n", root, sessionID)
 		}
 		if hasPendingPlan {
 			fmt.Fprintf(stdout, "repair: harness usage-repair --root %s --session %s --reconcile (resumes and finalizes the interrupted quarantine)\n", root, sessionID)

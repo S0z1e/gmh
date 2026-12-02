@@ -39,9 +39,10 @@ type Store struct {
 	usageTotals          UsageTotals
 	usageInfo            os.FileInfo
 	usageRecovery        UsageReconciliation
-	usageChainSeq        int64
-	usageChainDigest     string
-	usageChainOn         bool
+	usageChainSeq          int64
+	usageChainDigest       string
+	usageChainHeaderDigest string
+	usageChainOn           bool
 	usageCommitted       []string
 	usageNotDispatched   []string
 	recoveredQuarantine  *UsageReconciliation
