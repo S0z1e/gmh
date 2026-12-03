@@ -73,6 +73,12 @@ func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
 	return p.restartLocked(ctx) == nil
 }
 
+func expireRestartBackoff(p *Plugin) {
+	p.detachMu.Lock()
+	p.nextRestartAt = time.Time{}
+	p.detachMu.Unlock()
+}
+
 func watchRestart(p *Plugin) <-chan restartKind {
 	obs := ensureTestObserver(p)
 	ch := make(chan restartKind, maxLeakedRuntimes)
@@ -197,6 +203,7 @@ func TestRuntimeRebuildCountsFailuresAndStopsAtLeakedRuntimeLimit(t *testing.T) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for range maxPluginRestarts {
+		expireRestartBackoff(p)
 		if p.tryRestartLocked(t.Context()) {
 			t.Fatal("invalid plugin reloaded")
 		}
@@ -208,6 +215,7 @@ func TestRuntimeRebuildCountsFailuresAndStopsAtLeakedRuntimeLimit(t *testing.T) 
 		t.Fatal(err)
 	}
 	// Failed initialization must not consume the successful-rebuild allowance.
+	expireRestartBackoff(p)
 	if !p.tryRestartLocked(t.Context()) {
 		t.Fatal("failed reloads exhausted the successful restart budget")
 	}
@@ -238,6 +246,7 @@ func TestRuntimeRebuildRegistrationMismatchDoesNotConsumeQuota(t *testing.T) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for range maxPluginRestarts {
+		expireRestartBackoff(p)
 		if p.tryRestartLocked(t.Context()) {
 			t.Fatal("changed registrations were installed")
 		}
@@ -248,6 +257,7 @@ func TestRuntimeRebuildRegistrationMismatchDoesNotConsumeQuota(t *testing.T) {
 	if err := os.WriteFile(entry, []byte(echoPlugin), 0600); err != nil {
 		t.Fatal(err)
 	}
+	expireRestartBackoff(p)
 	if !p.tryRestartLocked(t.Context()) {
 		t.Fatal("registration mismatches exhausted the successful restart budget")
 	}
@@ -2093,4 +2103,150 @@ func TestDetachedRebuildWindowBoundsWaitAndErrorMessagesDistinguishTemporaryVsPe
 		t.Fatal("detachBusy stayed true after detached rebuild deadline")
 	}
 	_ = root
+}
+
+func TestTimeoutRespectsActiveFailedLoadBackoff(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "slow", "", "slow.js", `
+harness.registerTool("slow", "Wait for mode.", {type: "object", properties: {}}, () => harness.getMode());
+harness.registerTool("echo", "Echo.", {type: "object", properties: {msg: {type: "string"}}, required: ["msg"]}, (args) => "echo:" + args.msg);
+`)
+	reg, errs := Load(root, nil)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	reg.CallTimeout = 300 * time.Millisecond
+	p := reg.Plugins()[0]
+
+	var loadAttempts atomic.Int32
+	reg.SessionGetter = func() string {
+		loadAttempts.Add(1)
+		return "s1"
+	}
+
+	// Simulate a detached rebuild that fails (after ~5.5s) while a timed-out
+	// call is inside its 5s interruptGrace window, leaving backoff active when
+	// interruptAndWait reaches restartLocked.
+	releaseCancel := make(chan struct{})
+	cancelEntered := make(chan struct{})
+	releaseTimeout := make(chan struct{})
+	timeoutEntered := make(chan struct{})
+	t.Cleanup(func() {
+		for _, ch := range []chan struct{}{releaseCancel, releaseTimeout} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+	var callNum atomic.Int32
+	reg.ModeGetter = func() string {
+		if callNum.Add(1) == 1 {
+			close(cancelEntered)
+			<-releaseCancel
+		} else {
+			close(timeoutEntered)
+			<-releaseTimeout
+		}
+		return "default"
+	}
+
+	// 1. Cancel call 1 past interruptGrace so pendingStop is parked, then let it unwind.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := reg.Call(ctx1, "slow", `{}`)
+		done1 <- err
+	}()
+	<-cancelEntered
+	cancel1()
+	if err := <-done1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("call 1 err = %v, want context.Canceled", err)
+	}
+
+	// Replace entry with one that loads slow enough (or blocks) to trigger a detached
+	// failure after its 5.5s deadline. Wait until call 1 has unwound before reusing.
+	entry := filepath.Join(root, ".agents", "plugins", "slow", "slow.js")
+	if err := os.WriteFile(entry, []byte(`harness.getSession(); while (true) {}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start a detached rebuild that will fail at ~5s (before call 2 finishes its 750ms + 5s grace).
+	obs := ensureTestObserver(p)
+	detachGate := make(chan struct{})
+	detachEntered := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-detachGate:
+		default:
+			close(detachGate)
+		}
+		obs.mu.Lock()
+		obs.gate = nil
+		obs.mu.Unlock()
+	})
+	obs.mu.Lock()
+	obs.gate = func() {
+		select {
+		case <-detachEntered:
+		default:
+			close(detachEntered)
+		}
+		<-detachGate
+	}
+	obs.mu.Unlock()
+	watch := watchRestart(p)
+
+	ctxDetach, cancelDetach := context.WithCancel(t.Context())
+	detachDone := make(chan error, 1)
+	go func() {
+		_, err := reg.Call(ctxDetach, "echo", `{"msg":"hi"}`)
+		detachDone <- err
+	}()
+	<-detachEntered
+	cancelDetach()
+	if err := <-detachDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("detached call err = %v, want context.Canceled", err)
+	}
+
+	// Unblock call 1 so it unwinds, then immediately release the detached load so it runs
+	// loadOne (incrementing loadAttempts to 1) and hits its 5s while(true){} timeout.
+	close(releaseCancel)
+	for {
+		if kind := <-watch; kind == restartLeakedFreed {
+			break
+		}
+	}
+	obs.mu.Lock()
+	obs.gate = nil
+	obs.mu.Unlock()
+	close(detachGate)
+
+	// Start call 2 immediately so it times out at ~300ms and its 5s interruptGrace
+	// expires at ~5.3s, inside the detached failure's 1s cooldown (~5.0s to ~6.0s).
+	if _, err := reg.Call(t.Context(), "slow", `{}`); err == nil {
+		t.Fatal("call 2 unexpectedly succeeded")
+	}
+
+	select {
+	case kind := <-watch:
+		if kind != restartFailed {
+			t.Fatalf("detached restart kind = %v, want failed", kind)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("detached rebuild did not fail before timeout recovery")
+	}
+
+	// Verify the detached failure happened and call 2's interruptAndWait respected its backoff
+	// instead of starting a second loadOne.
+	if got := loadAttempts.Load(); got != 1 {
+		t.Fatalf("load attempts = %d, want 1 (post-timeout restart bypassed backoff)", got)
+	}
+	p.mu.Lock()
+	broken := p.broken
+	p.mu.Unlock()
+	if !broken {
+		t.Fatal("expected plugin to be marked broken when post-timeout restart deferred by backoff")
+	}
 }
