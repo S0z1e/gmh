@@ -1051,6 +1051,22 @@ func (s *Server) handleReplay(req Request) {
 			return
 		}
 	}
+	probe := pager.basePage
+	if pager.trySingleItem(&probe, 0, 0) {
+		if capAt > 0 && probe.NextAfterSequence >= capAt {
+			probe.Truncated = true
+		}
+		if err := s.writeReplayPage(req, probe); err == nil {
+			return
+		} else if !errors.Is(err, errReplayFrameLimit) {
+			s.respond(req, nil, err)
+			return
+		}
+		// The first item fits the frame limit at the current wire sequence, so
+		// concurrent sequence churn rather than an oversized item prevented sending.
+		s.respond(req, nil, errReplayDeferred)
+		return
+	}
 	seq, okSeq := pager.firstUnreported(0, 0)
 	pager.respondCannotFit(pager.basePage, seq, okSeq)
 }
@@ -1650,11 +1666,26 @@ func (s *Server) nextResponseSeqLocked(resp Response) uint64 {
 	return s.sequence + 1
 }
 
+// nextSizedResponseSeqLocked returns the wire sequence used to judge whether a
+// sized response (replay or list_connections) fits the output frame limit.
+// Temporary output backpressure defers the response rather than forcing
+// gap-first sequence growth to fail the frame-limit check.
+func (s *Server) nextSizedResponseSeqLocked(resp Response) uint64 {
+	if s.gap == nil || s.output == nil || !s.output.usable() {
+		return s.sequence + 1
+	}
+	size1 := s.responseSizeLocked(resp)
+	if len(s.heldOut) > 0 || !s.output.canAdmit(size1, true) {
+		return s.sequence + 1
+	}
+	return s.nextResponseSeqLocked(resp)
+}
+
 func (s *Server) encodeWithWireSeq(req Request, data any) ([]byte, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	resp := Response{ID: req.ID, Type: "response", Data: data}
-	resp.Sequence = s.nextResponseSeqLocked(resp)
+	resp.Sequence = s.nextSizedResponseSeqLocked(resp)
 	return encodeLine(resp)
 }
 
@@ -3953,6 +3984,16 @@ func (s *Server) writeSizedResponse(req Request, data any) error {
 	// whether this page still has room, so the check and the enqueue see the
 	// same queue.
 	s.flushHeldLocked()
+	// First check whether the response fits maxOutputFrameBytes at s.sequence+1
+	// before letting temporary queue pressure defer it.
+	resp1 := Response{ID: req.ID, Type: "response", Sequence: s.sequence + 1, Data: data}
+	line1, err := encodeLine(resp1)
+	if err != nil || len(line1) > maxOutputFrameBytes {
+		return errReplayFrameLimit
+	}
+	if len(s.heldOut) > 0 || (s.output != nil && !s.output.canAdmit(len(line1), true)) {
+		return errReplayDeferred
+	}
 	resp := Response{ID: req.ID, Type: "response", Data: data}
 	resp.Sequence = s.nextResponseSeqLocked(resp)
 	line, err := encodeLine(resp)
