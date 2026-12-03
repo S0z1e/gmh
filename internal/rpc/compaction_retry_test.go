@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"minimalharness/internal/checkpoint"
 	"minimalharness/internal/llm"
 )
 
@@ -77,5 +79,100 @@ func TestCompactionRetriesThroughRPC(t *testing.T) {
 			}
 			d.quit(t)
 		})
+	}
+}
+
+func TestCheckpointEvictionEmitsRPCNoticeAndAudit(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "done"}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, sseChunk(map[string]any{"content": "compact summary"}, "stop", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})+"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	a.Cfg.Client.BaseURL = srv.URL
+	a.Cfg.Client.MaxTokens = 1000
+	a.Cfg.ContextLimit = 500000
+
+	// Seed a valid near-limit checkpoint and one additional failure so manual
+	// compact triggers eviction immediately (fast even under -race).
+	obsText := "exit status 1\n" + strings.Repeat("err\n", 100)
+	obsExcerpt, err := checkpoint.Observe(obsText, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := checkpoint.State{
+		Version: checkpoint.Version,
+		Failures: []checkpoint.Failure{{
+			Fingerprint: strings.Repeat("1", 64),
+			Source:      "tool:0",
+			Tool:        "bash",
+			Command:     "fail-0",
+			Output:      obsExcerpt,
+		}},
+	}
+	for i := 0; ; i++ {
+		next := seed
+		next.Artifacts = append(append([]checkpoint.Artifact(nil), seed.Artifacts...), checkpoint.Artifact{
+			Kind:   "workspace_path",
+			Path:   fmt.Sprintf("dir/file-%04d-%s", i, strings.Repeat("p", 900)),
+			Source: fmt.Sprintf("src:%d", i),
+		})
+		b, encErr := checkpoint.Encode(next)
+		if encErr != nil {
+			break
+		}
+		seed = next
+		if checkpoint.MaxBytes-len(b) < 960 {
+			pad := checkpoint.MaxBytes - len(b) - 80
+			if pad > 16 {
+				padded := seed
+				padded.Artifacts = append(append([]checkpoint.Artifact(nil), seed.Artifacts...), checkpoint.Artifact{
+					Kind:   "workspace_path",
+					Path:   fmt.Sprintf("dir/pad-%s", strings.Repeat("p", pad)),
+					Source: "src:pad",
+				})
+				if b2, err2 := checkpoint.Encode(padded); err2 == nil && len(b2) <= checkpoint.MaxBytes {
+					seed = padded
+				}
+			}
+			break
+		}
+	}
+	seedBytes, err := checkpoint.Encode(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpMsg := llm.Message{Role: "user", Kind: "checkpoint", Content: string(seedBytes)}
+	task := llm.Message{Role: "user", Kind: "task", Content: "check failures"}
+	assistant := llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c-1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"fail-1"}`}}}}
+	toolMsg := llm.Message{
+		Role:        "tool",
+		ToolCallID:  "c-1",
+		Content:     obsText,
+		ToolError:   true,
+		Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: strings.Repeat("2", 64), Command: "fail-1", Failure: &obsExcerpt},
+	}
+	for _, m := range []llm.Message{cpMsg, task, assistant, toolMsg} {
+		if err := a.Store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+		a.History = append(a.History, m)
+	}
+
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "compact", "type": "compact"})
+
+	notice := d.waitFor("notice", 5*time.Second)
+	if !strings.Contains(fmt.Sprint(notice["text"]), "artifacts=") || !strings.Contains(fmt.Sprint(notice["text"]), "evicted/compacted") {
+		t.Fatalf("unexpected eviction notice: %v", notice)
+	}
+	d.waitFor("compacted", 5*time.Second)
+	d.waitFor("response", 5*time.Second)
+	d.quit(t)
+
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil || !strings.Contains(string(auditBytes), `"kind":"checkpoint_eviction"`) {
+		t.Fatalf("expected checkpoint_eviction audit record, err=%v audit=%q", err, string(auditBytes))
 	}
 }

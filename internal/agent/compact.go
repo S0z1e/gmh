@@ -49,6 +49,12 @@ func BuildCompactPrompt(history []llm.Message, extras []string) (string, error) 
 }
 
 func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (string, error) {
+	prompt, _, err := buildCompactPromptWithStats(history, extras, maxBytes)
+	return prompt, err
+}
+
+func buildCompactPromptWithStats(history []llm.Message, extras []string, maxBytes int) (string, checkpoint.EvictionStats, error) {
+	var summaryEvicted checkpoint.EvictionStats
 	const instructions = "Summarise the conversation below into a compact brief the next assistant can continue from. Use exactly these sections, keep each tight, drop chatter:\n\n" +
 		"1. Task summary — what the user asked for and what was done\n" +
 		"2. Key files — paths touched and what changed in each\n" +
@@ -64,7 +70,7 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 		fixed.WriteString("Additional instructions from plugins:\n")
 		for _, e := range extras {
 			if len(e) > maxBytes-fixed.Len()-128 {
-				return "", fmt.Errorf("summary plugin instructions exceed input budget")
+				return "", summaryEvicted, fmt.Errorf("summary plugin instructions exceed input budget")
 			}
 			fixed.WriteString(e)
 			fixed.WriteByte('\n')
@@ -79,22 +85,23 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 		}
 		state, err := checkpoint.Decode([]byte(m.Content))
 		if err != nil {
-			return "", fmt.Errorf("invalid preserved summary facts: %w", err)
+			return "", summaryEvicted, fmt.Errorf("invalid preserved summary facts: %w", err)
 		}
 		checkpoints++
 		if checkpoints > 1 {
-			return "", fmt.Errorf("multiple structured checkpoints in summary input")
+			return "", summaryEvicted, fmt.Errorf("multiple structured checkpoints in summary input")
 		}
 		content := m.Content
 		available := maxBytes - fixed.Len() - len(factsHeader) - len("\n\n") - len(conversationHeader) - 256
 		if available < 0 {
-			return "", fmt.Errorf("summary instructions exceed input budget")
+			return "", summaryEvicted, fmt.Errorf("summary instructions exceed input budget")
 		}
 		if len(content) > available {
-			fitted, err := checkpoint.EncodeForSummary(state, available)
+			fitted, stats, err := checkpoint.EncodeForSummaryStats(state, available)
 			if err != nil {
-				return "", fmt.Errorf("structured checkpoint exceeds summary input budget: %w", err)
+				return "", summaryEvicted, fmt.Errorf("structured checkpoint exceeds summary input budget: %w", err)
 			}
+			summaryEvicted.Add(stats)
 			content = string(fitted)
 		}
 		fixed.WriteString(factsHeader)
@@ -104,14 +111,14 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 	fixed.WriteString(conversationHeader)
 	remaining := maxBytes - fixed.Len() - 128
 	if remaining < 128 {
-		return "", fmt.Errorf("summary instructions exceed input budget")
+		return "", summaryEvicted, fmt.Errorf("summary instructions exceed input budget")
 	}
 	var recent []string
 	omitted := 0
 	for i := len(history) - 1; i >= 0; i-- {
 		if len(recent) >= 2048 || remaining < 128 {
 			if checkpoints == 0 {
-				return "", fmt.Errorf("summary narration exceeds input budget without preserved structured facts")
+				return "", summaryEvicted, fmt.Errorf("summary narration exceeds input budget without preserved structured facts")
 			}
 			omitted = i + 1
 			break
@@ -126,7 +133,7 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 		}
 		entry, err := summaryEntry(m, entryLimit, checkpoints == 0)
 		if err != nil {
-			return "", err
+			return "", summaryEvicted, err
 		}
 		if entry == "" {
 			continue
@@ -141,9 +148,9 @@ func buildCompactPrompt(history []llm.Message, extras []string, maxBytes int) (s
 		fixed.WriteString(recent[i])
 	}
 	if fixed.Len() > maxBytes {
-		return "", fmt.Errorf("summary input exceeds byte budget")
+		return "", summaryEvicted, fmt.Errorf("summary input exceeds byte budget")
 	}
-	return fixed.String(), nil
+	return fixed.String(), summaryEvicted, nil
 }
 
 func summaryEntry(m llm.Message, limit int, preserveText bool) (string, error) {
@@ -238,8 +245,11 @@ func (c *Config) Summarize(ctx context.Context, history []llm.Message, extras []
 	}
 	// This local estimate bounds framing too. Provider-reported usage remains
 	// the accounting authority; no tokenizer/cost evidence is fabricated.
-	prompt, err := buildCompactPrompt(history, extras, byteBudget)
+	prompt, summaryEvicted, err := buildCompactPromptWithStats(history, extras, byteBudget)
 	if err != nil {
+		return "", llm.Usage{}, &summaryInputError{err}
+	}
+	if err := c.reportCheckpointEviction("summary", summaryEvicted); err != nil {
 		return "", llm.Usage{}, &summaryInputError{err}
 	}
 	msgs := []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: prompt}}
@@ -527,17 +537,22 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("load compaction sources: %w", err)
 	}
-	state, beforeTask, task, err := c.compactState(sources)
+	state, beforeTask, task, evicted, beforeEvicted, err := c.compactStateWithStats(sources)
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("preserve compaction facts: %w", err)
 	}
 	archiveName := ""
 	if c.Session != nil {
 		archiveName = fmt.Sprintf("%s-pre-compact-%d", c.Session.ID, time.Now().UnixNano())
-		state, err = checkpoint.MergeWithEviction(state, checkpoint.Delta{Artifacts: []checkpoint.Artifact{{Kind: "transcript", Path: filepath.Join(session.Dir(), archiveName+".jsonl"), Source: "pre-compaction transcript"}}})
+		var transcriptStats checkpoint.EvictionStats
+		state, transcriptStats, err = checkpoint.MergeWithEvictionStats(state, checkpoint.Delta{Artifacts: []checkpoint.Artifact{{Kind: "transcript", Path: filepath.Join(session.Dir(), archiveName+".jsonl"), Source: "pre-compaction transcript"}}})
+		evicted.Add(transcriptStats)
 		if err != nil {
 			return nil, llm.Usage{}, err
 		}
+	}
+	if err := c.reportCheckpointFoldEvictions(beforeTask, beforeEvicted, evicted); err != nil {
+		return nil, llm.Usage{}, err
 	}
 	facts, err := checkpointMessage(state)
 	if err != nil {

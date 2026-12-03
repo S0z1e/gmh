@@ -19,10 +19,16 @@ import (
 )
 
 const (
-	Version      = 1
-	MaxBytes     = 256 << 10
-	MaxEntries   = 2048
-	MaxTextBytes = 64 << 10
+	Version                     = 1
+	MaxBytes                    = 256 << 10
+	MaxEntries                  = 2048
+	MaxTextBytes                = 64 << 10
+	MaxConstraintBytes          = 64 << 10
+	MaxConstraintEntries        = 128
+	MaxMemberToolBytes          = 64
+	MaxMemberCommandBytes       = 128
+	MaxMemberPreviewBytes       = 256
+	AggregateFailureFingerprint = "checkpoint:aggregated_unresolved_failures"
 )
 
 // Text retains an exact source statement. Source is a stable transcript record
@@ -64,14 +70,45 @@ func Observe(text string, limit int) (Excerpt, error) {
 	return out, nil
 }
 
+type FailureMember struct {
+	Fingerprint string `json:"fingerprint"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	Count       int    `json:"count,omitempty"`
+	Seq         int64  `json:"seq,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	Command     string `json:"command,omitempty"`
+	Preview     string `json:"preview,omitempty"`
+}
+
+func (m FailureMember) occurrences() int {
+	if m.Count > 1 {
+		return m.Count
+	}
+	return 1
+}
+
 type Failure struct {
-	Fingerprint string  `json:"fingerprint"`
-	Source      string  `json:"source"`
-	Tool        string  `json:"tool"`
-	Command     string  `json:"command,omitempty"`
-	Cwd         string  `json:"cwd,omitempty"`
-	Output      Excerpt `json:"output"`
-	Interrupted bool    `json:"interrupted,omitempty"`
+	Fingerprint        string          `json:"fingerprint"`
+	Source             string          `json:"source"`
+	Tool               string          `json:"tool"`
+	Command            string          `json:"command,omitempty"`
+	Cwd                string          `json:"cwd,omitempty"`
+	Output             Excerpt         `json:"output"`
+	Interrupted        bool            `json:"interrupted,omitempty"`
+	Seq                int64           `json:"seq,omitempty"`
+	Aggregate          bool            `json:"aggregate,omitempty"`
+	ExcerptFingerprint string          `json:"excerpt_fingerprint,omitempty"`
+	Count              int             `json:"count,omitempty"`
+	ConfirmedCount     int             `json:"confirmed_count,omitempty"`
+	InterruptedCount   int             `json:"interrupted_count,omitempty"`
+	Members            []FailureMember `json:"members,omitempty"`
+}
+
+func (f Failure) occurrences() int {
+	if f.Count > 1 {
+		return f.Count
+	}
+	return 1
 }
 
 type PendingCall struct {
@@ -132,6 +169,7 @@ type State struct {
 	Pending      []PendingCall           `json:"pending,omitempty"`
 	Jobs         []Job                   `json:"jobs,omitempty"`
 	Artifacts    []Artifact              `json:"artifacts,omitempty"`
+	Evictions    *EvictionStats          `json:"evictions,omitempty"`
 }
 
 // Delta contains facts in observation order, not model proposals. A later
@@ -153,7 +191,7 @@ type Delta struct {
 }
 
 // Merge owns its result and leaves both inputs unchanged, including on errors.
-// Bounds fail closed instead of evicting old instructions or unresolved work.
+// Bounds fail closed instead of evicting or compacting historical records.
 func Merge(previous State, d Delta) (State, error) {
 	if err := d.validate(true); err != nil {
 		return State{}, err
@@ -161,21 +199,23 @@ func Merge(previous State, d Delta) (State, error) {
 	return mergeValidated(previous, d, false)
 }
 
-// EvictionStats reports how many records of each class were dropped to keep
-// a checkpoint within MaxEntries and MaxBytes.
+// EvictionStats reports how many records of each class were evicted or
+// compacted to keep a checkpoint within bounds.
 type EvictionStats struct {
-	Artifacts           int
-	Jobs                int
-	Decisions           int
-	InterruptedFailures int
-	Failures            int
+	Constraints         int `json:"constraints,omitempty"`
+	Artifacts           int `json:"artifacts,omitempty"`
+	Jobs                int `json:"jobs,omitempty"`
+	Decisions           int `json:"decisions,omitempty"`
+	InterruptedFailures int `json:"interrupted_failures,omitempty"`
+	Failures            int `json:"failures,omitempty"`
 }
 
 func (e EvictionStats) Total() int {
-	return e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures
+	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures
 }
 
 func (e *EvictionStats) Add(other EvictionStats) {
+	e.Constraints += other.Constraints
 	e.Artifacts += other.Artifacts
 	e.Jobs += other.Jobs
 	e.Decisions += other.Decisions
@@ -184,15 +224,19 @@ func (e *EvictionStats) Add(other EvictionStats) {
 }
 
 func (e EvictionStats) String() string {
-	return fmt.Sprintf("artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d",
-		e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures)
+	return fmt.Sprintf("constraints=%d artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d",
+		e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures)
 }
 
-// MergeWithEviction behaves like Merge, but when the combined state exceeds
-// MaxEntries or MaxBytes it deterministically evicts the oldest lowest-priority
-// historical records (artifacts, delivered jobs, finished/unknown jobs,
-// decisions, interrupted unknown failures, and oldest failures) while
-// preserving ActiveTask, Constraints, Pending, Verification, and Running jobs.
+// MergeWithEviction behaves like Merge, but deduplicates and bounds older
+// non-active constraints and, when the combined state exceeds MaxEntries or
+// MaxBytes, deterministically evicts the oldest lowest-priority historical
+// records (artifacts, delivered jobs, finished/unknown jobs, decisions),
+// compacts older unresolved failures into a single aggregate entry (counts
+// plus latest excerpt) rather than dropping them, and only evicts non-active
+// constraints if bounds still fail. ActiveTask, Pending, Verification, Running
+// jobs, and unresolved failure coverage are preserved; if those mandatory
+// records still exceed limits, it fails closed.
 func MergeWithEviction(previous State, d Delta) (State, error) {
 	out, _, err := MergeWithEvictionStats(previous, d)
 	return out, err
@@ -200,41 +244,117 @@ func MergeWithEviction(previous State, d Delta) (State, error) {
 
 // MergeWithEvictionStats is MergeWithEviction returning structured eviction counts.
 func MergeWithEvictionStats(previous State, d Delta) (State, EvictionStats, error) {
-	if out, err := Merge(previous, d); err == nil {
-		return out, EvictionStats{}, nil
-	}
-	if err := d.validate(false); err != nil {
+	merged, err := MergeUnbounded(previous, d)
+	if err != nil {
 		return State{}, EvictionStats{}, err
 	}
+	return FinalizeWithEvictionStats(merged)
+}
+
+// MergeUnbounded applies Delta onto previous without enforcing checkpoint-wide
+// MaxEntries/MaxBytes bounds or evicting records. Per-record validation and
+// source/pending invariants still apply. Callers folding multiple transcript
+// observations should finalize with FinalizeWithEvictionStats after folding so
+// temporary overflows that are resolved by later outcomes do not fail early.
+func MergeUnbounded(previous State, d Delta) (State, error) {
+	if err := d.validate(false); err != nil {
+		return State{}, err
+	}
+	return mergeValidatedWithStats(previous, d, false, true, nil)
+}
+
+// FinalizeWithEvictionStats bounds constraints and evicts/compacts historical
+// records as needed so s fits within MaxEntries and MaxBytes.
+func FinalizeWithEvictionStats(s State) (State, EvictionStats, error) {
+	out := Clone(s)
+	if out.Version == 0 {
+		if out.ActiveTask != nil || len(out.Constraints)+len(out.Decisions)+len(out.Verification)+len(out.Failures)+len(out.Pending)+len(out.Jobs)+len(out.Artifacts) != 0 {
+			return State{}, EvictionStats{}, fmt.Errorf("unversioned checkpoint contains state")
+		}
+		out.Version = Version
+	}
+	ensureFailureSeqs(out.Failures)
 	var stats EvictionStats
-	out, err := mergeValidatedWithStats(previous, d, true, &stats)
-	return out, stats, err
+	boundConstraints(&out, &stats)
+	encoded, err := encodeWithEviction(&out, MaxBytes, &stats, true)
+	if err != nil {
+		return State{}, EvictionStats{}, err
+	}
+	decoded, err := Decode(encoded)
+	return decoded, stats, err
+}
+
+// Clone returns a detached deep copy of s.
+func Clone(s State) State {
+	out := s
+	if s.ActiveTask != nil {
+		cp := *s.ActiveTask
+		out.ActiveTask = &cp
+	}
+	out.Constraints = slices.Clone(s.Constraints)
+	out.Decisions = slices.Clone(s.Decisions)
+	out.Verification = slices.Clone(s.Verification)
+	for i := range out.Verification {
+		if out.Verification[i].ExitCode != nil {
+			code := *out.Verification[i].ExitCode
+			out.Verification[i].ExitCode = &code
+		}
+	}
+	out.Failures = slices.Clone(s.Failures)
+	for i := range out.Failures {
+		out.Failures[i].Members = slices.Clone(out.Failures[i].Members)
+	}
+	out.Pending = slices.Clone(s.Pending)
+	out.Jobs = slices.Clone(s.Jobs)
+	for i := range out.Jobs {
+		if out.Jobs[i].ExitCode != nil {
+			code := *out.Jobs[i].ExitCode
+			out.Jobs[i].ExitCode = &code
+		}
+	}
+	out.Artifacts = slices.Clone(s.Artifacts)
+	if s.Evictions != nil {
+		cp := *s.Evictions
+		out.Evictions = &cp
+	}
+	return out
 }
 
 func mergeValidated(previous State, d Delta, allowEviction bool) (State, error) {
-	return mergeValidatedWithStats(previous, d, allowEviction, nil)
+	return mergeValidatedWithStats(previous, d, allowEviction, false, nil)
 }
 
-func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, stats *EvictionStats) (State, error) {
+func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, skipBounds bool, stats *EvictionStats) (State, error) {
 	if previous.Version == 0 {
 		if previous.ActiveTask != nil || len(previous.Constraints)+len(previous.Decisions)+len(previous.Verification)+len(previous.Failures)+len(previous.Pending)+len(previous.Jobs)+len(previous.Artifacts) != 0 {
 			return State{}, fmt.Errorf("unversioned checkpoint contains state")
 		}
 		previous.Version = Version
 	}
-	encoded, err := Encode(previous)
-	if err != nil {
-		return State{}, err
+	var out State
+	if skipBounds {
+		out = Clone(previous)
+	} else {
+		encoded, err := Encode(previous)
+		if err != nil {
+			return State{}, err
+		}
+		var decErr error
+		out, decErr = Decode(encoded)
+		if decErr != nil {
+			return State{}, decErr
+		}
 	}
-	out, err := Decode(encoded)
-	if err != nil {
-		return State{}, err
+	var err error
+	nextActive := out.ActiveTask
+	if d.ActiveTask != nil {
+		nextActive = d.ActiveTask
 	}
 	constraints := append([]Text(nil), d.Constraints...)
 	if d.ActiveTask != nil {
 		constraints = append(constraints, *d.ActiveTask)
 	}
-	if out.Constraints, err = mergeText(out.Constraints, constraints); err != nil {
+	if out.Constraints, err = mergeConstraints(out.Constraints, constraints, nextActive); err != nil {
 		return State{}, err
 	}
 	if out.Decisions, err = mergeText(out.Decisions, d.Decisions); err != nil {
@@ -244,8 +364,8 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, stats 
 		out.ActiveTask = d.ActiveTask
 	}
 	out.Verification = upsert(out.Verification, d.Verification, func(e verification.Evidence) string { return e.Check })
-	out.Failures = remove(out.Failures, d.ResolvedFailures, func(f Failure) string { return f.Fingerprint })
-	out.Failures = upsert(out.Failures, d.Failures, func(f Failure) string { return f.Fingerprint })
+	out.Failures = removeFailures(out.Failures, d.ResolvedFailures)
+	out.Failures = upsertFailures(out.Failures, d.Failures)
 	out.Pending = remove(out.Pending, d.ResolvedCalls, func(p PendingCall) string { return p.ID })
 	knownCalls := make(map[string]PendingCall, len(out.Pending)+len(d.Pending))
 	for _, old := range out.Pending {
@@ -271,7 +391,14 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, stats 
 	}
 	out.Jobs = upsert(out.Jobs, d.Jobs, jobKey)
 	out.Artifacts = upsert(out.Artifacts, d.Artifacts, func(a Artifact) string { b, _ := json.Marshal(a); return string(b) })
+	if skipBounds {
+		// Detach incoming pointer/slice fields (ActiveTask, Verification/Jobs ExitCode)
+		// without enforcing MaxEntries/MaxBytes prematurely.
+		return Clone(out), nil
+	}
+	var encoded []byte
 	if allowEviction {
+		boundConstraints(&out, stats)
 		encoded, err = encodeWithEviction(&out, MaxBytes, stats, true)
 	} else {
 		encoded, err = Encode(out)
@@ -284,14 +411,32 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, stats 
 
 // EncodeForSummary encodes an independent view of the checkpoint within the
 // summary's available bytes, retaining the full state for persistence.
-// Unlike MergeWithEviction, EncodeForSummary never drops unresolved Failures.
+// Like MergeWithEviction, EncodeForSummary never drops unresolved Failures
+// (compacting >1 into an aggregate entry if needed) and never evicts Constraints.
 func EncodeForSummary(s State, maxBytes int) ([]byte, error) {
-	// Eviction may move job entries in place.
-	s.Jobs = slices.Clone(s.Jobs)
-	return encodeWithEviction(&s, maxBytes, nil, false)
+	b, _, err := EncodeForSummaryStats(s, maxBytes)
+	return b, err
 }
 
-func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictFailures bool) ([]byte, error) {
+// EncodeForSummaryStats is EncodeForSummary returning structured eviction counts.
+func EncodeForSummaryStats(s State, maxBytes int) ([]byte, EvictionStats, error) {
+	// Eviction may move job/failure entries in place.
+	s.Jobs = slices.Clone(s.Jobs)
+	s.Failures = slices.Clone(s.Failures)
+	for i := range s.Failures {
+		s.Failures[i].Members = slices.Clone(s.Failures[i].Members)
+	}
+	ensureFailureSeqs(s.Failures)
+	if s.Evictions != nil {
+		cp := *s.Evictions
+		s.Evictions = &cp
+	}
+	var stats EvictionStats
+	b, err := encodeWithEviction(&s, maxBytes, &stats, false)
+	return b, stats, err
+}
+
+func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConstraints bool) ([]byte, error) {
 	for {
 		encoded, err := Encode(*s)
 		if err == nil {
@@ -300,70 +445,208 @@ func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictFailu
 			}
 			err = fmt.Errorf("checkpoint exceeds %d bytes", maxBytes)
 		}
-		if !evictOneOldest(s, stats, evictFailures) {
+		if !evictOneOldest(s, stats, evictConstraints) {
 			return nil, err
 		}
 	}
 }
 
-// evictOneOldest drops one oldest low-priority historical entry so compaction
-// can degrade gracefully instead of aborting long turns. ActiveTask,
-// Constraints, Pending, Verification, and Running jobs are never evicted.
-// When evictFailures is true, interrupted unknown failures are evicted before
-// confirmed failures.
-func evictOneOldest(s *State, stats *EvictionStats, evictFailures bool) bool {
+func recordEviction(s *State, stats *EvictionStats, apply func(*EvictionStats)) {
+	if stats != nil {
+		apply(stats)
+	}
+	if s.Evictions == nil {
+		s.Evictions = &EvictionStats{}
+	}
+	apply(s.Evictions)
+}
+
+// evictOneOldest drops one oldest low-priority historical entry or compacts
+// older unresolved failures into the aggregate entry so compaction can degrade
+// gracefully instead of aborting long turns. ActiveTask, Pending, Verification,
+// Running jobs, and unresolved failure coverage are never dropped.
+func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool {
 	if len(s.Artifacts) > 0 {
 		s.Artifacts = s.Artifacts[1:]
-		if stats != nil {
-			stats.Artifacts++
-		}
+		recordEviction(s, stats, func(e *EvictionStats) { e.Artifacts++ })
 		return true
 	}
 	for i, j := range s.Jobs {
 		if j.Status == Done && j.Delivered {
 			s.Jobs = append(s.Jobs[:i], s.Jobs[i+1:]...)
-			if stats != nil {
-				stats.Jobs++
-			}
+			recordEviction(s, stats, func(e *EvictionStats) { e.Jobs++ })
 			return true
 		}
 	}
 	for i, j := range s.Jobs {
 		if j.Status == Done || j.Status == Unknown {
 			s.Jobs = append(s.Jobs[:i], s.Jobs[i+1:]...)
-			if stats != nil {
-				stats.Jobs++
-			}
+			recordEviction(s, stats, func(e *EvictionStats) { e.Jobs++ })
 			return true
 		}
 	}
 	if len(s.Decisions) > 0 {
 		s.Decisions = s.Decisions[1:]
-		if stats != nil {
-			stats.Decisions++
-		}
+		recordEviction(s, stats, func(e *EvictionStats) { e.Decisions++ })
 		return true
 	}
-	if !evictFailures {
-		return false
+	if compactOneFailure(s, stats) {
+		return true
 	}
-	for i, f := range s.Failures {
-		if f.Interrupted {
-			s.Failures = append(s.Failures[:i], s.Failures[i+1:]...)
-			if stats != nil {
-				stats.InterruptedFailures++
-			}
-			return true
-		}
-	}
-	if len(s.Failures) > 0 {
-		s.Failures = s.Failures[1:]
-		if stats != nil {
-			stats.Failures++
-		}
+	if evictConstraints && evictOneOldestConstraint(s, stats) {
 		return true
 	}
 	return false
+}
+
+// compactOneFailure folds the oldest non-aggregate failure (interrupted unknown
+// failures before confirmed failures) into the single aggregate failure entry,
+// tracking member identities for resolution and preserving excerpt recency
+// independently of eviction priority.
+func compactOneFailure(s *State, stats *EvictionStats) bool {
+	aggIdx := -1
+	nonAgg := 0
+	victimIdx := -1
+	victimInterruptedIdx := -1
+	for i, f := range s.Failures {
+		if f.Aggregate {
+			aggIdx = i
+			continue
+		}
+		nonAgg++
+		if f.Interrupted && victimInterruptedIdx < 0 {
+			victimInterruptedIdx = i
+		}
+		if victimIdx < 0 {
+			victimIdx = i
+		}
+	}
+	if nonAgg == 0 || (aggIdx < 0 && nonAgg < 2) {
+		return false
+	}
+	if victimInterruptedIdx >= 0 {
+		victimIdx = victimInterruptedIdx
+	}
+	victim := s.Failures[victimIdx]
+	var agg Failure
+	if aggIdx >= 0 {
+		agg = s.Failures[aggIdx]
+		agg.Members = slices.Clone(agg.Members)
+	} else {
+		agg = Failure{
+			Fingerprint: AggregateFailureFingerprint,
+			Aggregate:   true,
+		}
+	}
+	if aggIdx < 0 || victim.Seq >= agg.Seq {
+		agg.Source = victim.Source
+		agg.Tool = victim.Tool
+		agg.Command = victim.Command
+		agg.Cwd = victim.Cwd
+		agg.Output = victim.Output
+		agg.Seq = victim.Seq
+		agg.ExcerptFingerprint = victim.Fingerprint
+	}
+	agg.Count += victim.occurrences()
+	agg.Members = append(agg.Members, FailureMember{
+		Fingerprint: victim.Fingerprint,
+		Interrupted: victim.Interrupted,
+		Count:       victim.Count,
+		Seq:         victim.Seq,
+		Tool:        truncateUTF8Prefix(victim.Tool, MaxMemberToolBytes),
+		Command:     truncateUTF8Prefix(victim.Command, MaxMemberCommandBytes),
+		Preview:     compactExcerptPreview(victim.Output, MaxMemberPreviewBytes),
+	})
+	if victim.Interrupted {
+		agg.InterruptedCount++
+		recordEviction(s, stats, func(e *EvictionStats) { e.InterruptedFailures++ })
+	} else {
+		agg.ConfirmedCount++
+		recordEviction(s, stats, func(e *EvictionStats) { e.Failures++ })
+	}
+	rest := make([]Failure, 0, len(s.Failures))
+	rest = append(rest, agg)
+	for i, f := range s.Failures {
+		if i == aggIdx || i == victimIdx {
+			continue
+		}
+		rest = append(rest, f)
+	}
+	s.Failures = rest
+	return true
+}
+
+func truncateUTF8Prefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func truncateUTF8Suffix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+func compactExcerptPreview(ex Excerpt, limit int) string {
+	if limit < 8 || (ex.Head == "" && ex.Tail == "") {
+		return ""
+	}
+	if ex.Tail == "" {
+		return truncateUTF8Prefix(ex.Head, limit)
+	}
+	const sep = "\n...\n"
+	if len(ex.Head)+len(sep)+len(ex.Tail) <= limit {
+		return ex.Head + sep + ex.Tail
+	}
+	avail := limit - len(sep)
+	if avail < 2 {
+		return truncateUTF8Prefix(ex.Head, limit)
+	}
+	return truncateUTF8Prefix(ex.Head, avail/2) + sep + truncateUTF8Suffix(ex.Tail, avail-avail/2)
+}
+
+func constraintsBytes(constraints []Text) int {
+	total := 0
+	for _, c := range constraints {
+		total += len(c.Source) + len(c.Content)
+	}
+	return total
+}
+
+func evictOneOldestConstraint(s *State, stats *EvictionStats) bool {
+	for i, c := range s.Constraints {
+		if s.ActiveTask != nil && c == *s.ActiveTask {
+			continue
+		}
+		s.Constraints = append(s.Constraints[:i], s.Constraints[i+1:]...)
+		recordEviction(s, stats, func(e *EvictionStats) { e.Constraints++ })
+		return true
+	}
+	return false
+}
+
+func boundConstraints(s *State, stats *EvictionStats) {
+	for len(s.Constraints) > MaxConstraintEntries || constraintsBytes(s.Constraints) > MaxConstraintBytes {
+		if !evictOneOldestConstraint(s, stats) {
+			return
+		}
+	}
 }
 
 // Check incoming facts before upsert/removal can hide an invalid record behind
@@ -424,6 +707,36 @@ func (d Delta) validate(enforceEntryLimit bool) error {
 	return nil
 }
 
+func mergeConstraints(old, added []Text, nextActive *Text) ([]Text, error) {
+	bySource := make(map[string]Text, len(old)+len(added))
+	for _, item := range old {
+		bySource[item.Source] = item
+	}
+	for _, item := range added {
+		if prev, ok := bySource[item.Source]; ok {
+			if prev != item {
+				return nil, fmt.Errorf("checkpoint source %q changed", item.Source)
+			}
+			continue
+		}
+		bySource[item.Source] = item
+	}
+	merged := append([]Text(nil), old...)
+	for _, item := range added {
+		if slices.ContainsFunc(merged, func(t Text) bool { return t.Source == item.Source }) {
+			continue
+		}
+		if dupIdx := slices.IndexFunc(merged, func(t Text) bool { return t.Content == item.Content }); dupIdx >= 0 {
+			if nextActive != nil && merged[dupIdx] == *nextActive && nextActive.Source != item.Source {
+				continue
+			}
+			merged = append(merged[:dupIdx], merged[dupIdx+1:]...)
+		}
+		merged = append(merged, item)
+	}
+	return merged, nil
+}
+
 func mergeText(old, added []Text) ([]Text, error) {
 	positions := make(map[string]int, len(old)+len(added))
 	for i, item := range old {
@@ -442,21 +755,173 @@ func mergeText(old, added []Text) ([]Text, error) {
 	return old, nil
 }
 
+// upsert updates existing items or appends new ones, placing every updated item
+// at the end so slice order reflects the last occurrence.
 func upsert[T any](old, added []T, key func(T) string) []T {
-	positions := make(map[string]int, len(old)+len(added))
-	for i, item := range old {
-		positions[key(item)] = i
+	if len(added) == 0 {
+		return old
 	}
-	for _, item := range added {
+	addedKeys := make(map[string]bool, len(added))
+	lastIdx := make(map[string]int, len(added))
+	for i, item := range added {
 		k := key(item)
-		if i, ok := positions[k]; ok {
-			old[i] = item
-		} else {
-			positions[k] = len(old)
-			old = append(old, item)
+		addedKeys[k] = true
+		lastIdx[k] = i
+	}
+	out := make([]T, 0, len(old)+len(added))
+	for _, item := range old {
+		if !addedKeys[key(item)] {
+			out = append(out, item)
 		}
 	}
-	return old
+	for i, item := range added {
+		if lastIdx[key(item)] == i {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func ensureFailureSeqs(failures []Failure) int64 {
+	var nextSeq int64
+	for _, f := range failures {
+		if f.Seq > nextSeq {
+			nextSeq = f.Seq
+		}
+	}
+	for i := range failures {
+		if !failures[i].Aggregate && failures[i].Seq == 0 {
+			nextSeq++
+			failures[i].Seq = nextSeq
+		}
+	}
+	return nextSeq
+}
+
+func upsertFailures(old, added []Failure) []Failure {
+	out := slices.Clone(old)
+	nextSeq := ensureFailureSeqs(out)
+	if len(added) == 0 {
+		return out
+	}
+	for i := range out {
+		out[i].Members = slices.Clone(out[i].Members)
+	}
+	for _, item := range added {
+		item.Members = slices.Clone(item.Members)
+		idx := slices.IndexFunc(out, func(f Failure) bool { return f.Fingerprint == item.Fingerprint })
+		if idx >= 0 {
+			prev := out[idx]
+			if !item.Aggregate && !prev.Aggregate {
+				item.Count = prev.occurrences() + item.occurrences()
+			}
+			out = append(out[:idx], out[idx+1:]...)
+		} else if !item.Aggregate {
+			for ai := range out {
+				if !out[ai].Aggregate {
+					continue
+				}
+				if mi := slices.IndexFunc(out[ai].Members, func(m FailureMember) bool { return m.Fingerprint == item.Fingerprint }); mi >= 0 {
+					m := out[ai].Members[mi]
+					item.Count = m.occurrences() + item.occurrences()
+					out[ai].Members = append(out[ai].Members[:mi], out[ai].Members[mi+1:]...)
+					out[ai].Count -= m.occurrences()
+					if m.Interrupted {
+						out[ai].InterruptedCount--
+					} else {
+						out[ai].ConfirmedCount--
+					}
+					if out[ai].ConfirmedCount+out[ai].InterruptedCount <= 0 || out[ai].Count <= 0 {
+						out = append(out[:ai], out[ai+1:]...)
+					} else if out[ai].ExcerptFingerprint == m.Fingerprint {
+						refreshAggregateExcerpt(&out[ai])
+					}
+					break
+				}
+			}
+		}
+		if item.Aggregate {
+			out = append([]Failure{item}, out...)
+		} else {
+			nextSeq++
+			item.Seq = nextSeq
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func refreshAggregateExcerpt(agg *Failure) {
+	if len(agg.Members) == 0 {
+		return
+	}
+	latest := agg.Members[len(agg.Members)-1]
+	for _, m := range agg.Members {
+		if m.Seq >= latest.Seq {
+			latest = m
+		}
+	}
+	agg.ExcerptFingerprint = latest.Fingerprint
+	agg.Seq = latest.Seq
+	if latest.Tool != "" {
+		agg.Tool = latest.Tool
+	} else {
+		agg.Tool = "unknown"
+	}
+	agg.Command = latest.Command
+	agg.Cwd = ""
+	agg.Source = "checkpoint:aggregate:" + latest.Fingerprint
+	if ex, err := Observe(latest.Preview, MaxTextBytes); err == nil {
+		agg.Output = ex
+	}
+}
+
+func removeFailures(old []Failure, keys []string) []Failure {
+	if len(keys) == 0 || len(old) == 0 {
+		return old
+	}
+	removed := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		removed[k] = true
+	}
+	out := make([]Failure, 0, len(old))
+	for _, item := range old {
+		if !item.Aggregate {
+			if !removed[item.Fingerprint] {
+				out = append(out, item)
+			}
+			continue
+		}
+		if len(item.Members) == 0 {
+			out = append(out, item)
+			continue
+		}
+		kept := make([]FailureMember, 0, len(item.Members))
+		excerptResolved := false
+		for _, m := range item.Members {
+			if removed[m.Fingerprint] {
+				item.Count -= m.occurrences()
+				if m.Interrupted {
+					item.InterruptedCount--
+				} else {
+					item.ConfirmedCount--
+				}
+				if item.ExcerptFingerprint == m.Fingerprint {
+					excerptResolved = true
+				}
+				continue
+			}
+			kept = append(kept, m)
+		}
+		item.Members = kept
+		if item.ConfirmedCount+item.InterruptedCount > 0 && item.Count > 0 {
+			if excerptResolved {
+				refreshAggregateExcerpt(&item)
+			}
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func remove[T any](old []T, keys []string, key func(T) string) []T {
@@ -715,6 +1180,50 @@ func (s State) validate() error {
 		if f.Fingerprint == "" || f.Source == "" || f.Tool == "" || !digest(f.Output.SHA256) || f.Output.Bytes < len(f.Output.Head)+len(f.Output.Tail) {
 			return fmt.Errorf("invalid checkpoint failure observation")
 		}
+		if f.Seq < 0 || f.Count < 0 || f.ConfirmedCount < 0 || f.InterruptedCount < 0 {
+			return fmt.Errorf("invalid checkpoint failure counts")
+		}
+		if f.Aggregate {
+			if f.Fingerprint != AggregateFailureFingerprint || f.Interrupted || f.ConfirmedCount+f.InterruptedCount == 0 || f.Count < f.ConfirmedCount+f.InterruptedCount {
+				return fmt.Errorf("invalid checkpoint aggregate failure")
+			}
+			var memberConfirmed, memberInterrupted, memberOccurrences int
+			for _, m := range f.Members {
+				if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 || m.Seq < 0 {
+					return fmt.Errorf("invalid checkpoint aggregate member")
+				}
+				if err := text(m.Fingerprint, m.Tool, m.Command, m.Preview); err != nil {
+					return err
+				}
+				if err := unique("failure", m.Fingerprint); err != nil {
+					return err
+				}
+				if m.Interrupted {
+					memberInterrupted++
+				} else {
+					memberConfirmed++
+				}
+				memberOccurrences += m.occurrences()
+			}
+			if memberConfirmed != f.ConfirmedCount || memberInterrupted != f.InterruptedCount || memberOccurrences != f.Count {
+				return fmt.Errorf("checkpoint aggregate counts do not match members")
+			}
+			if f.ExcerptFingerprint != "" {
+				if err := text(f.ExcerptFingerprint); err != nil {
+					return err
+				}
+				if !slices.ContainsFunc(f.Members, func(m FailureMember) bool { return m.Fingerprint == f.ExcerptFingerprint }) {
+					return fmt.Errorf("checkpoint aggregate excerpt fingerprint is not an unresolved member")
+				}
+			}
+		} else {
+			if f.Fingerprint == AggregateFailureFingerprint {
+				return fmt.Errorf("reserved checkpoint aggregate failure fingerprint")
+			}
+			if f.ExcerptFingerprint != "" || f.ConfirmedCount != 0 || f.InterruptedCount != 0 || len(f.Members) != 0 {
+				return fmt.Errorf("non-aggregate checkpoint failure carries aggregate counts")
+			}
+		}
 		if f.Output.Tail == "" && f.Output.Bytes != len(f.Output.Head) || f.Output.Tail != "" && f.Output.Bytes <= len(f.Output.Head)+len(f.Output.Tail) {
 			return fmt.Errorf("inconsistent checkpoint excerpt bounds")
 		}
@@ -789,6 +1298,11 @@ func (s State) validate() error {
 		b, _ := json.Marshal(a)
 		if err := unique("artifact", string(b)); err != nil {
 			return err
+		}
+	}
+	if s.Evictions != nil {
+		if s.Evictions.Constraints < 0 || s.Evictions.Artifacts < 0 || s.Evictions.Jobs < 0 || s.Evictions.Decisions < 0 || s.Evictions.InterruptedFailures < 0 || s.Evictions.Failures < 0 || s.Evictions.Total() == 0 {
+			return fmt.Errorf("invalid checkpoint eviction counts")
 		}
 	}
 	return nil
