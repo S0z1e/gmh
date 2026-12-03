@@ -53,12 +53,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/turnbudget"
@@ -66,11 +68,12 @@ import (
 	"minimalharness/internal/workspace"
 )
 
-// Defaults for optional model fields. A model that omits contextWindow/maxTokens gets these.
+// Defaults and bounds for optional config fields. A model that omits contextWindow/maxTokens gets these.
 const (
 	DefaultContextWindow          = 128000
 	DefaultMaxTokens              = 16384
 	DefaultApprovalTimeoutSeconds = 300
+	MaxApprovalTimeoutSeconds     = math.MaxInt64 / int64(time.Second)
 )
 
 // GlobalFileName is the config file name under ~/.minimal-harness/.
@@ -633,8 +636,8 @@ func Validate(f *File) error {
 	if f.BashTimeoutSeconds != nil && *f.BashTimeoutSeconds <= 0 {
 		return fmt.Errorf("bashTimeoutSeconds must be > 0")
 	}
-	if f.ApprovalTimeoutSeconds != nil && *f.ApprovalTimeoutSeconds < 0 {
-		return fmt.Errorf("approvalTimeoutSeconds must be >= 0 (0 disables timeout)")
+	if f.ApprovalTimeoutSeconds != nil && (*f.ApprovalTimeoutSeconds < 0 || int64(*f.ApprovalTimeoutSeconds) > MaxApprovalTimeoutSeconds) {
+		return fmt.Errorf("approvalTimeoutSeconds must be between 0 and %d (0 disables timeout)", MaxApprovalTimeoutSeconds)
 	}
 	if _, err := f.TurnBudget.Resolve(); err != nil {
 		return fmt.Errorf("turnBudget: %w", err)

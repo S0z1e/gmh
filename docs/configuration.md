@@ -145,8 +145,10 @@ the `providers` map. The `mode` field accepts `ask-for-approval`,
 `auto`. The `-mode` flag takes precedence. Other top-level knobs include
 `bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
-`0` waits with no deadline; `HARNESS_APPROVAL_TIMEOUT_SECONDS`
-overrides the file), `bgThresholdSeconds` (`0`
+`0` disables the dialog deadline while waits remain bounded by
+`turnBudget.maxDurationSeconds`, so an unbounded wait requires
+`maxDurationSeconds: 0` too; `HARNESS_APPROVAL_TIMEOUT_SECONDS`
+overrides the file and warns if invalid), `bgThresholdSeconds` (`0`
 disables backgrounding), `backgroundMaxLifetimeSeconds` (default 7200 / 2 hours;
 `0` disables the lifetime cap; `OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS` and
 `-bg-max-lifetime` override), `denyInsteadOfPrompt`, `contextLimit`,

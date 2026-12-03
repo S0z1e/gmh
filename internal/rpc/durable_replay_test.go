@@ -368,6 +368,31 @@ func TestDefaultApprovalTimeoutExpires(t *testing.T) {
 	}
 }
 
+func TestInvalidApprovalTimeoutEnvWarns(t *testing.T) {
+	for _, bad := range []string{"not-a-number", "-5", "9223372037"} {
+		t.Run(bad, func(t *testing.T) {
+			t.Setenv("HARNESS_APPROVAL_TIMEOUT_SECONDS", bad)
+			s, _ := usageRegressionServer(t, false)
+			applyApprovalTimeout(s)
+			if s.approvalTimeout != 300*time.Second {
+				t.Fatalf("approvalTimeout = %s, want fallback 300s", s.approvalTimeout)
+			}
+			a, runner, _ := setupTestApp(t, "auto", nil)
+			d := startDriver(t, a, runner)
+			d.waitFor("ready", 5*time.Second)
+			notice := d.waitFor("notice", 5*time.Second)
+			text, _ := notice["text"].(string)
+			if !strings.Contains(text, "HARNESS_APPROVAL_TIMEOUT_SECONDS") || !strings.Contains(text, bad) {
+				t.Fatalf("notice text = %q, want warning naming HARNESS_APPROVAL_TIMEOUT_SECONDS and %q", text, bad)
+			}
+			if status, _ := notice["status"].(string); status != "" {
+				t.Fatalf("warning notice status = %q, want empty operational warning", status)
+			}
+			d.quit(t)
+		})
+	}
+}
+
 func TestSlowReaderTimesOutActiveTurnAfterDetachGrace(t *testing.T) {
 	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "1")
 	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")

@@ -50,8 +50,12 @@
   when invalid or refused. A batch that exceeds the remaining tool allowance is
   rejected in full, with durable unexecuted results. A fresh turn gets fresh counters.
   The deadline includes provider requests, tools, retries, background-result waits
-  and approval/question waits. Custom prompt callbacks must observe the request's
-  `Context`. Detached background jobs retain their existing lifecycle after a stop.
+  and approval, continuation, and question waits. Setting
+  `approvalTimeoutSeconds: 0` (or `HARNESS_APPROVAL_TIMEOUT_SECONDS=0`)
+  disables only the RPC dialog timeout; the wait is still bounded by
+  `maxDurationSeconds` and is unbounded only when `maxDurationSeconds` is also
+  `0`. Custom prompt callbacks must observe the request's `Context`. Detached
+  background jobs retain their existing lifecycle after a stop.
 - Dollar caps are opt-in via `maxCostUSD` and `maxSessionCostUSD`. Leaving both
   unset (the default) is a distinct "no cost cap" state, not an enforced cap:
   RPC `get_state`, `usage` and `agent_settled` report `cost_cap: "none"` and
@@ -350,7 +354,11 @@
   stops calling tools, an error ends it, or the task is blocked
   (three failed attempts without proven progress). The bounds are auto-compaction
   at 70% of the window plus the doom-loop guard (5 consecutive
-  identical calls) and the stop-hook veto cap (8). Pass
+  identical calls; in `-p` print mode, the first trip warns and resets the
+  streak so the model has one chance to change approach or summarize before
+  a second trip ends the turn with `repeated_tool_call_denied`, whereas
+  `--deny-instead-of-prompt` outside `-p` ends the turn on the first trip)
+  and the stop-hook veto cap (8). Pass
   `-max-steps N` to opt into a hard cap; when a cap hits, the model
   gets one final tool-less call (60s) to summarise what was done,
   then the turn ends `max_turns` — the same shape as OpenCode's
