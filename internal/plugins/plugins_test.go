@@ -2250,3 +2250,101 @@ harness.registerTool("echo", "Echo.", {type: "object", properties: {msg: {type: 
 		t.Fatal("expected plugin to be marked broken when post-timeout restart deferred by backoff")
 	}
 }
+
+func TestReusingUnwoundRuntimePreservesFailedLoadBackoff(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "slow", "", "slow.js", `
+harness.registerTool("slow", "Wait for mode.", {type: "object", properties: {}}, () => harness.getMode());
+harness.registerTool("echo", "Echo.", {type: "object", properties: {msg: {type: "string"}}, required: ["msg"]}, (args) => "echo:" + args.msg);
+`)
+	reg, errs := Load(root, nil)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	reg.CallTimeout = 100 * time.Millisecond
+	p := reg.Plugins()[0]
+
+	releaseCancel := make(chan struct{})
+	cancelEntered := make(chan struct{})
+	releaseTimeout := make(chan struct{})
+	t.Cleanup(func() {
+		for _, ch := range []chan struct{}{releaseCancel, releaseTimeout} {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		}
+	})
+	var callNum atomic.Int32
+	reg.ModeGetter = func() string {
+		if callNum.Add(1) == 1 {
+			close(cancelEntered)
+			<-releaseCancel
+		} else {
+			<-releaseTimeout
+		}
+		return "default"
+	}
+	var loadAttempts atomic.Int32
+	reg.SessionGetter = func() string {
+		loadAttempts.Add(1)
+		return "s1"
+	}
+
+	// 1. Cancel call 1 past interruptGrace so pendingStop is parked.
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := reg.Call(ctx1, "slow", `{}`)
+		done1 <- err
+	}()
+	<-cancelEntered
+	cancel1()
+	if err := <-done1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("call 1 err = %v, want context.Canceled", err)
+	}
+
+	// 2. Break the entry and trigger a failed rebuild while call 1 is still unwinding,
+	//    repeated until an 8s cooldown is active (4 failures -> 8s).
+	entry := filepath.Join(root, ".agents", "plugins", "slow", "slow.js")
+	if err := os.WriteFile(entry, []byte(`harness.getSession(); throw new Error("broken");`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		expireRestartBackoff(p)
+		if _, err := reg.Call(t.Context(), "echo", `{"msg":"hi"}`); err == nil {
+			t.Fatal("broken entry unexpectedly reloaded")
+		}
+	}
+	if got := loadAttempts.Load(); got != 4 {
+		t.Fatalf("load attempts = %d, want 4", got)
+	}
+
+	// 3. Let call 1 finish unwinding so the next call reuses the old runtime.
+	watch := watchRestart(p)
+	close(releaseCancel)
+	select {
+	case kind := <-watch:
+		if kind != restartLeakedFreed {
+			t.Fatalf("unwind kind = %v, want leakedFreed", kind)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled call did not finish unwinding")
+	}
+
+	// 4. Time out a call on the reused runtime while the 8s cooldown is still active:
+	//    recovery must respect the preserved backoff and not start a 5th load attempt.
+	if _, err := reg.Call(t.Context(), "slow", `{}`); err == nil {
+		t.Fatal("timed out call unexpectedly succeeded")
+	}
+	if got := loadAttempts.Load(); got != 4 {
+		t.Fatalf("load attempts after timeout on reused runtime = %d, want 4", got)
+	}
+	p.mu.Lock()
+	broken := p.broken
+	p.mu.Unlock()
+	if !broken {
+		t.Fatal("expected plugin to be marked broken while failed-load cooldown is active")
+	}
+}
