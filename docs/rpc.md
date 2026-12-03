@@ -22,17 +22,48 @@ turn, `origin_turn_id`, `origin_request_id`, and `origin_step_id` identify
 the originating call if it was launched on this connection.
 
 Read stdout continuously. A blocked write fails after five seconds.
-A failed write, or a write timeout, closes stdout for this process and
-detaches the client. Open a new `harness --rpc` process and `replay` the
-previous connection. Detach does not cancel the active turn: the turn
+A failed write, or a write timeout, closes stdout and stdin for this process and
+detaches the client. Detach does not cancel the active turn: the turn
 keeps running and persists, and the new process reads it back. Pending
-approvals, continuations, and questions still fail, because this
-connection can no longer answer them. Set `HARNESS_RPC_DETACH_CANCEL=1`
+approvals, continuations, and questions do **not** survive a detach, even
+within `HARNESS_RPC_DETACH_GRACE_SECONDS`: `detach()` fails them immediately
+with `approval cancelled: rpc client detached` so a blocked turn settles and
+releases the session lock instead of remaining wedged until `approvalTimeout`
+(because stdin is closed and a new `harness --rpc` process cannot answer an
+older connection's in-memory dialogs). Set `HARNESS_RPC_DETACH_CANCEL=1`
 to cancel the turn instead. That wait is a separate five-second grace
 (override it with `HARNESS_RPC_DETACH_GRACE_SECONDS`; `0` cancels at
 once). The write timeout and the grace add only when cancellation is
 enabled. While the client stays connected, a slow reader does not detach
-and does not cancel the turn. `text_delta` and `thinking_delta` coalesce
+and does not cancel the turn.
+
+### Reconnect flow
+
+1. **Save session and connection identity at startup.** Record `session` and
+   `connection_id` from the initial `ready` event (or discover earlier
+   connections later with `list_connections`).
+2. **Start a new `harness --rpc` process after a disconnect or restart.** The
+   old process still holds the session writer lock until its detached turn
+   finishes (or until `HARNESS_RPC_DETACH_GRACE_SECONDS` expires when
+   `HARNESS_RPC_DETACH_CANCEL=1`).
+3. **Read first or take over the session:**
+   - **Read without owning the session:** call `list_connections` with
+     `{"session":"<id>"}` (if you did not save `connection_id`) and `replay`
+     with `{"connection_id":"<old_id>","resume_session":"<id>","after_sequence":0}`.
+     This reads the durable replay log without acquiring the session writer lock.
+   - **Take ownership of the session:** wait for the old owner to exit and
+     call `resume_session` (or start with `-resume <id>` once it exits), or
+     call `steal_session` when an inactive/stale owner must be terminated first.
+4. **Page `replay` forward.** Keep calling `replay` with `after_sequence` set to
+   `next_after_sequence` while `has_more` is `true`. If a response returns the
+   `"cannot fit"` error, read `data.next_after_sequence` (which equals the
+   oversized event's `data.sequence`) and pass it as `after_sequence` to skip
+   that entry and continue. Replayed `approval_request`, `continuation_request`,
+   and `question_request` events from earlier connections are historical only
+   (`pending_approvals` is `[]`); if work stopped on a detached dialog, send a
+   new `prompt` after resuming or stealing the session.
+
+`text_delta` and `thinking_delta` coalesce
 once the ordinary budget is half full. Once a coalesced delta no longer
 fits that budget, it is dropped instead of queued. `output_gap`
 (`count` is the omitted bytes) is sent before the next lifecycle or
@@ -54,10 +85,13 @@ page and a replay error, use the same reserve, so a full delta queue
 cannot swallow the reply. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
 connection when a frame would exceed those bounds instead of dropping
 deltas. A replay page is sent only when the encoded page fits the
-remaining output budget; otherwise the request returns an error and the
-connection stays up. The client retries the same `after_sequence`. One
-output frame is limited to 8 MiB, and an input frame over 4 MiB is an
-error.
+remaining output budget; otherwise the request returns a `replay deferred` error
+and the connection stays up so the client can retry the same `after_sequence`.
+If the first unread event plus the response envelope exceeds the 8 MiB frame
+limit, `replay` returns a `"replay page cannot fit the output frame limit"`
+error whose `data` includes `sequence` and `next_after_sequence` so the
+client can advance past it. One output frame is limited to 8 MiB, and an
+input frame over 4 MiB is an error.
 
 Replay is durable for the life of the session file's directory
 (`~/.minimal-harness/sessions/rpc-replay/<session>.jsonl`), keyed by
@@ -168,22 +202,29 @@ echoed in the response):
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
   compact trigger uses), and `replay_log` (`ok`, `capped`, or `failed`).
+- `list_connections` `{"session":"<id>"}` → `{"session":"<id>","replay_log":"ok"|"capped"|"failed","connections":[{"connection_id":"<id>","current":bool,"oldest_sequence":N,"latest_sequence":N,"truncated":bool}]}`. Lists connection IDs recorded in the session's durable replay log (in log order) plus the active connection (`current: true`), without taking the session writer lock. Omit `session` for the current session; an unknown session id is an error.
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
   returns buffered events after that sequence in order, with `connection_id`,
   `session`, `oldest_sequence`, `latest_sequence`, `output_open`, `replay_log`,
   `skipped_sequences`, and `pending_approvals`. Omit `connection_id` to use the
   live connection. Set `connection_id` (and `resume_session` when the process
   was restarted onto another session) to read that connection's durable log,
-  including after stdout has failed and after a process restart. When `has_more`
+  including after stdout has failed and after a process restart; an unknown
+  `connection_id` returns an error. When `has_more`
   is true, pass `next_after_sequence` as `after_sequence` for the next page.
   When it is false, `next_after_sequence` advances through the snapshot.
+  If the first unread event plus the response envelope exceeds the 8 MiB output
+  frame limit, the server returns an `"error"` frame with
+  `data: {"connection_id":"...","session":"...","sequence":N,"next_after_sequence":N,"has_more":bool,"latest_sequence":N}`
+  naming the offending `sequence` and giving `next_after_sequence` to pass as
+  `after_sequence` to skip it.
   `truncated` signals that some requested events are no longer retained, including
   a single oversized event listed in `skipped_sequences`. `output_open` reports
   this process's stdout. It is false after that stream fails. Reading another
   connection's log does not by itself mean this process's stdout is closed.
   Any `approval_request`, `continuation_request`, or `question_request`
   replayed from another connection is historical only and cannot be
-  answered.
+  answered (`pending_approvals` is always `[]`).
 - `usage` returns lifetime `session` and `current_run` usage. Treat counts
   as subtotals when their corresponding completeness flag is false.
   `metering_available` indicates whether lifetime metering can be read.

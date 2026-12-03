@@ -733,27 +733,53 @@ func TestReconnectAfterTransportFailureReplaysDurableEvents(t *testing.T) {
 	if err := json.Unmarshal(readyLine, &ready); err != nil || ready.Type != "ready" || ready.ConnectionID == "" {
 		t.Fatalf("ready = %s err=%v", readyLine, err)
 	}
-	path, err := replayLogPath(sessionID)
-	if err != nil {
+	if _, err := io.WriteString(in2W, "{\"id\":\"conns\",\"type\":\"list_connections\"}\n"); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var previous string
-	for _, line := range bytes.Split(raw, []byte("\n")) {
-		var head struct {
-			ConnectionID string `json:"connection_id"`
-			Type         string `json:"type"`
+	var connsLine []byte
+	connsDeadline := time.After(2 * time.Second)
+	for connsLine == nil {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			t.Fatal(err)
 		}
-		if json.Unmarshal(line, &head) == nil && head.Type == "turn_started" && head.ConnectionID != "" && head.ConnectionID != ready.ConnectionID {
-			previous = head.ConnectionID
+		if bytes.Contains(line, []byte(`"id":"conns"`)) {
+			connsLine = line
 			break
 		}
+		select {
+		case <-connsDeadline:
+			t.Fatalf("list_connections response did not arrive: %s", line)
+		default:
+		}
 	}
-	if previous == "" {
-		t.Fatal("transport failure left no durable turn_started")
+	var connsResp struct {
+		Type string `json:"type"`
+		Data struct {
+			Session     string                    `json:"session"`
+			Connections []replayConnectionSummary `json:"connections"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(connsLine, &connsResp); err != nil || connsResp.Type != "response" {
+		t.Fatalf("list_connections = %s err=%v", connsLine, err)
+	}
+	var previous string
+	var sawCurrent bool
+	for _, c := range connsResp.Data.Connections {
+		if c.ConnectionID == ready.ConnectionID {
+			if !c.Current {
+				t.Fatalf("live connection %q not marked current: %+v", ready.ConnectionID, c)
+			}
+			sawCurrent = true
+		} else if c.ConnectionID != "" && previous == "" {
+			if c.Current {
+				t.Fatalf("previous connection %q marked current: %+v", c.ConnectionID, c)
+			}
+			previous = c.ConnectionID
+		}
+	}
+	if !sawCurrent || previous == "" {
+		t.Fatalf("list_connections missed previous/current connections: %+v", connsResp.Data)
 	}
 	if _, err := fmt.Fprintf(in2W, "{\"id\":\"again\",\"type\":\"replay\",\"after_sequence\":0,\"connection_id\":%q,\"resume_session\":%q}\n", previous, sessionID); err != nil {
 		t.Fatal(err)
@@ -2743,6 +2769,188 @@ func TestRecoveryCreatesTheBoundaryForALiveSessionWithoutAReplayFile(t *testing.
 	}
 	if len(s.pendingBoundaries["live-unlogged"]) != 0 {
 		t.Fatal("boundary stayed queued after the live session accepted it")
+	}
+}
+
+func TestListConnectionsDiscoversEarlierAndCrossSessionLogs(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	log, err := openReplayLog(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.replayLog = log
+	s.replayLogID = s.app.Store.ID
+	s.replayHealth = replayHealthOK
+	s.connectionID = "live-conn"
+	s.writeEvent(Event{Type: "turn_started", Text: "live"})
+
+	// Create another session with two historical connections in its replay log.
+	other, err := session.Open("other-conns", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	otherLog, err := openReplayLog("other-conns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		`{"sequence":1,"connection_id":"old-1","type":"turn_started","text":"one"}`,
+		`{"sequence":2,"connection_id":"old-1","type":"agent_settled"}`,
+		`{"sequence":4,"connection_id":"old-2","type":"turn_started","text":"two"}`,
+	} {
+		if err := otherLog.append([]byte(line), true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := otherLog.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Session with transcript but no replay log yet.
+	cliOnly, err := session.Open("cli-only", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliOnly.Close()
+
+	// Query live session.
+	out.Reset()
+	s.handleQuery(Request{ID: "c-live", Type: "list_connections"})
+	var liveResp struct {
+		Type string `json:"type"`
+		Data struct {
+			Session     string                    `json:"session"`
+			ReplayLog   string                    `json:"replay_log"`
+			Connections []replayConnectionSummary `json:"connections"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &liveResp); err != nil || liveResp.Type != "response" {
+		t.Fatalf("live list_connections = %s err=%v", out.String(), err)
+	}
+	if len(liveResp.Data.Connections) != 1 || liveResp.Data.Connections[0].ConnectionID != "live-conn" || !liveResp.Data.Connections[0].Current {
+		t.Fatalf("unexpected live connections: %+v", liveResp.Data.Connections)
+	}
+
+	// Query another session without owning it.
+	out.Reset()
+	s.handleQuery(Request{ID: "c-other", Type: "list_connections", Session: "other-conns"})
+	var otherResp struct {
+		Type string `json:"type"`
+		Data struct {
+			Session     string                    `json:"session"`
+			Connections []replayConnectionSummary `json:"connections"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &otherResp); err != nil || otherResp.Type != "response" {
+		t.Fatalf("other list_connections = %s err=%v", out.String(), err)
+	}
+	if len(otherResp.Data.Connections) != 2 ||
+		otherResp.Data.Connections[0].ConnectionID != "old-1" ||
+		otherResp.Data.Connections[0].Current ||
+		otherResp.Data.Connections[0].OldestSequence != 1 ||
+		otherResp.Data.Connections[0].LatestSequence != 2 ||
+		otherResp.Data.Connections[1].ConnectionID != "old-2" ||
+		otherResp.Data.Connections[1].LatestSequence != 4 {
+		t.Fatalf("unexpected other connections: %+v", otherResp.Data.Connections)
+	}
+
+	// Replay an unknown connection id -> error.
+	out.Reset()
+	s.handleQuery(Request{ID: "bad-conn", Type: "replay", ConnectionID: "missing", ResumeSession: "other-conns"})
+	var badResp Response
+	if err := json.Unmarshal(out.Bytes(), &badResp); err != nil || badResp.Type != "error" || !strings.Contains(badResp.Error, "unknown connection_id") {
+		t.Fatalf("unknown connection_id replay = %s err=%v", out.String(), err)
+	}
+
+	// Query a session with no replay log -> empty list.
+	out.Reset()
+	s.handleQuery(Request{ID: "c-cli", Type: "list_connections", Session: "cli-only"})
+	if err := json.Unmarshal(out.Bytes(), &otherResp); err != nil || otherResp.Type != "response" || len(otherResp.Data.Connections) != 0 {
+		t.Fatalf("cli-only list_connections = %s err=%v", out.String(), err)
+	}
+
+	// Query an unknown session -> error.
+	out.Reset()
+	s.handleQuery(Request{ID: "c-missing", Type: "list_connections", Session: "does-not-exist"})
+	if err := json.Unmarshal(out.Bytes(), &badResp); err != nil || badResp.Type != "error" {
+		t.Fatalf("unknown session list_connections = %s err=%v", out.String(), err)
+	}
+}
+
+func TestReplayCannotFitReturnsSequenceAndSkipHint(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+
+	// Emit: small event (seq 1), response gap (seq 2), huge event near
+	// maxReplayEventSize (seq 3), small event (seq 4).
+	s.writeEvent(Event{Type: "turn_started", Text: "start"})
+	s.respond(Request{ID: "gap"}, map[string]any{"ok": true}, nil)
+	bigPayload := strings.Repeat("a", maxReplayEventSize-256)
+	s.writeEvent(Event{Type: "tool_end", Output: bigPayload})
+	if len(s.eventHistory) != 2 {
+		t.Fatalf("expected huge event to be retained in history, got %d events", len(s.eventHistory))
+	}
+	s.writeEvent(Event{Type: "agent_settled", Text: "done"})
+
+	// Use a >4 KiB request id so the response envelope + seq 3 exceeds 8 MiB.
+	longID := strings.Repeat("r", 8192)
+
+	// Page 1 from after_sequence=0 returns seq 1 and has_more=true.
+	out.Reset()
+	s.handleQuery(Request{ID: longID, Type: "replay", AfterSequence: 0})
+	var pageResp struct {
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &pageResp); err != nil || pageResp.Type != "response" {
+		t.Fatalf("page 1 = %s err=%v", out.String(), err)
+	}
+	if len(pageResp.Data.Events) != 1 || !pageResp.Data.HasMore || pageResp.Data.NextAfterSequence != 1 {
+		t.Fatalf("unexpected page 1: events=%d more=%t next=%d", len(pageResp.Data.Events), pageResp.Data.HasMore, pageResp.Data.NextAfterSequence)
+	}
+
+	// Page 2 hits seq 3 (which cannot fit with the >4 KiB envelope) and returns
+	// the causing sequence + next_after_sequence so the client can skip it.
+	out.Reset()
+	s.handleQuery(Request{ID: longID, Type: "replay", AfterSequence: pageResp.Data.NextAfterSequence})
+	var errResp struct {
+		ID    string `json:"id"`
+		Type  string `json:"type"`
+		Error string `json:"error"`
+		Data  struct {
+			ConnectionID      string `json:"connection_id"`
+			Sequence          uint64 `json:"sequence"`
+			NextAfterSequence uint64 `json:"next_after_sequence"`
+			HasMore           bool   `json:"has_more"`
+			LatestSequence    uint64 `json:"latest_sequence"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode cannot-fit error: %v", err)
+	}
+	if errResp.Type != "error" || !strings.Contains(errResp.Error, "cannot fit") {
+		t.Fatalf("expected cannot-fit error, got type=%q err=%q", errResp.Type, errResp.Error)
+	}
+	if errResp.Data.Sequence != 3 || errResp.Data.NextAfterSequence != 3 || !errResp.Data.HasMore {
+		t.Fatalf("unexpected skip hint: %+v", errResp.Data)
+	}
+
+	// Page 3 uses next_after_sequence from the error to move past seq 3 and read seq 4.
+	out.Reset()
+	s.handleQuery(Request{ID: longID, Type: "replay", AfterSequence: errResp.Data.NextAfterSequence})
+	if err := json.Unmarshal(out.Bytes(), &pageResp); err != nil || pageResp.Type != "response" {
+		t.Fatalf("page 3 = %s err=%v", out.String(), err)
+	}
+	if pageResp.Data.HasMore || len(pageResp.Data.Events) != 1 {
+		t.Fatalf("unexpected page 3: more=%t events=%d", pageResp.Data.HasMore, len(pageResp.Data.Events))
+	}
+	var settled Event
+	if err := json.Unmarshal(pageResp.Data.Events[0], &settled); err != nil || settled.Type != "agent_settled" || settled.Sequence != 4 {
+		t.Fatalf("expected settled seq 4 after skip, got %+v err=%v", settled, err)
 	}
 }
 
