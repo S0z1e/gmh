@@ -69,6 +69,10 @@ func ensureTestObserver(p *Plugin) *testRestartObserver {
 	return obs
 }
 
+func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
+	return p.restartLocked(ctx) == nil
+}
+
 func watchRestart(p *Plugin) <-chan restartKind {
 	obs := ensureTestObserver(p)
 	ch := make(chan restartKind, maxLeakedRuntimes)
@@ -1728,6 +1732,82 @@ func TestFailedLoadRetriesAreBoundedAndRecover(t *testing.T) {
 	p.mu.Unlock()
 	if broken {
 		t.Fatal("broken flag stayed true after recovery")
+	}
+}
+
+func TestFailedLoadRetriesAreBoundedWhileCancelledCallUnwinds(t *testing.T) {
+	root := t.TempDir()
+	writePlugin(t, root, "slow", "", "slow.js", `
+harness.registerTool("slow", "Wait for mode.", {type: "object", properties: {}}, () => harness.getMode());
+harness.registerTool("echo", "Echo.", {type: "object", properties: {msg: {type: "string"}}, required: ["msg"]}, (args) => "echo:" + args.msg);
+`)
+	reg, errs := Load(root, nil)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	p := reg.Plugins()[0]
+	release := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+	entered := make(chan struct{})
+	reg.ModeGetter = func() string {
+		close(entered)
+		<-release
+		return "default"
+	}
+	var attempts atomic.Int32
+	reg.SessionGetter = func() string {
+		attempts.Add(1)
+		return "s1"
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	callDone := make(chan error, 1)
+	go func() {
+		_, err := reg.Call(ctx, "slow", `{}`)
+		callDone <- err
+	}()
+	<-entered
+	cancel()
+	if err := <-callDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %v, want context.Canceled", err)
+	}
+
+	entry := filepath.Join(root, ".agents", "plugins", "slow", "slow.js")
+	if err := os.WriteFile(entry, []byte(`harness.getSession(); throw new Error("broken entry");`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range 10 {
+		_, err := reg.Call(t.Context(), "echo", `{"msg":"hi"}`)
+		if err == nil {
+			t.Fatalf("call %d succeeded while entry was broken", i)
+		}
+		if !strings.Contains(err.Error(), "retry") {
+			t.Fatalf("call %d err = %v, want retry message", i, err)
+		}
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("load attempts while cancelled call unwound = %d, want 1", got)
+	}
+
+	watch := watchRestart(p)
+	close(release)
+	select {
+	case kind := <-watch:
+		if kind != restartLeakedFreed {
+			t.Fatalf("unwind event = %v, want leakedFreed", kind)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled call did not finish unwinding")
+	}
+	if out, err := reg.Call(t.Context(), "echo", `{"msg":"ok"}`); err != nil || out != "echo:ok" {
+		t.Fatalf("plugin did not reuse unwound runtime: %q, %v", out, err)
 	}
 }
 
