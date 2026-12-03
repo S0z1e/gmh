@@ -1493,6 +1493,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				if i+1 < len(assistant.ToolCalls) {
 					c.rejectBudgetTools(assistant.ToolCalls[i+1:], toolErr)
 				}
+				c.lockTerminalOutcome()
 				if len(pending) > 0 {
 					_, _ = c.drainPending(ctx, msgs, pending)
 				}

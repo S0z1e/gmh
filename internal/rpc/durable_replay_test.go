@@ -369,9 +369,14 @@ func TestDefaultApprovalTimeoutExpires(t *testing.T) {
 }
 
 func TestInvalidApprovalTimeoutEnvWarns(t *testing.T) {
-	for _, bad := range []string{"not-a-number", "-5"} {
+	for _, bad := range []string{"not-a-number", "-5", "9223372037"} {
 		t.Run(bad, func(t *testing.T) {
 			t.Setenv("HARNESS_APPROVAL_TIMEOUT_SECONDS", bad)
+			s, _ := usageRegressionServer(t, false)
+			applyApprovalTimeout(s)
+			if s.approvalTimeout != 300*time.Second {
+				t.Fatalf("approvalTimeout = %s, want fallback 300s", s.approvalTimeout)
+			}
 			a, runner, _ := setupTestApp(t, "auto", nil)
 			d := startDriver(t, a, runner)
 			d.waitFor("ready", 5*time.Second)

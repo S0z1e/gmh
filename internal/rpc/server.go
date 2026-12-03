@@ -3228,12 +3228,19 @@ func (s *Server) flushReplayHoldLocked() {
 func applyApprovalTimeout(s *Server) {
 	s.approvalTimeout = time.Duration(config.DefaultApprovalTimeoutSeconds) * time.Second
 	if s.app != nil && s.app.Config != nil && s.app.Config.ApprovalTimeoutSeconds != nil {
-		s.approvalTimeout = time.Duration(*s.app.Config.ApprovalTimeoutSeconds) * time.Second
+		secs := int64(*s.app.Config.ApprovalTimeoutSeconds)
+		if secs >= 0 && secs <= config.MaxApprovalTimeoutSeconds {
+			s.approvalTimeout = time.Duration(secs) * time.Second
+		} else {
+			msg := fmt.Sprintf("invalid approvalTimeoutSeconds %d (must be between 0 and %d); using %s", secs, config.MaxApprovalTimeoutSeconds, s.approvalTimeout)
+			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+			s.onEvent(agent.Event{Kind: agent.EventNotice, Text: msg})
+		}
 	}
 	if raw := strings.TrimSpace(os.Getenv("HARNESS_APPROVAL_TIMEOUT_SECONDS")); raw != "" {
-		secs, err := strconv.Atoi(raw)
-		if err != nil || secs < 0 {
-			msg := fmt.Sprintf("invalid HARNESS_APPROVAL_TIMEOUT_SECONDS %q (must be a non-negative integer); using %s", raw, s.approvalTimeout)
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || secs < 0 || secs > config.MaxApprovalTimeoutSeconds {
+			msg := fmt.Sprintf("invalid HARNESS_APPROVAL_TIMEOUT_SECONDS %q (must be an integer between 0 and %d); using %s", raw, config.MaxApprovalTimeoutSeconds, s.approvalTimeout)
 			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
 			s.onEvent(agent.Event{Kind: agent.EventNotice, Text: msg})
 			return
