@@ -3126,7 +3126,7 @@ func TestReplayPreservesFittingEventWhenTerminalCursorGrows(t *testing.T) {
 		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
 		PendingApprovals:  []string{},
 	}
-	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: math.MaxUint64, Data: basePage})
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: s.sequence + 1, Data: basePage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3135,11 +3135,11 @@ func TestReplayPreservesFittingEventWhenTerminalCursorGrows(t *testing.T) {
 		t.Fatalf("base page unexpectedly larger than frame cap: %d", len(probe))
 	}
 	id := strings.Repeat("a", 1+pad)
-	if !replayPageFits(Request{ID: id}, basePage) {
+	if !s.responseDataFitsWire(Request{ID: id}, basePage) {
 		t.Fatalf("expected page with next_after_sequence=1 to fit")
 	}
 	basePage.NextAfterSequence = 10
-	if replayPageFits(Request{ID: id}, basePage) {
+	if s.responseDataFitsWire(Request{ID: id}, basePage) {
 		t.Fatalf("expected page with next_after_sequence=10 to exceed frame limit")
 	}
 
@@ -3398,7 +3398,7 @@ func TestReplayPagesSkipMarkersWhenTerminalFlagCrossesFrameCap(t *testing.T) {
 		Events:            []json.RawMessage{},
 		PendingApprovals:  []string{},
 	}
-	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: math.MaxUint64, Data: contPage})
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: s.sequence + 1, Data: contPage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3407,12 +3407,12 @@ func TestReplayPagesSkipMarkersWhenTerminalFlagCrossesFrameCap(t *testing.T) {
 		t.Fatalf("skip probe exceeded frame cap: %d", len(probe))
 	}
 	id := strings.Repeat("s", 1+pad)
-	if !replayPageFits(Request{ID: id}, contPage) {
+	if !s.responseDataFitsWire(Request{ID: id}, contPage) {
 		t.Fatal("expected exact 8 MiB continuation probe to fit")
 	}
 	termPage := contPage
 	termPage.HasMore = false
-	if replayPageFits(Request{ID: id}, termPage) {
+	if s.responseDataFitsWire(Request{ID: id}, termPage) {
 		t.Fatal("expected terminal flag to push 3000 skip markers over frame cap")
 	}
 
@@ -3465,7 +3465,7 @@ func TestReplayPreservesSingleEventWhenTerminalFlagCrossesFrameCap(t *testing.T)
 		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
 		PendingApprovals:  []string{},
 	}
-	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: math.MaxUint64, Data: contPage})
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: s.sequence + 1, Data: contPage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3474,12 +3474,12 @@ func TestReplayPreservesSingleEventWhenTerminalFlagCrossesFrameCap(t *testing.T)
 		t.Fatalf("continuation probe exceeded frame cap: %d", len(probe))
 	}
 	id := strings.Repeat("t", 1+pad)
-	if !replayPageFits(Request{ID: id}, contPage) {
+	if !s.responseDataFitsWire(Request{ID: id}, contPage) {
 		t.Fatal("expected exact 8 MiB continuation page to fit")
 	}
 	termPage := contPage
 	termPage.HasMore = false
-	if replayPageFits(Request{ID: id}, termPage) {
+	if s.responseDataFitsWire(Request{ID: id}, termPage) {
 		t.Fatal("expected terminal flag to push event over frame cap")
 	}
 
@@ -3536,7 +3536,7 @@ func TestReplayUsesMergedPathWhenEventAndSkipMarkerExceedCapByOneByte(t *testing
 		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
 		PendingApprovals:  []string{},
 	}
-	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: math.MaxUint64, Data: combined})
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: s.sequence + 1, Data: combined})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3545,7 +3545,7 @@ func TestReplayUsesMergedPathWhenEventAndSkipMarkerExceedCapByOneByte(t *testing
 		t.Fatalf("combined probe exceeded frame cap: %d", len(probe))
 	}
 	id := strings.Repeat("b", 1+pad)
-	if replayPageFits(Request{ID: id}, combined) {
+	if s.responseDataFitsWire(Request{ID: id}, combined) {
 		t.Fatal("expected combined page to exceed frame cap by 1 byte")
 	}
 
@@ -3573,6 +3573,150 @@ func TestReplayUsesMergedPathWhenEventAndSkipMarkerExceedCapByOneByte(t *testing
 	}
 	if p2.Data.HasMore || p2.Data.NextAfterSequence != 11 || len(p2.Data.SkippedSequences) != 1 || p2.Data.SkippedSequences[0] != 10 {
 		t.Fatalf("unexpected page 2: %+v", p2.Data)
+	}
+}
+
+func TestReplaySizesCandidateAgainstActualWireSequence(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("w", maxReplayEventSize-256)})
+	if s.sequence != 1 {
+		t.Fatalf("expected s.sequence=1 before replay, got %d", s.sequence)
+	}
+
+	// Next response will receive wire sequence 2 (1 digit), whereas math.MaxUint64
+	// is 20 digits. Size the request ID so the reply with sequence=2 is exact 8 MiB.
+	page := replayPage{
+		ConnectionID:      "live",
+		Session:           s.app.Store.ID,
+		LatestSequence:    1,
+		OldestSequence:    1,
+		NextAfterSequence: 1,
+		HasMore:           false,
+		OutputOpen:        true,
+		ReplayLog:         replayHealthFailed,
+		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
+		PendingApprovals:  []string{},
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: 2, Data: page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("wire-sequence probe exceeded frame cap: %d", len(probe))
+	}
+	id := strings.Repeat("v", 1+pad)
+	if responseDataFits(Request{ID: id}, page) {
+		t.Fatal("expected math.MaxUint64 probe to exceed frame cap")
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	if out.Len() != maxOutputFrameBytes {
+		t.Fatalf("expected exact %d-byte wire response, got %d (%s)", maxOutputFrameBytes, out.Len(), out.String()[:min(len(out.String()), 200)])
+	}
+	var resp struct {
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" || len(resp.Data.Events) != 1 {
+		t.Fatalf("expected event 1 to be delivered at exact wire limit, got type=%q events=%d err=%v", resp.Type, len(resp.Data.Events), err)
+	}
+}
+
+func TestReplaySkipOnlyCannotFitReturnsOffendingMarkerCursor(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	longSession := strings.Repeat("s", 128)
+	s.mu.Lock()
+	s.state.sessionID = longSession
+	s.mu.Unlock()
+	s.replayLogID = longSession
+	s.writeMu.Lock()
+	s.skippedSeqs = []uint64{1, 2}
+	s.sequence = 2
+	s.evictedSeq = 2
+	s.writeMu.Unlock()
+
+	// Accepted request ID just large enough that a minimal page with skip marker 1
+	// exceeds maxOutputFrameBytes, while the structured error still fits.
+	id := strings.Repeat("q", maxOutputFrameBytes-360)
+	if !requestIDFits(id) {
+		t.Fatal("expected request id to be accepted by decodeRequest")
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	var errResp struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
+		Data  struct {
+			Sequence          uint64 `json:"sequence"`
+			NextAfterSequence uint64 `json:"next_after_sequence"`
+			HasMore           bool   `json:"has_more"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode cannot-fit error: %v", err)
+	}
+	if errResp.Type != "error" || !strings.Contains(errResp.Error, "cannot fit") {
+		t.Fatalf("expected cannot-fit error, got %+v", errResp)
+	}
+	if errResp.Data.Sequence != 1 || errResp.Data.NextAfterSequence != 1 || !errResp.Data.HasMore {
+		t.Fatalf("expected sequence=1 next_after_sequence=1 has_more=true, got %+v", errResp.Data)
+	}
+}
+
+func TestListConnectionsAndReplayShareCaseAliasLiveSessionIdentity(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	store, err := session.Open("CaseAliasLive", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	leftInfo, err := os.Stat(filepath.Join(session.Dir(), "CaseAliasLive.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliasInfo, aliasErr := os.Stat(filepath.Join(session.Dir(), "casealiaslive.jsonl"))
+	if aliasErr != nil || !os.SameFile(leftInfo, aliasInfo) {
+		t.Skip("filesystem keeps case-distinct names, so this is not an alias")
+	}
+
+	s.app.Store = store
+	s.refreshState()
+	s.replayLogID = "CaseAliasLive"
+	s.boundReplayID = "CaseAliasLive"
+	s.replayHealth = replayHealthFailed
+	s.connectionID = "alias-live-conn"
+	s.writeEvent(Event{Type: "turn_started", Text: "in-memory"})
+
+	out.Reset()
+	s.handleQuery(Request{ID: "lc", Type: "list_connections", Session: "casealiaslive"})
+	var lcResp struct {
+		Type string              `json:"type"`
+		Data listConnectionsPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &lcResp); err != nil || lcResp.Type != "response" {
+		t.Fatalf("list_connections via alias = %s err=%v", out.String(), err)
+	}
+	if len(lcResp.Data.Connections) != 1 || lcResp.Data.Connections[0].ConnectionID != "alias-live-conn" || !lcResp.Data.Connections[0].Current {
+		t.Fatalf("unexpected connections via alias: %+v", lcResp.Data.Connections)
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: "rep", Type: "replay", ConnectionID: lcResp.Data.Connections[0].ConnectionID, ResumeSession: "casealiaslive", AfterSequence: 0})
+	var repResp struct {
+		Type  string     `json:"type"`
+		Error string     `json:"error"`
+		Data  replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &repResp); err != nil || repResp.Type != "response" {
+		t.Fatalf("replay via alias = type=%q err=%q raw=%s decode=%v", repResp.Type, repResp.Error, out.String(), err)
+	}
+	if len(repResp.Data.Events) != 1 {
+		t.Fatalf("expected 1 in-memory event via alias, got %d", len(repResp.Data.Events))
 	}
 }
 

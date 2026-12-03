@@ -1012,16 +1012,13 @@ func (s *Server) handleReplay(req Request) {
 		}
 	}
 	terminalNext := max(req.AfterSequence, page.LatestSequence)
-	if failedAt, ok := s.populateReplayPage(req, &page, rest, skippedAfter, terminalNext); !ok {
-		s.respondReplayCannotFit(req, page, failedAt, skippedAfter, capAt)
+	failedSeq, hasFailed, ok := s.populateReplayPage(req, &page, rest, skippedAfter, terminalNext)
+	if !ok {
+		s.respondReplayCannotFit(req, page, failedSeq, hasFailed, rest, skippedAfter, capAt)
 		return
 	}
 	if capAt > 0 && page.NextAfterSequence >= capAt {
 		page.Truncated = true
-	}
-	if !responseDataFits(req, page) {
-		s.respondReplayCannotFit(req, page, rest, skippedAfter, capAt)
-		return
 	}
 	// A page is admitted only when it fits the frame cap and the bytes still
 	// available to a response. A page that does not fit is not sent and does
@@ -1029,14 +1026,58 @@ func (s *Server) handleReplay(req Request) {
 	// a queue full of deltas cannot swallow it.
 	if err := s.writeReplayPage(req, page); err != nil {
 		if errors.Is(err, errReplayFrameLimit) {
-			s.respondReplayCannotFit(req, page, rest, skippedAfter, capAt)
+			seq, okSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+			s.respondReplayCannotFit(req, page, seq, okSeq, rest, skippedAfter, capAt)
 			return
 		}
 		s.respond(req, nil, err)
 	}
 }
 
-func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replayEvent, skippedAfter []uint64, terminalNext uint64) ([]replayEvent, bool) {
+func firstUnreportedSeq(rest []replayEvent, skippedAfter []uint64, ei, si int) (uint64, bool) {
+	if ei < len(rest) && (si >= len(skippedAfter) || rest[ei].sequence <= skippedAfter[si]) {
+		return rest[ei].sequence, true
+	}
+	if si < len(skippedAfter) {
+		return skippedAfter[si], true
+	}
+	return 0, false
+}
+
+func (s *Server) trySingleItemFallback(req Request, page *replayPage, rest []replayEvent, skippedAfter []uint64, ei, si int, terminalNext uint64) bool {
+	seq, ok := firstUnreportedSeq(rest, skippedAfter, ei, si)
+	if !ok {
+		return false
+	}
+	hasMoreAfter := (ei < len(rest) && rest[len(rest)-1].sequence > seq) ||
+		(si < len(skippedAfter) && skippedAfter[len(skippedAfter)-1] > seq)
+	cand := *page
+	cand.Events = []json.RawMessage{}
+	cand.SkippedSequences = nil
+	if ei < len(rest) && (si >= len(skippedAfter) || rest[ei].sequence <= skippedAfter[si]) {
+		cand.Events = []json.RawMessage{json.RawMessage(rest[ei].data)}
+	} else {
+		cand.SkippedSequences = []uint64{seq}
+	}
+	if !hasMoreAfter {
+		term := cand
+		term.HasMore = false
+		term.NextAfterSequence = terminalNext
+		if s.responseDataFitsWire(req, term) {
+			*page = term
+			return true
+		}
+	}
+	cand.HasMore = true
+	cand.NextAfterSequence = seq
+	if s.responseDataFitsWire(req, cand) {
+		*page = cand
+		return true
+	}
+	return false
+}
+
+func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replayEvent, skippedAfter []uint64, terminalNext uint64) (uint64, bool, bool) {
 	// Fast path: if all remaining skipped sequences fit alongside at least the
 	// first unread event (or in the terminal envelope when no unread events remain),
 	// keep them on the page.
@@ -1053,7 +1094,7 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 				probe.NextAfterSequence = rest[0].sequence
 			}
 		}
-		if responseDataFits(req, probe) {
+		if s.responseDataFitsWire(req, probe) {
 			allSkippedFits = true
 		}
 	}
@@ -1068,7 +1109,8 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 		empty.NextAfterSequence = req.AfterSequence
 		envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
 		if envErr != nil {
-			return rest, false
+			seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+			return seq, hasSeq, false
 		}
 		// The empty page already contains "events":[]. Event bytes replace the
 		// brackets' interior. has_more false is one byte longer than true.
@@ -1101,21 +1143,12 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 			}
 		}
 		if page.HasMore && len(page.Events) == 0 {
-			if len(skippedAfter) == 0 && len(rest) > 0 {
-				// A single unread event may fit with has_more=true and its own
-				// cursor even when has_more=false or terminalNext pushes it over.
-				cont := *page
-				cont.Events = []json.RawMessage{json.RawMessage(rest[0].data)}
-				cont.HasMore = true
-				cont.NextAfterSequence = rest[0].sequence
-				if responseDataFits(req, cont) {
-					*page = cont
-					return nil, true
-				}
-				return rest, false
-			}
 			if len(skippedAfter) == 0 {
-				return rest, false
+				if s.trySingleItemFallback(req, page, rest, skippedAfter, 0, 0, terminalNext) {
+					return 0, false, true
+				}
+				seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+				return seq, hasSeq, false
 			}
 			// Fall back to merged paging without skippedAfter blocking rest[0].
 			page.SkippedSequences = nil
@@ -1127,7 +1160,7 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 				if terminalNext > page.NextAfterSequence {
 					candidate := *page
 					candidate.NextAfterSequence = terminalNext
-					if responseDataFits(req, candidate) {
+					if s.responseDataFitsWire(req, candidate) {
 						*page = candidate
 					} else if len(page.Events) > 0 {
 						// Preserve the fitting events and let the next replay advance
@@ -1140,7 +1173,11 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 					page.NextAfterSequence = terminalNext
 				}
 			}
-			return nil, true
+			if !s.responseDataFitsWire(req, *page) {
+				seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+				return seq, hasSeq, false
+			}
+			return 0, false, true
 		}
 	}
 
@@ -1153,8 +1190,22 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 	base.HasMore = true
 	base.NextAfterSequence = req.AfterSequence
 	baseEnvelope, baseErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: base})
-	if baseErr != nil || len(baseEnvelope) > maxOutputFrameBytes {
-		return rest, false
+	if baseErr != nil {
+		seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+		return seq, hasSeq, false
+	}
+	if len(baseEnvelope) > maxOutputFrameBytes {
+		if s.responseDataFitsWire(req, base) {
+			s.writeMu.Lock()
+			probe := Response{ID: req.ID, Type: "response", Data: base}
+			probe.Sequence = s.nextResponseSeqLocked(probe)
+			wireLine, _ := encodeLine(probe)
+			s.writeMu.Unlock()
+			baseEnvelope = wireLine
+		} else {
+			seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+			return seq, hasSeq, false
+		}
 	}
 	var numBuf [32]byte
 	reqCursorDigits := len(strconv.AppendUint(numBuf[:0], req.AfterSequence, 10))
@@ -1218,10 +1269,14 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 	page.HasMore = ei < len(rest) || si < len(skippedAfter)
 	if page.HasMore {
 		if len(page.Events) == 0 && len(page.SkippedSequences) == 0 {
-			return rest[ei:], false
+			if s.trySingleItemFallback(req, page, rest, skippedAfter, ei, si, terminalNext) {
+				return 0, false, true
+			}
+			seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, ei, si)
+			return seq, hasSeq, false
 		}
 		page.NextAfterSequence = lastCursor
-		return nil, true
+		return 0, false, true
 	}
 
 	// All remaining items fit in continuation form; check whether the terminal
@@ -1229,9 +1284,9 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 	candidate := *page
 	candidate.HasMore = false
 	candidate.NextAfterSequence = terminalNext
-	if responseDataFits(req, candidate) {
+	if s.responseDataFitsWire(req, candidate) {
 		*page = candidate
-		return nil, true
+		return 0, false, true
 	}
 	if lastCursor == terminalNext && len(added) > 1 {
 		last := added[len(added)-1]
@@ -1244,15 +1299,19 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 	}
 	page.HasMore = true
 	page.NextAfterSequence = lastCursor
-	return nil, true
+	if !s.responseDataFitsWire(req, *page) {
+		seq, hasSeq := firstUnreportedSeq(rest, skippedAfter, 0, 0)
+		return seq, hasSeq, false
+	}
+	return 0, false, true
 }
 
 func replayCannotFitMessage(seq uint64) string {
 	return fmt.Sprintf("replay page cannot fit the output frame limit at sequence %d (pass after_sequence=%d to skip)", seq, seq)
 }
 
-func (s *Server) respondReplayCannotFit(req Request, page replayPage, rest []replayEvent, skippedAfter []uint64, capAt uint64) {
-	if len(rest) == 0 {
+func (s *Server) respondReplayCannotFit(req Request, page replayPage, failedSeq uint64, hasFailed bool, rest []replayEvent, skippedAfter []uint64, capAt uint64) {
+	if !hasFailed {
 		errMsg := "replay page cannot fit the output frame limit"
 		full := map[string]any{
 			"connection_id":       page.ConnectionID,
@@ -1269,8 +1328,9 @@ func (s *Server) respondReplayCannotFit(req Request, page replayPage, rest []rep
 		s.sendStructuredReplayError(req, errMsg, full, minimal)
 		return
 	}
-	failedSeq := rest[0].sequence
-	hasMore := len(rest) > 1 || (len(skippedAfter) > 0 && skippedAfter[len(skippedAfter)-1] > failedSeq) || capAt > failedSeq
+	hasMore := (len(rest) > 0 && rest[len(rest)-1].sequence > failedSeq) ||
+		(len(skippedAfter) > 0 && skippedAfter[len(skippedAfter)-1] > failedSeq) ||
+		capAt > failedSeq
 	errMsg := replayCannotFitMessage(failedSeq)
 	full := map[string]any{
 		"connection_id":       page.ConnectionID,
@@ -1520,6 +1580,25 @@ func responseDataFits(req Request, data any) bool {
 	return err == nil && len(line) <= maxOutputFrameBytes
 }
 
+func (s *Server) nextResponseSeqLocked(resp Response) uint64 {
+	if s.gap != nil && s.responseFollowsGapLocked(resp) {
+		return s.sequence + 2
+	}
+	return s.sequence + 1
+}
+
+func (s *Server) responseDataFitsWire(req Request, data any) bool {
+	if responseDataFits(req, data) {
+		return true
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	resp := Response{ID: req.ID, Type: "response", Data: data}
+	resp.Sequence = s.nextResponseSeqLocked(resp)
+	line, err := encodeLine(resp)
+	return err == nil && len(line) <= maxOutputFrameBytes
+}
+
 func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, string, error) {
 	events, evicted, capAt, oversized, known, err := loadReplayLog(sessionID, connectionID)
 	if err != nil {
@@ -1537,24 +1616,26 @@ func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64
 
 func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
 	var view replayPendingView
-	if g := s.replayGaps[sessionID]; g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
-		view.sessionFailed = true
-		for _, item := range g.items {
-			if item.conn == conn {
-				view.connSeen = true
-				if item.seq > 0 {
-					view.seqs = append(view.seqs, item.seq)
+	for _, key := range s.replayQueueKeysLocked(sessionID) {
+		if g := s.replayGaps[key]; g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
+			view.sessionFailed = true
+			for _, item := range g.items {
+				if item.conn == conn {
+					view.connSeen = true
+					if item.seq > 0 {
+						view.seqs = append(view.seqs, item.seq)
+					}
 				}
 			}
 		}
-	}
-	for _, boundary := range s.pendingBoundaries[sessionID] {
-		view.sessionFailed = true
-		var head struct {
-			ConnectionID string `json:"connection_id"`
-		}
-		if json.Unmarshal(boundary, &head) == nil && head.ConnectionID == conn {
-			view.connSeen = true
+		for _, boundary := range s.pendingBoundaries[key] {
+			view.sessionFailed = true
+			var head struct {
+				ConnectionID string `json:"connection_id"`
+			}
+			if json.Unmarshal(boundary, &head) == nil && head.ConnectionID == conn {
+				view.connSeen = true
+			}
 		}
 	}
 	return view
@@ -1838,13 +1919,14 @@ func (s *Server) replaySourcePrepareLocked(sessionID, connectionID, liveSession 
 	if owner == "" {
 		owner = liveSession
 	}
-	live := sameConnection && (sessionID == "" || sessionID == owner)
+	sameSession := sessionID == "" || sessionID == owner || (owner != "" && sameReplaySession(sessionID, owner))
+	live := sameConnection && sameSession
 	if live {
 		history = append([]replayEvent(nil), s.eventHistory...)
 		// The durable file cap does not apply to events still in memory.
 		return history, s.evictedSeq, append([]uint64(nil), s.skippedSeqs...), 0, false, replayLog, nil
 	}
-	if sessionID != "" && sessionID != owner {
+	if !sameSession {
 		// Health comes from the file this page reads, not the live writer.
 		replayLog = ""
 	}
@@ -3800,7 +3882,9 @@ func (s *Server) writeReplayPage(req Request, page replayPage) error {
 	// whether this page still has room, so the check and the enqueue see the
 	// same queue.
 	s.flushHeldLocked()
-	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	resp := Response{ID: req.ID, Type: "response", Data: page}
+	resp.Sequence = s.nextResponseSeqLocked(resp)
+	line, err := encodeLine(resp)
 	if err != nil || len(line) > maxOutputFrameBytes {
 		return errReplayFrameLimit
 	}
