@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -3011,13 +3012,16 @@ func TestReplayOversizedEmptyEnvelopeReturnsCannotFitNotDeferred(t *testing.T) {
 	s, out := usageRegressionServer(t, false)
 	s.connectionID = "live"
 	s.writeEvent(Event{Type: "turn_started", Text: "first"})
-	// Construct a skipped list large enough (>8 MiB) that even an empty page
+	// Construct pending_approvals large enough (>8 MiB) that even an empty page
 	// cannot fit the output frame limit, with zero unread events.
-	s.writeMu.Lock()
-	for i := uint64(1); i <= 1_200_000; i++ {
-		s.skippedSeqs = append(s.skippedSeqs, i)
+	s.approvalsMu.Lock()
+	if s.approvals == nil {
+		s.approvals = map[string]pendingApproval{}
 	}
-	s.writeMu.Unlock()
+	for i := 0; i < 500_000; i++ {
+		s.approvals[fmt.Sprintf("appr-live-%07d", i)] = pendingApproval{}
+	}
+	s.approvalsMu.Unlock()
 
 	out.Reset()
 	s.handleQuery(Request{ID: "oversized-empty", Type: "replay", AfterSequence: 1})
@@ -3098,6 +3102,158 @@ func TestListConnectionsPagesLargeRetainedLogAndIncludesCappedBound(t *testing.T
 	last := seen[len(seen)-1]
 	if last.ConnectionID != fmt.Sprintf("conn-xxxxxxxxxxxxxxxx-%06d", totalConns-1) || last.LatestSequence != 2 || !last.Truncated {
 		t.Fatalf("capped connection bounds = %+v, want latest_sequence=2 truncated=true", last)
+	}
+}
+
+func TestReplayPreservesFittingEventWhenTerminalCursorGrows(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	// Seq 1 is an event; seqs 2..10 are responses so latest_sequence is two digits (10).
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("x", maxReplayEventSize-256)})
+	for i := 0; i < 9; i++ {
+		s.respond(Request{ID: fmt.Sprintf("r%d", i)}, map[string]any{"ok": true}, nil)
+	}
+	// Find an ID length so the response fits with next_after_sequence=1 (1 digit)
+	// and exceeds maxOutputFrameBytes by 1 byte with next_after_sequence=10 (2 digits).
+	basePage := replayPage{
+		ConnectionID:      "live",
+		Session:           s.app.Store.ID,
+		LatestSequence:    10,
+		OldestSequence:    1,
+		NextAfterSequence: 1,
+		OutputOpen:        true,
+		ReplayLog:         replayHealthFailed,
+		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
+		PendingApprovals:  []string{},
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: math.MaxUint64, Data: basePage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("base page unexpectedly larger than frame cap: %d", len(probe))
+	}
+	id := strings.Repeat("a", 1+pad)
+	if !replayPageFits(Request{ID: id}, basePage) {
+		t.Fatalf("expected page with next_after_sequence=1 to fit")
+	}
+	basePage.NextAfterSequence = 10
+	if replayPageFits(Request{ID: id}, basePage) {
+		t.Fatalf("expected page with next_after_sequence=10 to exceed frame limit")
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	var p1 struct {
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &p1); err != nil || p1.Type != "response" {
+		t.Fatalf("expected fitting page 1, got %s err=%v", out.String(), err)
+	}
+	if len(p1.Data.Events) != 1 || !p1.Data.HasMore || p1.Data.NextAfterSequence != 1 {
+		t.Fatalf("unexpected page 1: events=%d has_more=%t next=%d", len(p1.Data.Events), p1.Data.HasMore, p1.Data.NextAfterSequence)
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: p1.Data.NextAfterSequence})
+	var p2 struct {
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &p2); err != nil || p2.Type != "response" {
+		t.Fatalf("expected page 2, got %s err=%v", out.String(), err)
+	}
+	if len(p2.Data.Events) != 0 || p2.Data.HasMore || p2.Data.NextAfterSequence != 11 {
+		t.Fatalf("unexpected page 2: events=%d has_more=%t next=%d", len(p2.Data.Events), p2.Data.HasMore, p2.Data.NextAfterSequence)
+	}
+}
+
+func TestReplayPagesOversizedSkippedSequencesWithRetainedEvents(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	s.writeMu.Lock()
+	for i := uint64(1); i <= 1_200_000; i++ {
+		s.skippedSeqs = append(s.skippedSeqs, i)
+	}
+	s.sequence = 1_200_000
+	s.evictedSeq = 1_200_000
+	s.writeMu.Unlock()
+	s.writeEvent(Event{Type: "agent_settled", Text: "retained"})
+
+	var gotSkipped []uint64
+	var gotEvents []Event
+	var after uint64
+	pages := 0
+	for {
+		out.Reset()
+		s.handleQuery(Request{ID: "skip-page", Type: "replay", AfterSequence: after})
+		if out.Len() > maxOutputFrameBytes {
+			t.Fatalf("page %d exceeded frame limit: %d", pages, out.Len())
+		}
+		var resp struct {
+			Type  string     `json:"type"`
+			Error string     `json:"error"`
+			Data  replayPage `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" {
+			t.Fatalf("page %d failed: type=%q err=%q decode=%v", pages, resp.Type, resp.Error, err)
+		}
+		pages++
+		gotSkipped = append(gotSkipped, resp.Data.SkippedSequences...)
+		for _, raw := range resp.Data.Events {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatal(err)
+			}
+			gotEvents = append(gotEvents, ev)
+		}
+		if !resp.Data.HasMore {
+			break
+		}
+		if resp.Data.NextAfterSequence <= after {
+			t.Fatalf("page %d made no cursor progress: %d -> %d", pages, after, resp.Data.NextAfterSequence)
+		}
+		after = resp.Data.NextAfterSequence
+	}
+	if pages < 2 {
+		t.Fatalf("expected multiple pages for 1.2M skipped sequences, got %d", pages)
+	}
+	if len(gotSkipped) != 1_200_000 {
+		t.Fatalf("got %d skipped sequences, want 1200000", len(gotSkipped))
+	}
+	if len(gotEvents) != 1 || gotEvents[0].Type != "agent_settled" || gotEvents[0].Text != "retained" {
+		t.Fatalf("lost retained event across oversized skipped metadata: %+v", gotEvents)
+	}
+}
+
+func TestReplayMarksTruncatedWhenAdvancingOverCappedMarker(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	path, err := replayLogPath(s.app.Store.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepathDir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := "{\"sequence\":1,\"connection_id\":\"cap-conn\",\"type\":\"turn_started\",\"text\":\"one\"}\n" +
+		"{\"sequence\":2,\"connection_id\":\"cap-conn\",\"type\":\"replay_capped\"}\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: "cap0", Type: "replay", AfterSequence: 0, ConnectionID: "cap-conn", ResumeSession: s.app.Store.ID})
+	var resp struct {
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" {
+		t.Fatalf("replay = %s err=%v", out.String(), err)
+	}
+	if resp.Data.NextAfterSequence != 2 || resp.Data.LatestSequence != 2 || resp.Data.HasMore || !resp.Data.Truncated {
+		t.Fatalf("expected truncated=true next=2 latest=2 has_more=false when crossing cap at 2, got %+v", resp.Data)
 	}
 }
 

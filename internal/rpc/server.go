@@ -966,12 +966,18 @@ func (s *Server) handleReplay(req Request) {
 		s.respond(req, nil, err)
 		return
 	}
+	slices.Sort(skipped)
+	var skippedAfter []uint64
+	for _, seq := range skipped {
+		if seq > req.AfterSequence {
+			skippedAfter = append(skippedAfter, seq)
+		}
+	}
 	page := replayPage{
 		ConnectionID: connectionID, Session: sessionID, LatestSequence: liveSequence,
 		NextAfterSequence: math.MaxUint64, Truncated: req.AfterSequence < evicted || capCovers(req.AfterSequence, capAt),
 		OutputOpen:       outputOpen,
 		ReplayLog:        replayLog,
-		SkippedSequences: skipped,
 		Events:           []json.RawMessage{}, PendingApprovals: pendingApprovals,
 	}
 	if durable {
@@ -1005,52 +1011,13 @@ func (s *Server) handleReplay(req Request) {
 			rest = append(rest, ev)
 		}
 	}
-	// Size the page from the encoded envelope plus each event's bytes. Encoding
-	// the whole page once per event copies hundreds of megabytes on a long log.
-	empty := page
-	empty.Events = []json.RawMessage{}
-	empty.HasMore = true
-	envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
-	if envErr != nil {
-		s.respondReplayCannotFit(req, page, rest)
+	terminalNext := max(req.AfterSequence, page.LatestSequence)
+	if failedAt, ok := s.populateReplayPage(req, &page, rest, skippedAfter, terminalNext); !ok {
+		s.respondReplayCannotFit(req, page, failedAt)
 		return
 	}
-	// The empty page already contains "events":[]. Event bytes replace the
-	// brackets' interior. has_more false is one byte longer than true.
-	interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
-	if interior < 0 {
-		interior = 0
-	}
-	used := 0
-	for i, ev := range rest {
-		extra := len(ev.data)
-		if len(page.Events) > 0 {
-			extra++
-		}
-		if used+extra > interior {
-			page.HasMore = true
-			break
-		}
-		page.Events = append(page.Events, json.RawMessage(ev.data))
-		page.NextAfterSequence = ev.sequence
-		page.HasMore = i < len(rest)-1
-		used += extra
-	}
-	for len(page.Events) > 0 && !replayPageFits(req, page) {
-		page.Events = page.Events[:len(page.Events)-1]
-		page.HasMore = true
-		if n := len(page.Events); n > 0 {
-			page.NextAfterSequence = rest[n-1].sequence
-		} else {
-			page.NextAfterSequence = req.AfterSequence
-		}
-	}
-	if page.HasMore && len(page.Events) == 0 {
-		s.respondReplayCannotFit(req, page, rest)
-		return
-	}
-	if !page.HasMore {
-		page.NextAfterSequence = max(req.AfterSequence, page.LatestSequence)
+	if capAt > 0 && page.NextAfterSequence >= capAt {
+		page.Truncated = true
 	}
 	if !responseDataFits(req, page) {
 		s.respondReplayCannotFit(req, page, rest)
@@ -1067,6 +1034,157 @@ func (s *Server) handleReplay(req Request) {
 		}
 		s.respond(req, nil, err)
 	}
+}
+
+func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replayEvent, skippedAfter []uint64, terminalNext uint64) ([]replayEvent, bool) {
+	// Fast path: if all remaining skipped sequences fit alongside at least the
+	// first unread event (or there are no unread events), keep them on the page.
+	allSkippedFits := len(skippedAfter) == 0
+	if !allSkippedFits {
+		probe := *page
+		probe.SkippedSequences = skippedAfter
+		probe.Events = []json.RawMessage{}
+		probe.HasMore = true
+		probe.NextAfterSequence = terminalNext
+		if envelope, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: probe}); err == nil && len(envelope) <= maxOutputFrameBytes {
+			if len(rest) == 0 || (len(envelope)-2)+len(rest[0].data)+1 <= maxOutputFrameBytes {
+				allSkippedFits = true
+			}
+		}
+	}
+
+	if allSkippedFits {
+		page.SkippedSequences = skippedAfter
+		// Size the page from the encoded envelope plus each event's bytes. Encoding
+		// the whole page once per event copies hundreds of megabytes on a long log.
+		empty := *page
+		empty.Events = []json.RawMessage{}
+		empty.HasMore = true
+		empty.NextAfterSequence = req.AfterSequence
+		envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
+		if envErr != nil {
+			return rest, false
+		}
+		// The empty page already contains "events":[]. Event bytes replace the
+		// brackets' interior. has_more false is one byte longer than true.
+		interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
+		if interior < 0 {
+			interior = 0
+		}
+		used := 0
+		for i, ev := range rest {
+			extra := len(ev.data)
+			if len(page.Events) > 0 {
+				extra++
+			}
+			if used+extra > interior {
+				page.HasMore = true
+				break
+			}
+			page.Events = append(page.Events, json.RawMessage(ev.data))
+			page.NextAfterSequence = ev.sequence
+			page.HasMore = i < len(rest)-1
+			used += extra
+		}
+		for len(page.Events) > 0 && !replayPageFits(req, *page) {
+			page.Events = page.Events[:len(page.Events)-1]
+			page.HasMore = true
+			if n := len(page.Events); n > 0 {
+				page.NextAfterSequence = rest[n-1].sequence
+			} else {
+				page.NextAfterSequence = req.AfterSequence
+			}
+		}
+		if page.HasMore && len(page.Events) == 0 {
+			return rest, false
+		}
+		if !page.HasMore {
+			if terminalNext > page.NextAfterSequence {
+				candidate := *page
+				candidate.NextAfterSequence = terminalNext
+				if responseDataFits(req, candidate) {
+					*page = candidate
+				} else if len(page.Events) > 0 {
+					// Preserve the fitting events and let the next replay advance
+					// through the remaining snapshot cursor without skipping an event.
+					page.HasMore = true
+				} else {
+					page.NextAfterSequence = terminalNext
+				}
+			} else {
+				page.NextAfterSequence = terminalNext
+			}
+		}
+		return nil, true
+	}
+
+	// Merged paging path: interleave retained events and skipped sequences in
+	// sequence order so oversized skipped_sequences metadata cannot block
+	// retained events.
+	base := *page
+	base.SkippedSequences = nil
+	base.Events = []json.RawMessage{}
+	base.HasMore = false
+	base.NextAfterSequence = terminalNext
+	baseEnvelope, baseErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: base})
+	if baseErr != nil || len(baseEnvelope) > maxOutputFrameBytes {
+		return rest, false
+	}
+	usedBytes := len(baseEnvelope)
+	ei, si := 0, 0
+	lastCursor := req.AfterSequence
+	var numBuf [32]byte
+	for ei < len(rest) || si < len(skippedAfter) {
+		takeEvent := si >= len(skippedAfter) || (ei < len(rest) && rest[ei].sequence <= skippedAfter[si])
+		if takeEvent {
+			ev := rest[ei]
+			extra := len(ev.data)
+			if len(page.Events) > 0 {
+				extra++
+			}
+			if usedBytes+extra > maxOutputFrameBytes {
+				break
+			}
+			page.Events = append(page.Events, json.RawMessage(ev.data))
+			usedBytes += extra
+			if si >= len(skippedAfter) || skippedAfter[si] > ev.sequence {
+				lastCursor = ev.sequence
+			}
+			ei++
+		} else {
+			seq := skippedAfter[si]
+			digits := len(strconv.AppendUint(numBuf[:0], seq, 10))
+			extra := digits
+			if len(page.SkippedSequences) == 0 {
+				extra += len(`,"skipped_sequences":[]`)
+			} else {
+				extra++
+			}
+			if usedBytes+extra > maxOutputFrameBytes {
+				// Avoid splitting a synthetic tie where an event at seq fit
+				// but its matching skipped entry did not.
+				if ei > 0 && rest[ei-1].sequence == seq {
+					ei--
+					page.Events = page.Events[:len(page.Events)-1]
+				}
+				break
+			}
+			page.SkippedSequences = append(page.SkippedSequences, seq)
+			usedBytes += extra
+			lastCursor = seq
+			si++
+		}
+	}
+	page.HasMore = ei < len(rest) || si < len(skippedAfter)
+	if page.HasMore {
+		if len(page.Events) == 0 && len(page.SkippedSequences) == 0 {
+			return rest[ei:], false
+		}
+		page.NextAfterSequence = lastCursor
+	} else {
+		page.NextAfterSequence = terminalNext
+	}
+	return nil, true
 }
 
 func replayCannotFitMessage(seq uint64) string {
