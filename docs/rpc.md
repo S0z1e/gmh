@@ -219,7 +219,9 @@ echoed in the response):
   naming the offending `sequence` and giving `next_after_sequence` to pass as
   `after_sequence` to skip it.
   `truncated` signals that some requested events are no longer retained, including
-  a single oversized event listed in `skipped_sequences`. `output_open` reports
+  a single oversized event listed in `skipped_sequences` or a `replay_capped`
+  gap crossed by the page. When `skipped_sequences` is too large to fit on a
+  single frame, it is paged alongside events in sequence order. `output_open` reports
   this process's stdout. It is false after that stream fails. Reading another
   connection's log does not by itself mean this process's stdout is closed.
   Any `approval_request`, `continuation_request`, or `question_request`
