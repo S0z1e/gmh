@@ -333,10 +333,21 @@
   remove that task's facts; older compressed turns remain in transcript archives.
   Summary requests have a separate 128 KiB input cap and reserve the configured
   output limit within the context window. Optional narration uses a bounded
-  recent suffix with explicit omissions and head/tail excerpts. The summary
-  can omit older optional facts to fit its input budget. Mandatory facts,
-  including unresolved failures, are preserved. If they exceed the byte,
-  entry, or context limits, compaction fails without replacing history.
+  recent suffix with explicit omissions and head/tail excerpts. Human
+  instructions (`constraints`) are deduplicated by content and bounded when
+  historical tasks grow large while always keeping the active task. When a
+  checkpoint or summary input exceeds its byte or entry budget, older optional
+  records (artifacts, finished/unknown jobs, and decisions) are evicted first,
+  and unresolved failures (ordered by last occurrence, with interrupted unknown
+  retries compacted before confirmed failures) are compacted into a single
+  aggregate entry carrying counts plus the latest excerpt instead of being
+  silently dropped; older non-active constraints are evicted only as a fallback.
+  Every eviction or failure compaction records counts by class in the
+  checkpoint, appends a `checkpoint_eviction` entry to the session audit log,
+  and emits a notice. Mandatory facts (active task, pending calls, latest
+  verification evidence, running jobs, and unresolved failure coverage) are
+  preserved; if they still exceed the byte, entry, or context limits, compaction
+  fails without replacing history.
 - Context checkpoints: normal requests use one fixed 32 KiB cap per tool
   result and never prune by age. At the compaction boundary, the harness first
   tries replacing older successful tool outputs with a fixed placeholder, keeping

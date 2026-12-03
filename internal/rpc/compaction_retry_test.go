@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"minimalharness/internal/checkpoint"
 	"minimalharness/internal/llm"
 )
 
@@ -77,5 +79,65 @@ func TestCompactionRetriesThroughRPC(t *testing.T) {
 			}
 			d.quit(t)
 		})
+	}
+}
+
+func TestCheckpointEvictionEmitsRPCNoticeAndAudit(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "done"}})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, sseChunk(map[string]any{"content": "compact summary"}, "stop", map[string]any{"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15})+"data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	a.Cfg.Client.BaseURL = srv.URL
+	a.Cfg.Client.MaxTokens = 1000
+	a.Cfg.ContextLimit = 500000
+
+	// Seed history with > MaxBytes of unresolved failures so manual compact triggers failure aggregation/eviction.
+	task := llm.Message{Role: "user", Kind: "task", Content: "check failures"}
+	if err := a.Store.Append(task); err != nil {
+		t.Fatal(err)
+	}
+	a.History = append(a.History, task)
+	longBody := strings.Repeat("err\n", 1500)
+	for i := 0; i < 80; i++ {
+		id := fmt.Sprintf("c-%02d", i)
+		args := fmt.Sprintf(`{"command":"fail-%02d"}`, i)
+		obsText := "exit status 1\n" + longBody
+		obsExcerpt, err := checkpoint.Observe(obsText, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assistant := llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: args}}}}
+		toolMsg := llm.Message{
+			Role:        "tool",
+			ToolCallID:  id,
+			Content:     obsText,
+			ToolError:   true,
+			Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fmt.Sprintf("%064x", i+1), Command: fmt.Sprintf("fail-%02d", i), Failure: &obsExcerpt},
+		}
+		for _, m := range []llm.Message{assistant, toolMsg} {
+			if err := a.Store.Append(m); err != nil {
+				t.Fatal(err)
+			}
+			a.History = append(a.History, m)
+		}
+	}
+
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "compact", "type": "compact"})
+
+	notice := d.waitFor("notice", 5*time.Second)
+	if !strings.Contains(fmt.Sprint(notice["text"]), "failures=") || !strings.Contains(fmt.Sprint(notice["text"]), "evicted/compacted") {
+		t.Fatalf("unexpected eviction notice: %v", notice)
+	}
+	d.waitFor("compacted", 5*time.Second)
+	d.waitFor("response", 5*time.Second)
+	d.quit(t)
+
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil || !strings.Contains(string(auditBytes), `"kind":"checkpoint_eviction"`) {
+		t.Fatalf("expected checkpoint_eviction audit record, err=%v audit=%q", err, string(auditBytes))
 	}
 }

@@ -352,6 +352,12 @@ func TestMergeWithEvictionDropsInterruptedAndOldestFailuresWithStats(t *testing.
 	if stats.InterruptedFailures != 15 || stats.Failures == 0 || stats.Total() < 20 {
 		t.Fatalf("unexpected eviction stats: %+v", stats)
 	}
+	if s.Evictions == nil || *s.Evictions != stats {
+		t.Fatalf("checkpoint missing eviction counts: got=%+v want=%+v", s.Evictions, stats)
+	}
+	if len(s.Failures) == 0 || !s.Failures[0].Aggregate || s.Failures[0].InterruptedCount != 15 || s.Failures[0].ConfirmedCount != stats.Failures || s.Failures[0].Count != stats.InterruptedFailures+stats.Failures {
+		t.Fatalf("expected aggregate failure entry with counts, got %+v", s.Failures[0])
+	}
 	if s.ActiveTask == nil || *s.ActiveTask != task {
 		t.Fatalf("active task lost: %+v", s.ActiveTask)
 	}
@@ -449,5 +455,196 @@ func TestJobIdentityFieldsAndValidation(t *testing.T) {
 				t.Fatalf("expected validation error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func Test100DistinctUnresolvedFailuresPreserveOrAggregate(t *testing.T) {
+	t.Run("small excerpts preserve all 100 failures", func(t *testing.T) {
+		var failures []Failure
+		for i := 0; i < 100; i++ {
+			failures = append(failures, Failure{
+				Fingerprint: fmt.Sprintf("fp-%03d", i),
+				Source:      fmt.Sprintf("tool:%d", i),
+				Tool:        "bash",
+				Command:     fmt.Sprintf("cmd-%d", i),
+				Output:      observe(t, fmt.Sprintf("small failure %d", i), 64),
+			})
+		}
+		s, stats, err := MergeWithEvictionStats(State{}, Delta{Failures: failures})
+		if err != nil {
+			t.Fatalf("MergeWithEvictionStats failed: %v", err)
+		}
+		if stats.Total() != 0 || s.Evictions != nil {
+			t.Fatalf("unexpected eviction for 100 small failures: stats=%+v evictions=%+v", stats, s.Evictions)
+		}
+		if len(s.Failures) != 100 {
+			t.Fatalf("expected 100 distinct failures, got %d", len(s.Failures))
+		}
+	})
+
+	t.Run("100 full-size failures compact into aggregate entry", func(t *testing.T) {
+		var failures []Failure
+		for i := 0; i < 100; i++ {
+			body := fmt.Sprintf("FAIL-%03d %s TAIL-%03d", i, strings.Repeat("x", 5000), i)
+			failures = append(failures, Failure{
+				Fingerprint: fmt.Sprintf("fp-%03d", i),
+				Source:      fmt.Sprintf("tool:%d", i),
+				Tool:        "bash",
+				Command:     fmt.Sprintf("cmd-%d", i),
+				Output:      observe(t, body, 4096),
+			})
+		}
+		s, stats, err := MergeWithEvictionStats(State{}, Delta{Failures: failures})
+		if err != nil {
+			t.Fatalf("MergeWithEvictionStats failed: %v", err)
+		}
+		if stats.Failures == 0 || s.Evictions == nil || s.Evictions.Failures != stats.Failures {
+			t.Fatalf("expected failure compaction stats, got stats=%+v evictions=%+v", stats, s.Evictions)
+		}
+		if len(s.Failures) == 0 || !s.Failures[0].Aggregate {
+			t.Fatalf("expected aggregate failure entry at index 0, got %+v", s.Failures)
+		}
+		agg := s.Failures[0]
+		individual := len(s.Failures) - 1
+		if agg.ConfirmedCount != stats.Failures || agg.Count != stats.Failures || agg.ConfirmedCount+individual != 100 {
+			t.Fatalf("aggregate counts lost failures: agg=%+v individual=%d stats=%+v", agg, individual, stats)
+		}
+		if !strings.Contains(agg.Output.Head, fmt.Sprintf("FAIL-%03d", agg.ConfirmedCount-1)) {
+			t.Fatalf("aggregate excerpt is not latest compacted failure: head=%q", agg.Output.Head)
+		}
+		if _, err := Encode(s); err != nil {
+			t.Fatalf("compacted state exceeds bounds: %v", err)
+		}
+	})
+}
+
+func TestRecurringFailureKeptOverOlderNonRecurringFailure(t *testing.T) {
+	makeFailure := func(fp, tag string) Failure {
+		return Failure{
+			Fingerprint: fp,
+			Source:      "src:" + tag,
+			Tool:        "bash",
+			Command:     "cmd:" + fp,
+			Output:      observe(t, fmt.Sprintf("%s-%s", tag, strings.Repeat("y", 5000)), 4096),
+		}
+	}
+	s, _, err := MergeWithEvictionStats(State{}, Delta{
+		Failures: []Failure{
+			makeFailure("fp-recurring", "rec-1"),
+			makeFailure("fp-oneshot", "one-1"),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch []Failure
+	for i := 0; i < 80; i++ {
+		batch = append(batch, makeFailure(fmt.Sprintf("fp-other-%02d", i), fmt.Sprintf("other-%02d", i)))
+	}
+	batch = append(batch, makeFailure("fp-recurring", "rec-2"))
+	s, stats, err := MergeWithEvictionStats(s, Delta{Failures: batch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Failures == 0 || len(s.Failures) == 0 || !s.Failures[0].Aggregate {
+		t.Fatalf("expected compaction of oldest failures, got stats=%+v failures=%d", stats, len(s.Failures))
+	}
+	var foundRecurring, foundOneshot bool
+	for _, f := range s.Failures {
+		if f.Fingerprint == "fp-recurring" {
+			foundRecurring = true
+			if f.Count != 2 {
+				t.Fatalf("recurring failure count = %d, want 2", f.Count)
+			}
+		}
+		if f.Fingerprint == "fp-oneshot" {
+			foundOneshot = true
+		}
+	}
+	if !foundRecurring {
+		t.Fatal("recurring failure was evicted instead of kept by last-occurrence recency")
+	}
+	if foundOneshot {
+		t.Fatal("older non-recurring failure was kept while compaction ran")
+	}
+}
+
+func TestConstraintsDeduplicatedAndBounded(t *testing.T) {
+	first := Text{Source: "task:1", Content: "repeat me"}
+	other := Text{Source: "task:2", Content: "keep distinct"}
+	repeat := Text{Source: "task:3", Content: "repeat me"}
+	s, err := Merge(State{}, Delta{ActiveTask: &first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Merge(s, Delta{ActiveTask: &other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = Merge(s, Delta{ActiveTask: &repeat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Constraints) != 2 || s.Constraints[0] != other || s.Constraints[1] != repeat {
+		t.Fatalf("duplicate constraint was not deduplicated to latest occurrence: %+v", s.Constraints)
+	}
+	// Adding a duplicate constraint without replacing ActiveTask keeps ActiveTask valid.
+	dup := Text{Source: "task:4", Content: "repeat me"}
+	s2, err := Merge(s, Delta{Constraints: []Text{dup}})
+	if err != nil {
+		t.Fatalf("duplicate non-active constraint broke active invariant: %v", err)
+	}
+	if len(s2.Constraints) != 2 || *s2.ActiveTask != repeat {
+		t.Fatalf("active task changed unexpectedly: %+v", s2)
+	}
+
+	// Many distinct constraints in a long session are bounded while preserving ActiveTask.
+	var many []Text
+	for i := 0; i < MaxConstraintEntries+40; i++ {
+		many = append(many, Text{Source: fmt.Sprintf("task:%d", i), Content: fmt.Sprintf("instruction %d", i)})
+	}
+	latest := Text{Source: "task:latest", Content: "latest active instruction"}
+	bounded, stats, err := MergeWithEvictionStats(State{}, Delta{Constraints: many, ActiveTask: &latest})
+	if err != nil {
+		t.Fatalf("MergeWithEvictionStats failed on long constraints: %v", err)
+	}
+	if stats.Constraints == 0 || bounded.Evictions == nil || bounded.Evictions.Constraints != stats.Constraints {
+		t.Fatalf("expected constraint eviction stats, got stats=%+v evictions=%+v", stats, bounded.Evictions)
+	}
+	if len(bounded.Constraints) > MaxConstraintEntries {
+		t.Fatalf("constraints exceeded MaxConstraintEntries: %d", len(bounded.Constraints))
+	}
+	if bounded.ActiveTask == nil || *bounded.ActiveTask != latest {
+		t.Fatalf("active task lost when bounding constraints: %+v", bounded.ActiveTask)
+	}
+	if _, err := Encode(bounded); err != nil {
+		t.Fatalf("bounded state failed encode: %v", err)
+	}
+}
+
+func TestEncodeForSummaryStatsAggregatesWithoutDropping(t *testing.T) {
+	var failures []Failure
+	for i := 0; i < 40; i++ {
+		failures = append(failures, Failure{
+			Fingerprint: fmt.Sprintf("sum-fp-%02d", i),
+			Source:      fmt.Sprintf("tool:%d", i),
+			Tool:        "bash",
+			Output:      observe(t, fmt.Sprintf("SFAIL-%02d %s", i, strings.Repeat("z", 4000)), 4096),
+		})
+	}
+	s := State{Version: Version, Failures: failures}
+	b, stats, err := EncodeForSummaryStats(s, 32<<10)
+	if err != nil {
+		t.Fatalf("EncodeForSummaryStats failed: %v", err)
+	}
+	if stats.Failures == 0 || len(b) > 32<<10 {
+		t.Fatalf("expected summary compaction within 32KiB, got len=%d stats=%+v", len(b), stats)
+	}
+	decoded, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Failures) == 0 || !decoded.Failures[0].Aggregate {
+		t.Fatalf("expected aggregate failure in summary checkpoint, got %+v", decoded.Failures)
 	}
 }
