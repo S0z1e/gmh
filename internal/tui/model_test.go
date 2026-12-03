@@ -809,3 +809,28 @@ func TestModelRendersNoticeEvent(t *testing.T) {
 		t.Fatalf("TUI output missing notice event: %q", got)
 	}
 }
+
+func TestModelRendersCheckpointEvictionNotice(t *testing.T) {
+	var out syncBuffer
+	prog := tea.NewProgram(NewModel(""), tea.WithInput(strings.NewReader("")), tea.WithOutput(&out))
+	done := make(chan struct{})
+	go func() {
+		_, _ = prog.Run()
+		close(done)
+	}()
+	prog.Send(EventMsg{Event: agent.Event{
+		Kind: agent.EventNotice,
+		Text: "checkpoint exceeded limits; evicted/compacted oldest records (constraints=0 artifacts=2 jobs=0 decisions=0 interrupted_failures=1 failures=5)",
+	}})
+	time.Sleep(150 * time.Millisecond)
+	prog.Quit()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("program did not quit")
+	}
+	got := stripANSI(out.String())
+	if !strings.Contains(got, "checkpoint exceeded limits") || !strings.Contains(got, "failures=5") {
+		t.Fatalf("TUI output missing checkpoint eviction notice: %q", got)
+	}
+}

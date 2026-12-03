@@ -199,9 +199,26 @@ func (c *Config) checkpointSources(view []llm.Message) ([]llm.Message, error) {
 // a full snapshot, not a model proposal. The state before the latest task is
 // kept separately so rolling that task back cannot resurrect its instructions.
 func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, err error) {
+	var evicted, beforeEvicted checkpoint.EvictionStats
+	state, beforeTask, task, evicted, beforeEvicted, err = c.compactStateWithStats(history)
+	if err == nil {
+		err = c.reportCheckpointFoldEvictions(beforeTask, beforeEvicted, evicted)
+	}
+	return
+}
+
+func (c *Config) reportCheckpointFoldEvictions(beforeTask checkpoint.State, beforeEvicted, evicted checkpoint.EvictionStats) error {
+	if hasCheckpointFacts(beforeTask) {
+		if err := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); err != nil {
+			return err
+		}
+	}
+	return c.reportCheckpointEviction("checkpoint", evicted)
+}
+
+func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, evicted, beforeEvicted checkpoint.EvictionStats, err error) {
 	history = completionFactOrder(history)
 	state.Version, beforeTask.Version = checkpoint.Version, checkpoint.Version
-	var evicted checkpoint.EvictionStats
 	calls := make(map[string]compactCall)
 	epoch := "initial"
 	hasCheckpoint := false
@@ -235,7 +252,7 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 		source := fmt.Sprintf("%s:%s:%d:%s", speaker, epoch, i, factDigest(string(raw)))
 		var d checkpoint.Delta
 		if session.IsTurnStart(m) {
-			beforeTask = state
+			beforeTask = checkpoint.Clone(state)
 			copy := m
 			task = &copy
 			if strings.TrimSpace(m.Content) != "" {
@@ -319,9 +336,7 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 				}
 				// Fold completion order before the stop acknowledgement. A
 				// prior success must not resolve a later job's failure.
-				var stats checkpoint.EvictionStats
-				state, stats, err = checkpoint.MergeWithEvictionStats(state, outcome)
-				evicted.Add(stats)
+				state, err = checkpoint.MergeUnbounded(state, outcome)
 				if err != nil {
 					return
 				}
@@ -379,9 +394,7 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 				}
 			}
 		}
-		var stats checkpoint.EvictionStats
-		state, stats, err = checkpoint.MergeWithEvictionStats(state, d)
-		evicted.Add(stats)
+		state, err = checkpoint.MergeUnbounded(state, d)
 		if err != nil {
 			return
 		}
@@ -404,13 +417,70 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 			jobs = append(jobs, current)
 		}
 	}
-	var finalStats checkpoint.EvictionStats
-	state, finalStats, err = checkpoint.MergeWithEvictionStats(state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true})
-	evicted.Add(finalStats)
-	if evicted.Total() > 0 {
-		fmt.Fprintf(os.Stderr, "warning: checkpoint exceeded limits; evicted oldest records (%s)\n", evicted.String())
+	state, err = checkpoint.MergeUnbounded(state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true})
+	if err != nil {
+		return
 	}
+	if hasCheckpointFacts(beforeTask) {
+		beforeTask, beforeEvicted, err = checkpoint.FinalizeWithEvictionStats(beforeTask)
+		if err != nil {
+			return
+		}
+	}
+	state, evicted, err = checkpoint.FinalizeWithEvictionStats(state)
 	return
+}
+
+type checkpointEvictionAudit struct {
+	TS                  time.Time `json:"ts"`
+	Kind                string    `json:"kind"`
+	Scope               string    `json:"scope,omitempty"`
+	Total               int       `json:"total"`
+	Constraints         int       `json:"constraints"`
+	Artifacts           int       `json:"artifacts"`
+	Jobs                int       `json:"jobs"`
+	Decisions           int       `json:"decisions"`
+	InterruptedFailures int       `json:"interrupted_failures"`
+	Failures            int       `json:"failures"`
+}
+
+func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.EvictionStats) error {
+	if stats.Total() == 0 {
+		return nil
+	}
+	var sessionID string
+	var auditErr error
+	if c.Session != nil {
+		sessionID = c.Session.ID
+		auditErr = c.Session.Audit(checkpointEvictionAudit{
+			TS:                  time.Now(),
+			Kind:                "checkpoint_eviction",
+			Scope:               scope,
+			Total:               stats.Total(),
+			Constraints:         stats.Constraints,
+			Artifacts:           stats.Artifacts,
+			Jobs:                stats.Jobs,
+			Decisions:           stats.Decisions,
+			InterruptedFailures: stats.InterruptedFailures,
+			Failures:            stats.Failures,
+		})
+	}
+	msg := fmt.Sprintf("checkpoint exceeded limits; evicted/compacted oldest records (%s)", stats.String())
+	if scope != "" && scope != "checkpoint" {
+		msg = fmt.Sprintf("checkpoint exceeded %s limits; evicted/compacted oldest records (%s)", scope, stats.String())
+	}
+	if auditErr != nil {
+		msg = fmt.Sprintf("%s; failed to write eviction audit record: %v", msg, auditErr)
+	}
+	if c.OnEvent != nil {
+		c.emit(Event{Kind: EventNotice, SessionID: sessionID, Text: msg, Err: auditErr})
+	} else {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+	}
+	if auditErr != nil {
+		return fmt.Errorf("record checkpoint eviction audit: %w", auditErr)
+	}
+	return nil
 }
 
 func checkpointMessage(state checkpoint.State) (llm.Message, error) {

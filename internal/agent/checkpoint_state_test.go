@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -486,5 +489,451 @@ func TestInterruptedRetryKeepsExecutionFailureUntilSuccessfulRerun(t *testing.T)
 	}
 	if len(state.Failures) != 0 {
 		t.Fatalf("successful rerun left stale failures: %+v", state.Failures)
+	}
+}
+
+func TestCheckpointCompactionAggregates100FailuresAndAuditsEviction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("evict-audit-100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "resolve failures"}}
+	recurringArgs := `{"command":"cmd-recurring","cwd":"."}`
+	oneshotArgs := `{"command":"cmd-oneshot","cwd":"."}`
+	longBody := func(tag string) string {
+		return tag + "\n" + strings.Repeat("detail\n", 800) + "\nEND-" + tag
+	}
+	history = append(history, checkpointBatch("rec-1", recurringArgs, longBody("rec-1"), true)...)
+	history = append(history, checkpointBatch("one-1", oneshotArgs, longBody("one-1"), true)...)
+	// Recurring failure occurs again before it is compacted away (with < 40 newer
+	// failures after it, while > 50 total failures exist), so rec-1+rec-2 stay
+	// kept individually by last-occurrence recency while oneshot is compacted.
+	for i := 0; i < 40; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("call-%03d", i), args, longBody(fmt.Sprintf("fail-%03d", i)), true)...)
+	}
+	history = append(history, checkpointBatch("rec-2", recurringArgs, longBody("rec-2"), true)...)
+	for i := 40; i < 65; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("call-%03d", i), args, longBody(fmt.Sprintf("fail-%03d", i)), true)...)
+	}
+	history = append(history, checkpointBatch("rec-3", recurringArgs, longBody("rec-3"), true)...)
+	for i := 65; i < 98; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("call-%03d", i), args, longBody(fmt.Sprintf("fail-%03d", i)), true)...)
+	}
+	for _, m := range history {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "summary", llm.Usage{}, nil
+		},
+	}
+	out, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	state := preservedState(t, out)
+	if len(state.Failures) == 0 || !state.Failures[0].Aggregate {
+		t.Fatalf("expected aggregate failure entry, got %+v", state.Failures)
+	}
+	if state.Evictions == nil || state.Evictions.Failures == 0 {
+		t.Fatalf("expected checkpoint eviction counts, got %+v", state.Evictions)
+	}
+	agg := state.Failures[0]
+	if agg.ConfirmedCount != state.Evictions.Failures || agg.ConfirmedCount+(len(state.Failures)-1) != 100 {
+		t.Fatalf("expected 100 distinct failures accounted for, agg=%+v individual=%d evictions=%+v", agg, len(state.Failures)-1, state.Evictions)
+	}
+	recurringFP := factDigest(CanonicalToolKey("bash", recurringArgs))
+	oneshotFP := factDigest(CanonicalToolKey("bash", oneshotArgs))
+	var foundRecurring, foundOneshot bool
+	for _, f := range state.Failures {
+		if f.Fingerprint == recurringFP {
+			foundRecurring = true
+			if f.Count != 3 {
+				t.Fatalf("recurring failure count = %d, want 3", f.Count)
+			}
+		}
+		if f.Fingerprint == oneshotFP {
+			foundOneshot = true
+		}
+	}
+	if !foundRecurring || foundOneshot {
+		t.Fatalf("expected recurring kept and oneshot compacted: recurring=%t oneshot=%t", foundRecurring, foundOneshot)
+	}
+
+	auditData, err := os.ReadFile(store.AuditPath())
+	if err != nil {
+		t.Fatalf("read audit sidecar: %v", err)
+	}
+	var auditEntry checkpointEvictionAudit
+	foundAudit := false
+	for _, line := range strings.Split(strings.TrimSpace(string(auditData)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec checkpointEvictionAudit
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.Kind == "checkpoint_eviction" {
+			auditEntry = rec
+			foundAudit = true
+		}
+	}
+	if !foundAudit || auditEntry.Failures != state.Evictions.Failures || auditEntry.Total != state.Evictions.Total() || auditEntry.Scope != "checkpoint" {
+		t.Fatalf("missing/mismatched checkpoint_eviction audit record: found=%t entry=%+v evictions=%+v", foundAudit, auditEntry, state.Evictions)
+	}
+
+	sawNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, fmt.Sprintf("failures=%d", state.Evictions.Failures)) {
+			sawNotice = true
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice with eviction counts, got events=%+v", events)
+	}
+}
+
+func TestCompactTranscriptArtifactEvictionReportsStats(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("transcript-evict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Build a valid checkpoint just below checkpoint.MaxBytes so compactStateWithStats
+	// does not evict, and adding the pre-compaction transcript artifact triggers eviction.
+	outObs, err := checkpoint.Observe("ok", 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := checkpoint.State{
+		Version: checkpoint.Version,
+		ActiveTask: &checkpoint.Text{
+			Source:  "task:0",
+			Content: "seed",
+		},
+		Constraints: []checkpoint.Text{{
+			Source:  "task:0",
+			Content: "seed",
+		}},
+		Failures: []checkpoint.Failure{{
+			Fingerprint: strings.Repeat("a", 64),
+			Source:      "tool:0",
+			Tool:        "bash",
+			Output:      outObs,
+		}},
+	}
+	for i := 0; ; i++ {
+		next := seed
+		next.Artifacts = append(slices.Clone(seed.Artifacts), checkpoint.Artifact{
+			Kind:   "workspace_path",
+			Path:   fmt.Sprintf("dir/file-%04d-%s", i, strings.Repeat("p", 900)),
+			Source: fmt.Sprintf("src:%d", i),
+		})
+		b, encErr := checkpoint.Encode(next)
+		if encErr != nil {
+			break
+		}
+		seed = next
+		if checkpoint.MaxBytes-len(b) < 960 {
+			// Top up with a smaller artifact so the transcript artifact pushes over MaxBytes.
+			pad := checkpoint.MaxBytes - len(b) - 80
+			if pad > 16 {
+				padded := seed
+				padded.Artifacts = append(slices.Clone(seed.Artifacts), checkpoint.Artifact{
+					Kind:   "workspace_path",
+					Path:   fmt.Sprintf("dir/pad-%s", strings.Repeat("p", pad)),
+					Source: "src:pad",
+				})
+				if b2, err2 := checkpoint.Encode(padded); err2 == nil && len(b2) <= checkpoint.MaxBytes {
+					seed = padded
+				}
+			}
+			break
+		}
+	}
+	cpMsg, err := checkpointMessage(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(cpMsg); err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "summary", llm.Usage{}, nil
+		},
+	}
+	if _, _, err := cfg.Compact(context.Background(), []llm.Message{cpMsg}); err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	auditData, err := os.ReadFile(store.AuditPath())
+	if err != nil || !strings.Contains(string(auditData), `"kind":"checkpoint_eviction"`) {
+		t.Fatalf("expected checkpoint_eviction audit record on transcript artifact eviction, err=%v data=%q", err, string(auditData))
+	}
+	sawNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "artifacts=") {
+			sawNotice = true
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice on transcript artifact eviction, got %+v", events)
+	}
+}
+
+func TestSummarizeSummaryBudgetEvictionReportsStats(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("summary-evict")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	state := checkpoint.State{Version: checkpoint.Version}
+	for i := range 150 {
+		state.Artifacts = append(state.Artifacts, checkpoint.Artifact{
+			Kind:   "workspace_path",
+			Path:   fmt.Sprintf("artifact-%03d-%s", i, strings.Repeat("x", 920)),
+			Source: "tool:test",
+		})
+	}
+	facts, err := checkpointMessage(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, textSSE("summary"))
+	}))
+	defer srv.Close()
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		Client:       &llm.Client{BaseURL: srv.URL, Model: "mock", APIKey: "test", MaxTokens: 500},
+		OnEvent:      func(e Event) { events = append(events, e) },
+	}
+	if _, _, err := cfg.Summarize(context.Background(), []llm.Message{facts}, nil); err != nil {
+		t.Fatalf("Summarize failed: %v", err)
+	}
+	auditData, err := os.ReadFile(store.AuditPath())
+	if err != nil || !strings.Contains(string(auditData), `"scope":"summary"`) || !strings.Contains(string(auditData), `"kind":"checkpoint_eviction"`) {
+		t.Fatalf("expected summary-scope checkpoint_eviction audit record, err=%v data=%q", err, string(auditData))
+	}
+	sawNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "summary limits") {
+			sawNotice = true
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice for summary eviction, got %+v", events)
+	}
+}
+
+func TestEvictionAuditWriteFailureSurfacesNoticeAndFailsCompaction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("audit-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Make AuditPath unwritable by placing a directory there.
+	if err := os.MkdirAll(store.AuditPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var history []llm.Message
+	history = append(history, llm.Message{Role: "user", Kind: "task", Content: "check audit failure"})
+	longBody := strings.Repeat("detail\n", 800)
+	for i := 0; i < 70; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("call-%03d", i), args, longBody, true)...)
+	}
+	for _, m := range history {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			t.Fatal("compaction proceeded after eviction audit write failed")
+			return "", llm.Usage{}, nil
+		},
+	}
+	if _, _, err := cfg.Compact(context.Background(), history); err == nil || !strings.Contains(err.Error(), "audit") {
+		t.Fatalf("expected compaction to fail on unwritable audit path, got err=%v", err)
+	}
+	sawAuditNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && ev.Err != nil && strings.Contains(ev.Text, "failed to write eviction audit record") {
+			sawAuditNotice = true
+		}
+	}
+	if !sawAuditNotice {
+		t.Fatalf("expected EventNotice surfacing audit write failure, got events=%+v", events)
+	}
+}
+
+func TestCompactStateTemporaryOverflowResolvedLaterSucceeds(t *testing.T) {
+	// Seed a valid checkpoint near MaxBytes using mandatory Pending calls and one failure.
+	failObs, err := checkpoint.Observe("old failure\n"+strings.Repeat("a", 3000), 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldArgs := `{"command":"old-fail"}`
+	oldFP := factDigest(CanonicalToolKey("bash", oldArgs))
+	seed := checkpoint.State{
+		Version: checkpoint.Version,
+		Failures: []checkpoint.Failure{{
+			Fingerprint: oldFP,
+			Source:      "tool:0",
+			Tool:        "bash",
+			Command:     "old-fail",
+			Output:      failObs,
+		}},
+	}
+	for i := 0; ; i++ {
+		next := checkpoint.Clone(seed)
+		next.Pending = append(next.Pending, checkpoint.PendingCall{
+			ID:              fmt.Sprintf("pend-%04d-%s", i, strings.Repeat("p", 900)),
+			Tool:            "bash",
+			ArgumentsSHA256: strings.Repeat("a", 64),
+		})
+		b, encErr := checkpoint.Encode(next)
+		if encErr != nil {
+			break
+		}
+		seed = next
+		if checkpoint.MaxBytes-len(b) < 2000 {
+			break
+		}
+	}
+	seedBytes, err := checkpoint.Encode(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Now append a new failing command (which temporarily pushes the state over
+	// MaxBytes while both failures are present), followed by a successful rerun
+	// of old-fail (bringing the final unresolved set back under MaxBytes).
+	history := []llm.Message{
+		{Role: "user", Kind: "checkpoint", Content: string(seedBytes)},
+		{Role: "user", Kind: "task", Content: "fix old-fail"},
+	}
+	history = append(history, checkpointBatch("new-fail", `{"command":"new-fail"}`, "new failure\n"+strings.Repeat("b", 3500), true)...)
+	history = append(history, checkpointBatch("old-pass", oldArgs, "passed", false)...)
+
+	state, _, _, err := (&Config{}).compactState(history)
+	if err != nil {
+		t.Fatalf("compactState failed on temporary intermediate overflow resolved later in transcript: %v", err)
+	}
+	if len(state.Failures) != 1 || state.Failures[0].Command != "new-fail" {
+		t.Fatalf("expected only new-fail remaining unresolved, got %+v", state.Failures)
+	}
+}
+
+func TestRollbackBaselineEvictionAuditsAndEmitsNotice(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("rollback-evict-audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "first task"}}
+	longBody := strings.Repeat("detail\n", 800)
+	for i := 0; i < 100; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("fail-%03d", i), args, longBody, true)...)
+	}
+	// Latest task resolves all 100 failures, so current checkpoint has 0 evictions
+	// while rollback_baseline compacts the 100 failures from before the latest task.
+	history = append(history, llm.Message{Role: "user", Kind: "task", Content: "resolve all"})
+	for i := 0; i < 100; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("pass-%03d", i), args, "ok", false)...)
+	}
+	for _, m := range history {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "summary", llm.Usage{}, nil
+		},
+	}
+	out, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if state := preservedState(t, out); len(state.Failures) != 0 {
+		t.Fatalf("expected all failures resolved in current checkpoint, got %+v", state.Failures)
+	}
+	if out[0].Kind != "checkpoint" {
+		t.Fatalf("expected rollback baseline checkpoint at out[0], got %+v", out[0])
+	}
+	baseline, err := checkpoint.Decode([]byte(out[0].Content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.Evictions == nil || baseline.Evictions.Failures == 0 {
+		t.Fatalf("expected rollback baseline evictions, got %+v", baseline.Evictions)
+	}
+
+	auditData, err := os.ReadFile(store.AuditPath())
+	if err != nil {
+		t.Fatalf("read audit sidecar: %v", err)
+	}
+	var foundBaselineAudit bool
+	for _, line := range strings.Split(strings.TrimSpace(string(auditData)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec checkpointEvictionAudit
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.Kind == "checkpoint_eviction" && rec.Scope == "rollback_baseline" && rec.Failures == baseline.Evictions.Failures {
+			foundBaselineAudit = true
+		}
+	}
+	if !foundBaselineAudit {
+		t.Fatalf("missing rollback_baseline checkpoint_eviction audit record in %s", string(auditData))
+	}
+	sawNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "rollback_baseline") && strings.Contains(ev.Text, fmt.Sprintf("failures=%d", baseline.Evictions.Failures)) {
+			sawNotice = true
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice for rollback_baseline eviction, got events=%+v", events)
 	}
 }
