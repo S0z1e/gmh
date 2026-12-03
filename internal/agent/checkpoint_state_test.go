@@ -855,3 +855,85 @@ func TestCompactStateTemporaryOverflowResolvedLaterSucceeds(t *testing.T) {
 		t.Fatalf("expected only new-fail remaining unresolved, got %+v", state.Failures)
 	}
 }
+
+func TestRollbackBaselineEvictionAuditsAndEmitsNotice(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("rollback-evict-audit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	history := []llm.Message{{Role: "user", Kind: "task", Content: "first task"}}
+	longBody := strings.Repeat("detail\n", 800)
+	for i := 0; i < 100; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("fail-%03d", i), args, longBody, true)...)
+	}
+	// Latest task resolves all 100 failures, so current checkpoint has 0 evictions
+	// while rollback_baseline compacts the 100 failures from before the latest task.
+	history = append(history, llm.Message{Role: "user", Kind: "task", Content: "resolve all"})
+	for i := 0; i < 100; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("pass-%03d", i), args, "ok", false)...)
+	}
+	for _, m := range history {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			return "summary", llm.Usage{}, nil
+		},
+	}
+	out, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if state := preservedState(t, out); len(state.Failures) != 0 {
+		t.Fatalf("expected all failures resolved in current checkpoint, got %+v", state.Failures)
+	}
+	if out[0].Kind != "checkpoint" {
+		t.Fatalf("expected rollback baseline checkpoint at out[0], got %+v", out[0])
+	}
+	baseline, err := checkpoint.Decode([]byte(out[0].Content))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if baseline.Evictions == nil || baseline.Evictions.Failures == 0 {
+		t.Fatalf("expected rollback baseline evictions, got %+v", baseline.Evictions)
+	}
+
+	auditData, err := os.ReadFile(store.AuditPath())
+	if err != nil {
+		t.Fatalf("read audit sidecar: %v", err)
+	}
+	var foundBaselineAudit bool
+	for _, line := range strings.Split(strings.TrimSpace(string(auditData)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec checkpointEvictionAudit
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && rec.Kind == "checkpoint_eviction" && rec.Scope == "rollback_baseline" && rec.Failures == baseline.Evictions.Failures {
+			foundBaselineAudit = true
+		}
+	}
+	if !foundBaselineAudit {
+		t.Fatalf("missing rollback_baseline checkpoint_eviction audit record in %s", string(auditData))
+	}
+	sawNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && strings.Contains(ev.Text, "rollback_baseline") && strings.Contains(ev.Text, fmt.Sprintf("failures=%d", baseline.Evictions.Failures)) {
+			sawNotice = true
+		}
+	}
+	if !sawNotice {
+		t.Fatalf("expected EventNotice for rollback_baseline eviction, got events=%+v", events)
+	}
+}

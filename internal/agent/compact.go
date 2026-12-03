@@ -537,9 +537,14 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("load compaction sources: %w", err)
 	}
-	state, beforeTask, task, evicted, err := c.compactStateWithStats(sources)
+	state, beforeTask, task, evicted, beforeEvicted, err := c.compactStateWithStats(sources)
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("preserve compaction facts: %w", err)
+	}
+	if hasCheckpointFacts(beforeTask) {
+		if err := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); err != nil {
+			return nil, llm.Usage{}, err
+		}
 	}
 	archiveName := ""
 	if c.Session != nil {

@@ -672,7 +672,9 @@ func TestCompactedFailuresResolveOnSuccessfulRerun(t *testing.T) {
 	if stats.Failures == 0 || len(s.Failures) == 0 || !s.Failures[0].Aggregate {
 		t.Fatalf("expected compacted failures, got stats=%+v failures=%+v", stats, s.Failures)
 	}
-	// Resolve the member that supplied the aggregate excerpt (while other members remain).
+	// Resolve the member that supplied the aggregate excerpt (while other members remain),
+	// then resolve the newly promoted excerpt supplier too, verifying the aggregate
+	// continuously updates to the latest remaining unresolved member.
 	excerptFP := s.Failures[0].ExcerptFingerprint
 	if excerptFP == "" {
 		t.Fatal("expected ExcerptFingerprint on compacted aggregate")
@@ -685,25 +687,38 @@ func TestCompactedFailuresResolveOnSuccessfulRerun(t *testing.T) {
 		t.Fatalf("expected remaining aggregate entry, got %+v", excerptCleared.Failures)
 	}
 	agg := excerptCleared.Failures[0]
-	if agg.ExcerptFingerprint != "" || agg.Command != "" || strings.Contains(agg.Output.Head, "FAIL-") {
-		t.Fatalf("aggregate retained excerpt/command for resolved member %q: %+v", excerptFP, agg)
+	resolvedTag := strings.SplitN(s.Failures[0].Output.Head, " ", 2)[0]
+	if agg.ExcerptFingerprint == "" || agg.ExcerptFingerprint == excerptFP || agg.Command == s.Failures[0].Command || strings.Contains(agg.Output.Head, resolvedTag) {
+		t.Fatalf("aggregate did not rotate excerpt supplier away from %q (%s): %+v", excerptFP, resolvedTag, agg)
 	}
-	if agg.ConfirmedCount != s.Failures[0].ConfirmedCount-1 {
-		t.Fatalf("confirmed count = %d, want %d", agg.ConfirmedCount, s.Failures[0].ConfirmedCount-1)
+	if agg.ConfirmedCount != s.Failures[0].ConfirmedCount-1 || agg.Command == "" || !strings.Contains(agg.Output.Head, "FAIL-") {
+		t.Fatalf("aggregate missing updated latest unresolved member excerpt: got=%+v", agg)
 	}
-	// Resolve half of the remaining compacted failures first.
+	// Resolve the newly promoted excerpt supplier as well.
+	secondFP := agg.ExcerptFingerprint
+	secondCleared, _, err := MergeWithEvictionStats(excerptCleared, Delta{ResolvedFailures: []string{secondFP}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agg2 := secondCleared.Failures[0]
+	if agg2.ExcerptFingerprint == "" || agg2.ExcerptFingerprint == secondFP || agg2.ExcerptFingerprint == excerptFP || agg2.Command == agg.Command {
+		t.Fatalf("aggregate kept stale supplier after second resolution: %+v", agg2)
+	}
+	if agg2.ConfirmedCount != agg.ConfirmedCount-1 || !strings.Contains(agg2.Output.Head, "FAIL-") {
+		t.Fatalf("aggregate missing second updated excerpt/count: %+v", agg2)
+	}
+	// Resolve every remaining fingerprint (both compacted and individual).
 	var remaining []string
 	for _, fp := range allFPs {
-		if fp != excerptFP {
+		if fp != excerptFP && fp != secondFP {
 			remaining = append(remaining, fp)
 		}
 	}
 	half := len(remaining) / 2
-	partial, _, err := MergeWithEvictionStats(excerptCleared, Delta{ResolvedFailures: remaining[:half]})
+	partial, _, err := MergeWithEvictionStats(secondCleared, Delta{ResolvedFailures: remaining[:half]})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Resolve every remaining fingerprint (both compacted and individual).
 	resolved, _, err := MergeWithEvictionStats(partial, Delta{ResolvedFailures: remaining[half:]})
 	if err != nil {
 		t.Fatal(err)

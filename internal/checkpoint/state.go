@@ -25,6 +25,7 @@ const (
 	MaxTextBytes                = 64 << 10
 	MaxConstraintBytes          = 64 << 10
 	MaxConstraintEntries        = 128
+	MaxMemberPreviewBytes       = 256
 	AggregateFailureFingerprint = "checkpoint:aggregated_unresolved_failures"
 )
 
@@ -71,6 +72,10 @@ type FailureMember struct {
 	Fingerprint string `json:"fingerprint"`
 	Interrupted bool   `json:"interrupted,omitempty"`
 	Count       int    `json:"count,omitempty"`
+	Seq         int64  `json:"seq,omitempty"`
+	Tool        string `json:"tool,omitempty"`
+	Command     string `json:"command,omitempty"`
+	Preview     string `json:"preview,omitempty"`
 }
 
 func (m FailureMember) occurrences() int {
@@ -486,6 +491,9 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 	if compactOneFailure(s, stats) {
 		return true
 	}
+	if stripOldestMemberPreview(s) {
+		return true
+	}
 	if evictConstraints && evictOneOldestConstraint(s, stats) {
 		return true
 	}
@@ -545,6 +553,10 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 		Fingerprint: victim.Fingerprint,
 		Interrupted: victim.Interrupted,
 		Count:       victim.Count,
+		Seq:         victim.Seq,
+		Tool:        victim.Tool,
+		Command:     victim.Command,
+		Preview:     compactExcerptPreview(victim.Output, MaxMemberPreviewBytes),
 	})
 	if victim.Interrupted {
 		agg.InterruptedCount++
@@ -563,6 +575,62 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	}
 	s.Failures = rest
 	return true
+}
+
+func stripOldestMemberPreview(s *State) bool {
+	for i := range s.Failures {
+		if !s.Failures[i].Aggregate {
+			continue
+		}
+		for j := range s.Failures[i].Members {
+			m := &s.Failures[i].Members[j]
+			if m.Preview != "" || m.Command != "" || m.Tool != "" {
+				s.Failures[i].Members = slices.Clone(s.Failures[i].Members)
+				s.Failures[i].Members[j].Preview = ""
+				s.Failures[i].Members[j].Command = ""
+				s.Failures[i].Members[j].Tool = ""
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func compactExcerptPreview(ex Excerpt, limit int) string {
+	if limit < 8 || (ex.Head == "" && ex.Tail == "") {
+		return ""
+	}
+	trimPrefix := func(s string, n int) string {
+		if len(s) <= n {
+			return s
+		}
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		return s[:n]
+	}
+	trimSuffix := func(s string, n int) string {
+		if len(s) <= n {
+			return s
+		}
+		start := len(s) - n
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		return s[start:]
+	}
+	if ex.Tail == "" {
+		return trimPrefix(ex.Head, limit)
+	}
+	const sep = "\n...\n"
+	if len(ex.Head)+len(sep)+len(ex.Tail) <= limit {
+		return ex.Head + sep + ex.Tail
+	}
+	avail := limit - len(sep)
+	if avail < 2 {
+		return trimPrefix(ex.Head, limit)
+	}
+	return trimPrefix(ex.Head, avail/2) + sep + trimSuffix(ex.Tail, avail-avail/2)
 }
 
 func constraintsBytes(constraints []Text) int {
@@ -796,18 +864,34 @@ func upsertFailures(old, added []Failure) []Failure {
 }
 
 func refreshAggregateExcerpt(agg *Failure) {
-	agg.ExcerptFingerprint = ""
-	agg.Seq = 0
-	agg.Source = "checkpoint:aggregate"
-	agg.Tool = "aggregated"
-	agg.Command = ""
-	agg.Cwd = ""
-	msg := fmt.Sprintf("latest compacted failure excerpt was resolved; %d unresolved compacted failures remain (%d confirmed, %d interrupted)",
-		agg.Count, agg.ConfirmedCount, agg.InterruptedCount)
-	if n := len(agg.Members); n > 0 {
-		msg += fmt.Sprintf("; latest remaining fingerprint %s", agg.Members[n-1].Fingerprint)
+	if len(agg.Members) == 0 {
+		return
 	}
-	if ex, err := Observe(msg, MaxTextBytes); err == nil {
+	latest := agg.Members[len(agg.Members)-1]
+	for _, m := range agg.Members {
+		if m.Seq >= latest.Seq {
+			latest = m
+		}
+	}
+	agg.ExcerptFingerprint = latest.Fingerprint
+	agg.Seq = latest.Seq
+	if latest.Tool != "" {
+		agg.Tool = latest.Tool
+	} else {
+		agg.Tool = "unknown"
+	}
+	agg.Command = latest.Command
+	agg.Cwd = ""
+	agg.Source = "checkpoint:aggregate:" + latest.Fingerprint
+	body := latest.Preview
+	if body == "" {
+		if agg.Command != "" {
+			body = fmt.Sprintf("unresolved failure %s (%s)", agg.Command, latest.Fingerprint)
+		} else {
+			body = fmt.Sprintf("unresolved failure %s (%s)", agg.Tool, latest.Fingerprint)
+		}
+	}
+	if ex, err := Observe(body, MaxTextBytes); err == nil {
 		agg.Output = ex
 	}
 }
@@ -1125,10 +1209,10 @@ func (s State) validate() error {
 			}
 			var memberConfirmed, memberInterrupted, memberOccurrences int
 			for _, m := range f.Members {
-				if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 {
+				if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 || m.Seq < 0 {
 					return fmt.Errorf("invalid checkpoint aggregate member")
 				}
-				if err := text(m.Fingerprint); err != nil {
+				if err := text(m.Fingerprint, m.Tool, m.Command, m.Preview); err != nil {
 					return err
 				}
 				if err := unique("failure", m.Fingerprint); err != nil {

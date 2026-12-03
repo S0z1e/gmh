@@ -199,9 +199,15 @@ func (c *Config) checkpointSources(view []llm.Message) ([]llm.Message, error) {
 // a full snapshot, not a model proposal. The state before the latest task is
 // kept separately so rolling that task back cannot resurrect its instructions.
 func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, err error) {
-	var evicted checkpoint.EvictionStats
-	state, beforeTask, task, evicted, err = c.compactStateWithStats(history)
+	var evicted, beforeEvicted checkpoint.EvictionStats
+	state, beforeTask, task, evicted, beforeEvicted, err = c.compactStateWithStats(history)
 	if err == nil {
+		if hasCheckpointFacts(beforeTask) {
+			if auditErr := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); auditErr != nil {
+				err = auditErr
+				return
+			}
+		}
 		if auditErr := c.reportCheckpointEviction("checkpoint", evicted); auditErr != nil {
 			err = auditErr
 		}
@@ -209,7 +215,7 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 	return
 }
 
-func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, evicted checkpoint.EvictionStats, err error) {
+func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, evicted, beforeEvicted checkpoint.EvictionStats, err error) {
 	history = completionFactOrder(history)
 	state.Version, beforeTask.Version = checkpoint.Version, checkpoint.Version
 	calls := make(map[string]compactCall)
@@ -415,7 +421,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 		return
 	}
 	if hasCheckpointFacts(beforeTask) {
-		beforeTask, _, err = checkpoint.FinalizeWithEvictionStats(beforeTask)
+		beforeTask, beforeEvicted, err = checkpoint.FinalizeWithEvictionStats(beforeTask)
 		if err != nil {
 			return
 		}
