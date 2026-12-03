@@ -2075,3 +2075,886 @@ func TestQuarantineWithCommittedMarkerAnd16kPendingMarkersRemainsIdempotent(t *t
 		t.Fatalf("committed marker cleared during quarantine was hidden by 16k audit record: %v", err)
 	}
 }
+
+func TestOldUnchainedJournalGainsChainProtectionOnAppend(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("legacy-chain", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	familyDir := filepath.Dir(path)
+	s.Close()
+
+	if err := os.MkdirAll(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacyLines := []UsageAttempt{
+		{Version: 1},
+		usageAttempt("OLDONE", 10),
+		usageAttempt("OLDTWO", 20),
+	}
+	var legacyData []byte
+	for _, rec := range legacyLines {
+		rec.Version = 1
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyData = append(legacyData, append(b, '\n')...)
+	}
+	if err := os.WriteFile(path, legacyData, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err = Open("legacy-chain", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"NEWONE", "NEWTWO", "NEWTHREE"} {
+		if err := s.RecordUsage(usageAttempt(id, 5)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	totals, err := s.UsageTotals()
+	if err != nil || totals.Attempts != 5 || totals.Usage.TotalTokens != 45 {
+		t.Fatalf("totals=%+v err=%v", totals, err)
+	}
+	recovery, err := s.UsageRecovery()
+	if err != nil || recovery.ChainSequences != 3 {
+		t.Fatalf("expected 3 chained sequences after appending to unchained journal: %+v %v", recovery, err)
+	}
+	s.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if len(lines) != 6 {
+		t.Fatalf("lines=%d", len(lines))
+	}
+	for i, line := range lines {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(line), &raw); err != nil {
+			t.Fatal(err)
+		}
+		_, hasChain := raw["chain"]
+		if i < 3 && hasChain {
+			t.Fatalf("legacy prefix line %d unexpectedly gained chain", i)
+		}
+		if i >= 3 && !hasChain {
+			t.Fatalf("appended line %d was not sealed", i)
+		}
+	}
+
+	// Deleting a middle chained record in the appended suffix must be detected.
+	middleDeleted := strings.Join([]string{lines[0], lines[1], lines[2], lines[3], lines[5]}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(middleDeleted), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("legacy-chain", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("deleted middle chained record was not rejected: %v", err)
+	}
+
+	// Truncating the last chained record must also be detected.
+	tailTruncated := strings.Join(lines[:5], "\n") + "\n"
+	if err := os.WriteFile(path, []byte(tailTruncated), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("legacy-chain", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("truncated tail record on upgraded journal was not rejected: %v", err)
+	}
+}
+
+func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
+	t.Run("truncate_last_record_and_repair", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-trunc", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"FIRSTID", "SECONDID"} {
+			if err := s.RecordUsage(usageAttempt(id, 15)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if err := os.WriteFile(path, []byte(strings.Join(lines[:2], "\n")+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		inspectReport, _, err := InspectUsageRecovery("tail-trunc", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !inspectReport.RecoveryGap || len(inspectReport.Artifacts) != 1 || inspectReport.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("InspectUsageRecovery missed truncated tail: %+v", inspectReport)
+		}
+		if reopened, err := Open("tail-trunc", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("tail truncation was accepted on reopen: %v", err)
+		}
+
+		repairStore, err := Open("tail-trunc", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.RecoveryGap || report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 0 || !report.CarryForward.LowerBound {
+			t.Fatalf("unexpected quarantine carry-forward: %+v", report)
+		}
+		if err := repairStore.RecordUsage(usageAttempt("THIRDID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		repairStore.Close()
+
+		reopened, err := Open("tail-trunc", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		totals, err := reopened.UsageTotals()
+		if err != nil || totals.Usage.TotalTokens != 10 || !totals.LowerBound {
+			t.Fatalf("reopened totals=%+v err=%v", totals, err)
+		}
+	})
+
+	t.Run("truncate_single_record_to_header", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-single", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if err := os.WriteFile(path, []byte(lines[0]+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if reopened, err := Open("tail-single", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("header-only truncation was accepted on reopen: %v", err)
+		}
+	})
+
+	t.Run("replace_tail_with_forged_same_length_chain", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-forge", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"FIRSTID", "SECONDID"} {
+			if err := s.RecordUsage(usageAttempt(id, 20)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		prevDigest := hashUsageRecord([]byte(lines[1] + "\n"))
+		forgedAttempt, err := json.Marshal(usageAttempt("FORGEDID", 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		forgedSealed, _, err := sealUsageRecord(forgedAttempt, 2, prevDigest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaced := strings.Join([]string{lines[0], lines[1], string(forgedSealed)}, "\n") + "\n"
+		if err := os.WriteFile(path, []byte(replaced), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if reopened, err := Open("tail-forge", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("forged tail replacement was accepted on reopen: %v", err)
+		}
+	})
+
+	t.Run("cold_truncate_to_zero", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-zero", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		report, _, err := InspectUsageRecovery("tail-zero", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("InspectUsageRecovery missed zero truncation: %+v", report)
+		}
+		if reopened, err := Open("tail-zero", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("zero-byte truncation was accepted on reopen: %v", err)
+		}
+	})
+
+	t.Run("cold_truncate_to_zero_with_unrelated_not_dispatched_marker", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-zero-nd", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BeginUsageAttempt("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		report, _, err := InspectUsageRecovery("tail-zero-nd", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("InspectUsageRecovery missed zero truncation with not-dispatched marker: %+v", report)
+		}
+		if reopened, err := Open("tail-zero-nd", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("zero-byte truncation with not-dispatched marker was accepted on reopen: %v", err)
+		}
+		repairStore, err := Open("tail-zero-nd", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		recReport, err := repairStore.ReconcileUsage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !recReport.RecoveryGap || len(recReport.Artifacts) != 1 || recReport.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("ReconcileUsage missed zero truncation: %+v", recReport)
+		}
+	})
+
+	t.Run("cold_delete_journal_with_unrelated_pending_marker_and_repair", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BeginUsageAttempt("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		tipPath := s.usageChainPathLocked()
+		s.Close()
+
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		report, _, err := InspectUsageRecovery("tail-del", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "missing_journal" || report.Artifacts[0].Path != tipPath {
+			t.Fatalf("InspectUsageRecovery missed deleted journal: %+v", report)
+		}
+		reopened, err := Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Normal writes and pre-dispatch marker creation must remain blocked while usage.jsonl is missing
+		// so neither usage.jsonl is recreated nor usage-chain.json can be overwritten.
+		if err := reopened.BeginUsageAttempt("PREOPENED"); err == nil {
+			reopened.Close()
+			t.Fatal("BeginUsageAttempt recreated missing usage journal before repair")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			reopened.Close()
+			t.Fatalf("blocked BeginUsageAttempt created %s: %v", path, err)
+		}
+		reopened.Close()
+
+		reopened, err = Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reopened.RecordUsage(usageAttempt("UNREPAIRED", 5)); err == nil {
+			reopened.Close()
+			t.Fatal("RecordUsage recreated missing usage journal before repair")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			reopened.Close()
+			t.Fatalf("blocked write created %s: %v", path, err)
+		}
+		reopened.Close()
+
+		reopened, err = Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Reconciling the unrelated not-dispatched marker must NOT clear RecoveryGap while usage.jsonl is missing.
+		recReport, err := reopened.ReconcileUsage()
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if !recReport.RecoveryGap || len(recReport.Artifacts) != 1 || recReport.Artifacts[0].Kind != "missing_journal" {
+			reopened.Close()
+			t.Fatalf("ReconcileUsage cleared missing_journal gap: %+v", recReport)
+		}
+		totals, err := reopened.UsageTotals()
+		if err != nil || !totals.RecoveryGap || totals.TokenCountsComplete() {
+			reopened.Close()
+			t.Fatalf("reopen after cold deletion lost recovery gap: %+v %v", totals, err)
+		}
+		// Quarantining the missing-journal sidecar installs a lower-bound replacement and converges.
+		qReport, err := reopened.RepairUsage(UsageRepairQuarantine, tipPath)
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if qReport.RecoveryGap || qReport.CarryForward == nil || !qReport.CarryForward.LowerBound {
+			reopened.Close()
+			t.Fatalf("missing-journal repair did not clear gap with lower bound: %+v", qReport)
+		}
+		// Retrying the same quarantine path is idempotent and stays clean.
+		retryReport, err := reopened.RepairUsage(UsageRepairQuarantine, tipPath)
+		if err != nil {
+			reopened.Close()
+			t.Fatal(err)
+		}
+		if retryReport.RecoveryGap || len(retryReport.Quarantined) != 0 {
+			reopened.Close()
+			t.Fatalf("missing-journal repair retry did not converge: %+v", retryReport)
+		}
+		reopened.Close()
+
+		reopened2, err := Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened2.Close()
+		totals2, err := reopened2.UsageTotals()
+		if err != nil || totals2.RecoveryGap || !totals2.LowerBound || totals2.TokenCountsComplete() {
+			t.Fatalf("post-repair reopen state mismatch: %+v %v", totals2, err)
+		}
+	})
+}
+
+func TestUsageHeaderTamperingIsDetected(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("header-tamper", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	tamperedHeader, err := json.Marshal(UsageAttempt{
+		Version:       1,
+		LegacyHistory: true,
+		CarryForward: &UsageCarryForward{
+			QuarantinedFile: "forged.jsonl",
+			Usage:           llm.Usage{PromptTokens: 99, TotalTokens: 99},
+			Attempts:        1,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines[0] = string(tamperedHeader)
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, _, err := InspectUsageRecovery("header-tamper", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+		t.Fatalf("InspectUsageRecovery missed header tampering: %+v", report)
+	}
+	if reopened, err := Open("header-tamper", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("tampered header was accepted on reopen: %v", err)
+	}
+
+	// Even with an unrelated pending marker present, a nonempty damaged journal
+	// (such as a header checksum mismatch) must still fail reopen with ErrUsageDamaged.
+	unrelatedMarker := filepath.Join(filepath.Dir(path), usagePendingPrefix+"UNRELATED")
+	if err := os.WriteFile(unrelatedMarker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("header-tamper", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("tampered header with pending marker was accepted on reopen: %v", err)
+	}
+	_ = os.Remove(unrelatedMarker)
+
+	// Quarantine must exclude the mismatched 99-token header from carry-forward.
+	repairStore, err := Open("header-tamper", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included unverified mismatched header data: %+v", qReport.CarryForward)
+	}
+}
+
+func TestQuarantineExcludesChecksumMismatchingChainRecords(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("forged-cf", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"FIRSTID", "SECONDID"} {
+		if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	forged1Raw, err := json.Marshal(usageAttempt("FORGED1", 500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged1, digest1, err := sealUsageRecord(forged1Raw, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged2Raw, err := json.Marshal(usageAttempt("FORGED2", 600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged2, _, err := sealUsageRecord(forged2Raw, 2, digest1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replaced := strings.Join([]string{lines[0], string(forged1), string(forged2)}, "\n") + "\n"
+	if err := os.WriteFile(path, []byte(replaced), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	repairStore, err := Open("forged-cf", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included forged chain records: %+v", qReport.CarryForward)
+	}
+}
+
+func TestQuarantineExcludesShorterUnverifiedReplacementAndPendingResolution(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("shorter-repl", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"FIRSTID", "SECONDID"} {
+		if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.BeginUsageAttempt("UNVERIFIEDID"); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	// Replace usage.jsonl with a shorter valid chain (sequence 1 only) carrying
+	// 500 tokens and the pending attempt ID, ending before tip sequence 2.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	foreignRaw, err := json.Marshal(usageAttempt("UNVERIFIEDID", 500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSealed, _, err := sealUsageRecord(foreignRaw, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join([]string{lines[0], string(foreignSealed)}, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	repairStore, err := Open("shorter-repl", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included unverified shorter replacement tokens: %+v", qReport.CarryForward)
+	}
+	if !qReport.RecoveryGap || qReport.States["UNVERIFIEDID"] != usageStateUnknown {
+		t.Fatalf("unverified shorter replacement falsely resolved pending marker: %+v", qReport)
+	}
+}
+
+func TestQuarantineOversizedRecordAppliesTipVerification(t *testing.T) {
+	t.Run("unverified_shorter_prefix_before_oversized_line_excluded", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("oversized-unverified", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"FIRSTID", "SECONDID"} {
+			if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.BeginUsageAttempt("UNVERIFIEDID"); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		foreignRaw, err := json.Marshal(usageAttempt("UNVERIFIEDID", 500))
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignSealed, _, err := sealUsageRecord(foreignRaw, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oversized := strings.Repeat("x", (64<<10)+100) + "\n"
+		content := strings.Join([]string{lines[0], string(foreignSealed)}, "\n") + "\n" + oversized
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		repairStore, err := Open("oversized-unverified", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+			t.Fatalf("carry-forward included unverified prefix before oversized line: %+v", qReport.CarryForward)
+		}
+		if !qReport.RecoveryGap || qReport.States["UNVERIFIEDID"] != usageStateUnknown {
+			t.Fatalf("unverified prefix before oversized line falsely resolved pending marker: %+v", qReport)
+		}
+	})
+
+	t.Run("verified_prefix_before_oversized_line_preserved", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("oversized-verified", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(strings.Repeat("x", (64<<10)+100) + "\n"); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		repairStore, err := Open("oversized-verified", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 10 || !qReport.CarryForward.LowerBound {
+			t.Fatalf("verified prefix before oversized line was lost: %+v", qReport.CarryForward)
+		}
+	})
+}
+
+func TestUsageChainTipRecoversAfterInterruptedSidecarUpdate(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("tip-advance", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	tipPath := filepath.Join(filepath.Dir(path), usageChainStateFile)
+	tip1, err := os.ReadFile(tipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("SECONDID", 20)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// Rewind sidecar to sequence 1 to simulate a crash right after syncing
+	// record 2 to usage.jsonl and before updating usage-chain.json.
+	if err := os.WriteFile(tipPath, tip1, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open("tip-advance", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatalf("interrupted sidecar update caused reopen failure: %v", err)
+	}
+	totals, err := reopened.UsageTotals()
+	if err != nil || totals.Attempts != 2 || totals.Usage.TotalTokens != 30 {
+		t.Fatalf("totals=%+v err=%v", totals, err)
+	}
+	reopened.Close()
+
+	// Sidecar should now have caught up to sequence 2, so truncating record 2 is detected.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if err := os.WriteFile(path, []byte(strings.Join(lines[:2], "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("tip-advance", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("truncation after sidecar catch-up was not detected: %v", err)
+	}
+
+	// Corrupting usage-chain.json itself triggers ErrUsageDamaged and is repairable.
+	if err := os.WriteFile(tipPath, []byte(`{"version":99}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("tip-advance", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("corrupt usage-chain.json was accepted: %v", err)
+	}
+	repairStore, err := Open("tip-advance", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	report, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 30 {
+		t.Fatalf("unexpected repair report after corrupt sidecar: %+v", report)
+	}
+}
+
+func TestMidHeaderTruncationReportedAsDamagedJournal(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("mid-header", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	if err := os.WriteFile(path, []byte(`{"ve`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, _, err := InspectUsageRecovery("mid-header", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+		t.Fatalf("mid-header truncation was not reported as damaged_journal: %+v", report)
+	}
+	if reopened, err := Open("mid-header", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("mid-header truncation was accepted on reopen: %v", err)
+	}
+}
+
+func TestFailedTipCatchUpRetainsCommittedPendingMarker(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("tip-catchup-marker", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	familyDir := filepath.Dir(path)
+	tipPath := filepath.Join(familyDir, usageChainStateFile)
+	tip1, err := os.ReadFile(tipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("SECONDID", 20)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// Simulate crash after syncing sequence 2 to usage.jsonl and before clearing
+	// its pending marker or advancing usage-chain.json.
+	marker := filepath.Join(familyDir, usagePendingPrefix+"SECONDID")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tipPath, tip1, 0600); err != nil {
+		t.Fatal(err)
+	}
+	tipErr := errors.New("injected tip write failure")
+	usageChainTipWriteFault = func() error { return tipErr }
+	t.Cleanup(func() { usageChainTipWriteFault = nil })
+
+	if reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root}); !errors.Is(err, tipErr) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("expected injected tip write failure, got: %v", err)
+	}
+	usageChainTipWriteFault = nil
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("committed marker was deleted despite failed tip catch-up: %v", err)
+	}
+
+	// If sequence 2 is now truncated, the surviving pending marker keeps RecoveryGap=true.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if err := os.WriteFile(path, []byte(strings.Join(lines[:2], "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	totals, err := reopened.UsageTotals()
+	if err != nil || !totals.RecoveryGap || totals.TokenCountsComplete() {
+		t.Fatalf("lost recovery gap after failed catch-up and sequence 2 truncation: %+v %v", totals, err)
+	}
+}

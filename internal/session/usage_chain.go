@@ -1,21 +1,53 @@
 package session
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
+	"testing"
 )
+
+const usageChainStateFile = "usage-chain.json"
+
+var errInvalidUsageChainState = errors.New("invalid usage chain state")
+
+// usageChainTipWriteFault, when set by tests, fails writeUsageChainTipInRoot
+// before persisting usage-chain.json. Production leaves it nil.
+var usageChainTipWriteFault func() error
 
 // usageChain is continuity evidence for one journal record. A deleted middle
 // record breaks the chain even when every remaining line is valid JSON.
 // The record bytes are wrapped, not remarshaled, so the checksum is the hash
 // of the exact attempt that was appended.
+//
+// Line 0 (the journal header) is written unsealed without a chain envelope so
+// headers created at initialization or quarantine carry-forward and old
+// unchained prefixes can precede sequence 1 (which always has Previous == "").
+// Header tampering and tail truncation are instead detected via usage-chain.json
+// in the session output directory, which records header_digest alongside the
+// latest sealed sequence and digest.
 type usageChain struct {
 	Version  int    `json:"version"`
 	Sequence int64  `json:"sequence"`
 	Previous string `json:"previous"`
 	Record   string `json:"record"`
+}
+
+// usageChainTip persists the latest sealed chain position and header digest for
+// usage.jsonl inside the same output family directory. It detects external tail
+// truncation, chain replacement, and header modification on usage.jsonl alone,
+// but uses unkeyed SHA-256 in the local session directory and cannot resist an
+// adversary with write access who also rewrites or deletes usage-chain.json.
+type usageChainTip struct {
+	Version      int    `json:"version"`
+	Sequence     int64  `json:"sequence"`
+	Digest       string `json:"digest,omitempty"`
+	HeaderDigest string `json:"header_digest,omitempty"`
 }
 
 type sealedUsageRecord struct {
@@ -26,6 +58,118 @@ type sealedUsageRecord struct {
 func hashUsageRecord(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t usageChainTip) validate() error {
+	if t.Version != 1 || t.Sequence < 0 {
+		return fmt.Errorf("%w: invalid version or sequence", errInvalidUsageChainState)
+	}
+	if (t.Sequence == 0) != (t.Digest == "") {
+		return fmt.Errorf("%w: inconsistent sequence and digest", errInvalidUsageChainState)
+	}
+	if t.Digest != "" && !isHexSHA256(t.Digest) {
+		return fmt.Errorf("%w: malformed digest", errInvalidUsageChainState)
+	}
+	if t.HeaderDigest != "" && !isHexSHA256(t.HeaderDigest) {
+		return fmt.Errorf("%w: malformed header digest", errInvalidUsageChainState)
+	}
+	return nil
+}
+
+func readUsageChainTipInRoot(familyRoot *os.Root) (*usageChainTip, bool, error) {
+	info, err := checkRootRegularOrMissing(familyRoot, usageChainStateFile, "usage chain state")
+	if err != nil || info == nil {
+		return nil, false, err
+	}
+	f, err := familyRoot.OpenFile(usageChainStateFile, os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return nil, true, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 4096+1))
+	stat, statErr := f.Stat()
+	linkErr := checkTranscriptLinks(f)
+	closeErr := f.Close()
+	if readErr != nil || statErr != nil || linkErr != nil || closeErr != nil {
+		return nil, true, errors.Join(readErr, statErr, linkErr, closeErr)
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, true, fmt.Errorf("usage chain state %s is not a regular file", usageChainStateFile)
+	}
+	if len(data) > 4096 {
+		return nil, true, fmt.Errorf("%w: exceeds size limit", errInvalidUsageChainState)
+	}
+	var tip usageChainTip
+	if err := json.Unmarshal(data, &tip); err != nil {
+		return nil, true, fmt.Errorf("%w: %v", errInvalidUsageChainState, err)
+	}
+	if err := tip.validate(); err != nil {
+		return nil, true, err
+	}
+	return &tip, true, nil
+}
+
+func writeUsageChainTipInRoot(familyRoot *os.Root, tip usageChainTip) error {
+	if err := tip.validate(); err != nil {
+		return err
+	}
+	if testing.Testing() && usageChainTipWriteFault != nil {
+		if err := usageChainTipWriteFault(); err != nil {
+			return err
+		}
+	}
+	return writePrivateJSONInRoot(familyRoot, usageChainStateFile, tip)
+}
+
+func (s *Store) readUsageChainTipLocked() (*usageChainTip, bool, error) {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer familyRoot.Close()
+	return readUsageChainTipInRoot(familyRoot)
+}
+
+func (s *Store) writeUsageChainTipLocked(tip usageChainTip) error {
+	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
+	if err != nil {
+		return err
+	}
+	defer familyRoot.Close()
+	return writeUsageChainTipInRoot(familyRoot, tip)
+}
+
+func readUsageHeaderDigestInRoot(familyRoot *os.Root, name string) (string, error) {
+	f, err := familyRoot.OpenFile(name, os.O_RDONLY|imageBlobReadFlags, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 4096), 64<<10)
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("usage journal %s has no header", name)
+	}
+	line := append(append([]byte(nil), sc.Bytes()...), '\n')
+	return hashUsageRecord(line), nil
 }
 
 func sealUsageRecord(data []byte, sequence int64, previous string) ([]byte, string, error) {
