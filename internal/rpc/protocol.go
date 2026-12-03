@@ -29,7 +29,7 @@ type Request struct {
 	// clear, compact, usage, jobs, skill, quit, attach_image, attach_file, list_pending_files,
 	// set_model, list_sessions, rename_session, resume_session, steal_session,
 	// delete_session, set_tool_mode, set_approval_mode, rollback, list_plugins,
-	// list_models, list_skills, history, command.
+	// list_models, list_skills, list_connections, history, replay, command.
 	Type string `json:"type"`
 	// Message is the task for prompt, and the raw args string for
 	// command (the text after "/name", unparsed).
@@ -96,8 +96,9 @@ type Request struct {
 	JobID string `json:"job_id,omitempty"`
 }
 
-// Response is the reply to one request, correlated by ID. Exactly one
-// of Data and Error is set: Type is "response" or "error".
+// Response is the reply to one request, correlated by ID. Type is "response"
+// or "error"; an error response sets Error and may also include Data when
+// structured recovery metadata applies (such as replay paging skip hints).
 type Response struct {
 	Sequence uint64 `json:"sequence,omitempty"`
 	ID       string `json:"id,omitempty"`
