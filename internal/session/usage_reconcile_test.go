@@ -2221,7 +2221,7 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if report.RecoveryGap || report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 15 || !report.CarryForward.LowerBound {
+		if report.RecoveryGap || report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 0 || !report.CarryForward.LowerBound {
 			t.Fatalf("unexpected quarantine carry-forward: %+v", report)
 		}
 		if err := repairStore.RecordUsage(usageAttempt("THIRDID", 10)); err != nil {
@@ -2235,7 +2235,7 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		}
 		defer reopened.Close()
 		totals, err := reopened.UsageTotals()
-		if err != nil || totals.Usage.TotalTokens != 25 || !totals.LowerBound {
+		if err != nil || totals.Usage.TotalTokens != 10 || !totals.LowerBound {
 			t.Fatalf("reopened totals=%+v err=%v", totals, err)
 		}
 	})
@@ -2341,6 +2341,55 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		}
 	})
 
+	t.Run("cold_truncate_to_zero_with_unrelated_not_dispatched_marker", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("tail-zero-nd", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BeginUsageAttempt("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.MarkUsageNotDispatched("NOTSENTID"); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		if err := os.Truncate(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		report, _, err := InspectUsageRecovery("tail-zero-nd", root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("InspectUsageRecovery missed zero truncation with not-dispatched marker: %+v", report)
+		}
+		if reopened, err := Open("tail-zero-nd", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+			if reopened != nil {
+				reopened.Close()
+			}
+			t.Fatalf("zero-byte truncation with not-dispatched marker was accepted on reopen: %v", err)
+		}
+		repairStore, err := Open("tail-zero-nd", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		recReport, err := repairStore.ReconcileUsage()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !recReport.RecoveryGap || len(recReport.Artifacts) != 1 || recReport.Artifacts[0].Kind != "damaged_journal" {
+			t.Fatalf("ReconcileUsage missed zero truncation: %+v", recReport)
+		}
+	})
+
 	t.Run("cold_delete_journal_with_unrelated_pending_marker_and_repair", func(t *testing.T) {
 		setTestHome(t, t.TempDir())
 		root := t.TempDir()
@@ -2372,6 +2421,21 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 			t.Fatalf("InspectUsageRecovery missed deleted journal: %+v", report)
 		}
 		reopened, err := Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Normal writes must remain blocked while usage.jsonl is missing so usage-chain.json cannot be overwritten.
+		if err := reopened.RecordUsage(usageAttempt("UNREPAIRED", 5)); err == nil {
+			reopened.Close()
+			t.Fatal("RecordUsage recreated missing usage journal before repair")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			reopened.Close()
+			t.Fatalf("blocked write created %s: %v", path, err)
+		}
+		reopened.Close()
+
+		reopened, err = Open("tail-del", OpenOptions{Workspace: root})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2540,6 +2604,60 @@ func TestQuarantineExcludesChecksumMismatchingChainRecords(t *testing.T) {
 	}
 	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
 		t.Fatalf("carry-forward included forged chain records: %+v", qReport.CarryForward)
+	}
+}
+
+func TestQuarantineExcludesShorterUnverifiedReplacementAndPendingResolution(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("shorter-repl", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"FIRSTID", "SECONDID"} {
+		if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.BeginUsageAttempt("UNVERIFIEDID"); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	// Replace usage.jsonl with a shorter valid chain (sequence 1 only) carrying
+	// 500 tokens and the pending attempt ID, ending before tip sequence 2.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	foreignRaw, err := json.Marshal(usageAttempt("UNVERIFIEDID", 500))
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSealed, _, err := sealUsageRecord(foreignRaw, 1, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Join([]string{lines[0], string(foreignSealed)}, "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	repairStore, err := Open("shorter-repl", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repairStore.Close()
+	qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+		t.Fatalf("carry-forward included unverified shorter replacement tokens: %+v", qReport.CarryForward)
+	}
+	if !qReport.RecoveryGap || qReport.States["UNVERIFIEDID"] != usageStateUnknown {
+		t.Fatalf("unverified shorter replacement falsely resolved pending marker: %+v", qReport)
 	}
 }
 

@@ -442,9 +442,6 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if tipErr != nil {
 		return s.damagedJournal(tipErr.Error())
 	}
-	if !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") && len(pending) == 0 {
-		return s.damagedJournal("usage journal was truncated")
-	}
 	if scan.damaged {
 		return s.damagedJournal(scan.damageReason)
 	}
@@ -493,6 +490,10 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 			s.rememberNotDispatched(id)
 		}
 	}
+	zeroTruncated := !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "")
+	if zeroTruncated && len(pending) == 0 {
+		return s.damagedJournal("usage journal was truncated")
+	}
 	if !scan.hasHeader && !scan.hasNonHeader {
 		// An empty file is not history. It is created before the first request
 		// and must not look like a session that predates metering.
@@ -522,6 +523,14 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 		}
 	}
 	artifacts := usageArtifactsLocked(f.Name(), pending, backups)
+	if zeroTruncated {
+		artifacts = append(artifacts, UsageArtifact{
+			Path:   f.Name(),
+			Kind:   "damaged_journal",
+			Reason: "usage journal was truncated",
+		})
+		slices.SortFunc(artifacts, func(a, b UsageArtifact) int { return strings.Compare(a.Path, b.Path) })
+	}
 	scan.totals.RecoveryGap = len(artifacts) > 0
 	s.usageRecovery = UsageReconciliation{
 		SessionID:          s.ID,
@@ -646,7 +655,17 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 		return fmt.Errorf("usage record exceeds limit")
 	}
 	path := s.usagePathLocked()
-	f, err := s.openUsageLocked(true)
+	f, err := s.openUsageLocked(false)
+	if os.IsNotExist(err) {
+		missingArt, hasMissing, mErr := s.missingUsageJournalArtifactLocked()
+		if mErr != nil {
+			return mErr
+		}
+		if hasMissing {
+			return BlockingUsageError([]UsageArtifact{missingArt})
+		}
+		f, err = s.openUsageLocked(true)
+	}
 	if err != nil {
 		return err
 	}
@@ -657,6 +676,18 @@ func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("usage journal must be a regular file")
+	}
+	if info.Size() == 0 {
+		tip, tipExists, tipErr := s.readUsageChainTipLocked()
+		if tipErr != nil {
+			if errors.Is(tipErr, errInvalidUsageChainState) {
+				return s.damagedJournal(tipErr.Error())
+			}
+			return tipErr
+		}
+		if tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") {
+			return s.damagedJournal("usage journal was truncated")
+		}
 	}
 	if err := f.Chmod(0600); err != nil {
 		return err
