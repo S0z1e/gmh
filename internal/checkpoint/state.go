@@ -208,11 +208,10 @@ type EvictionStats struct {
 	Decisions           int `json:"decisions,omitempty"`
 	InterruptedFailures int `json:"interrupted_failures,omitempty"`
 	Failures            int `json:"failures,omitempty"`
-	MemberPreviews      int `json:"member_previews,omitempty"`
 }
 
 func (e EvictionStats) Total() int {
-	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures + e.MemberPreviews
+	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures
 }
 
 func (e *EvictionStats) Add(other EvictionStats) {
@@ -222,12 +221,11 @@ func (e *EvictionStats) Add(other EvictionStats) {
 	e.Decisions += other.Decisions
 	e.InterruptedFailures += other.InterruptedFailures
 	e.Failures += other.Failures
-	e.MemberPreviews += other.MemberPreviews
 }
 
 func (e EvictionStats) String() string {
-	return fmt.Sprintf("constraints=%d artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d member_previews=%d",
-		e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures, e.MemberPreviews)
+	return fmt.Sprintf("constraints=%d artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d",
+		e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures)
 }
 
 // MergeWithEviction behaves like Merge, but deduplicates and bounds older
@@ -495,9 +493,6 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 	if compactOneFailure(s, stats) {
 		return true
 	}
-	if stripOldestMemberPreview(s, stats) {
-		return true
-	}
 	if evictConstraints && evictOneOldestConstraint(s, stats) {
 		return true
 	}
@@ -579,54 +574,6 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	}
 	s.Failures = rest
 	return true
-}
-
-// stripOldestMemberPreview frees space by removing cached metadata/previews in
-// sequence order (oldest Seq first), while preserving the latest backup member's
-// preview (and keeping ExcerptFingerprint redundant preview strippable only after
-// older backups, or failing closed if no backup preview would remain).
-func stripOldestMemberPreview(s *State, stats *EvictionStats) bool {
-	for i := range s.Failures {
-		agg := &s.Failures[i]
-		if !agg.Aggregate || len(agg.Members) == 0 {
-			continue
-		}
-		// Protect the latest non-supplier member's preview so resolving the
-		// current ExcerptFingerprint always has a current unresolved excerpt.
-		protectedIdx := -1
-		var maxBackupSeq int64 = -1
-		for j, m := range agg.Members {
-			if m.Fingerprint == agg.ExcerptFingerprint {
-				continue
-			}
-			if m.Seq >= maxBackupSeq {
-				maxBackupSeq = m.Seq
-				protectedIdx = j
-			}
-		}
-		victimIdx := -1
-		for j, m := range agg.Members {
-			if j == protectedIdx {
-				continue
-			}
-			if m.Preview == "" && m.Command == "" && m.Tool == "" {
-				continue
-			}
-			if victimIdx < 0 || m.Seq < agg.Members[victimIdx].Seq {
-				victimIdx = j
-			}
-		}
-		if victimIdx < 0 {
-			continue
-		}
-		agg.Members = slices.Clone(agg.Members)
-		agg.Members[victimIdx].Preview = ""
-		agg.Members[victimIdx].Command = ""
-		agg.Members[victimIdx].Tool = ""
-		recordEviction(s, stats, func(e *EvictionStats) { e.MemberPreviews++ })
-		return true
-	}
-	return false
 }
 
 func truncateUTF8Prefix(s string, n int) string {
@@ -924,15 +871,7 @@ func refreshAggregateExcerpt(agg *Failure) {
 	agg.Command = latest.Command
 	agg.Cwd = ""
 	agg.Source = "checkpoint:aggregate:" + latest.Fingerprint
-	body := latest.Preview
-	if body == "" {
-		if agg.Command != "" {
-			body = fmt.Sprintf("unresolved failure %s (%s)", agg.Command, latest.Fingerprint)
-		} else {
-			body = fmt.Sprintf("unresolved failure %s (%s)", agg.Tool, latest.Fingerprint)
-		}
-	}
-	if ex, err := Observe(body, MaxTextBytes); err == nil {
+	if ex, err := Observe(latest.Preview, MaxTextBytes); err == nil {
 		agg.Output = ex
 	}
 }
@@ -1362,7 +1301,7 @@ func (s State) validate() error {
 		}
 	}
 	if s.Evictions != nil {
-		if s.Evictions.Constraints < 0 || s.Evictions.Artifacts < 0 || s.Evictions.Jobs < 0 || s.Evictions.Decisions < 0 || s.Evictions.InterruptedFailures < 0 || s.Evictions.Failures < 0 || s.Evictions.MemberPreviews < 0 || s.Evictions.Total() == 0 {
+		if s.Evictions.Constraints < 0 || s.Evictions.Artifacts < 0 || s.Evictions.Jobs < 0 || s.Evictions.Decisions < 0 || s.Evictions.InterruptedFailures < 0 || s.Evictions.Failures < 0 || s.Evictions.Total() == 0 {
 			return fmt.Errorf("invalid checkpoint eviction counts")
 		}
 	}

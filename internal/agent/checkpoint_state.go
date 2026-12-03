@@ -442,7 +442,6 @@ type checkpointEvictionAudit struct {
 	Decisions           int       `json:"decisions"`
 	InterruptedFailures int       `json:"interrupted_failures"`
 	Failures            int       `json:"failures"`
-	MemberPreviews      int       `json:"member_previews"`
 }
 
 func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.EvictionStats) error {
@@ -464,7 +463,6 @@ func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.Evictio
 			Decisions:           stats.Decisions,
 			InterruptedFailures: stats.InterruptedFailures,
 			Failures:            stats.Failures,
-			MemberPreviews:      stats.MemberPreviews,
 		})
 	}
 	msg := fmt.Sprintf("checkpoint exceeded limits; evicted/compacted oldest records (%s)", stats.String())
