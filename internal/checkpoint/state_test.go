@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -732,5 +733,84 @@ func TestAggregateKeepsNewestExcerptAcrossEvictionPriority(t *testing.T) {
 	}
 	if !strings.HasPrefix(decoded.Failures[0].Output.Head, "NEW-INTERRUPTED-") {
 		t.Fatalf("aggregate replaced newer interrupted excerpt with older confirmed excerpt: %q", decoded.Failures[0].Output.Head)
+	}
+}
+
+func TestResumedLegacyCheckpointPreservesExcerptRecencyWithoutNewFailures(t *testing.T) {
+	oldConfirmed := Failure{
+		Fingerprint: "legacy-old-confirmed",
+		Source:      "tool:1",
+		Tool:        "bash",
+		Output:      observe(t, "LEGACY-OLD-CONFIRMED-"+strings.Repeat("a", 4000), 4096),
+	}
+	newInterrupted := Failure{
+		Fingerprint: "legacy-new-interrupted",
+		Source:      "tool:2",
+		Tool:        "bash",
+		Interrupted: true,
+		Output:      observe(t, "LEGACY-NEW-INTERRUPTED-"+strings.Repeat("b", 4000), 4096),
+	}
+	// Legacy failures have Seq == 0; fill remaining budget with Pending calls (mandatory)
+	// so adding one more Pending call (without new failures) forces compactOneFailure.
+	var pending []PendingCall
+	for i := 0; ; i++ {
+		next := append(slices.Clone(pending), PendingCall{
+			ID:              fmt.Sprintf("call-%04d-%s", i, strings.Repeat("x", 900)),
+			Tool:            "bash",
+			ArgumentsSHA256: strings.Repeat("a", 64),
+		})
+		b, err := Encode(State{Version: Version, Failures: []Failure{oldConfirmed, newInterrupted}, Pending: next})
+		if err != nil {
+			break
+		}
+		pending = next
+		if MaxBytes-len(b) < 1200 {
+			break
+		}
+	}
+	legacy := State{Version: Version, Failures: []Failure{oldConfirmed, newInterrupted}, Pending: pending}
+	// Adding enough pending bytes triggers compactOneFailure on both legacy failures
+	// with zero failures in Delta.
+	extra := []PendingCall{
+		{ID: "call-extra-1-" + strings.Repeat("y", 2000), Tool: "bash", ArgumentsSHA256: strings.Repeat("b", 64)},
+		{ID: "call-extra-2-" + strings.Repeat("z", 2000), Tool: "bash", ArgumentsSHA256: strings.Repeat("c", 64)},
+	}
+	merged, stats, err := MergeWithEvictionStats(legacy, Delta{Pending: extra})
+	if err != nil {
+		t.Fatalf("MergeWithEvictionStats failed: %v", err)
+	}
+	if stats.InterruptedFailures != 1 || stats.Failures != 1 {
+		t.Fatalf("expected both legacy failures compacted, got %+v", stats)
+	}
+	if len(merged.Failures) != 1 || !merged.Failures[0].Aggregate {
+		t.Fatalf("expected single aggregate failure, got %+v", merged.Failures)
+	}
+	if !strings.HasPrefix(merged.Failures[0].Output.Head, "LEGACY-NEW-INTERRUPTED-") {
+		t.Fatalf("legacy compaction overwrote newer interrupted excerpt with older confirmed excerpt: %q", merged.Failures[0].Output.Head)
+	}
+}
+
+func TestAggregateFailsClosedRatherThanTrimmingMemberIdentities(t *testing.T) {
+	// Fill most of MaxBytes with mandatory Pending calls, then add enough distinct
+	// failures so that even their aggregate member fingerprints cannot fit.
+	var pending []PendingCall
+	for i := 0; i < 240; i++ {
+		pending = append(pending, PendingCall{
+			ID:              fmt.Sprintf("pending-%04d-%s", i, strings.Repeat("p", 900)),
+			Tool:            "bash",
+			ArgumentsSHA256: strings.Repeat("a", 64),
+		})
+	}
+	var failures []Failure
+	for i := 0; i < 500; i++ {
+		failures = append(failures, Failure{
+			Fingerprint: fmt.Sprintf("fp-%04d-%s", i, strings.Repeat("f", 56)),
+			Source:      fmt.Sprintf("tool:%d", i),
+			Tool:        "bash",
+			Output:      observe(t, fmt.Sprintf("err-%d", i), 32),
+		})
+	}
+	if _, _, err := MergeWithEvictionStats(State{Version: Version, Pending: pending}, Delta{Failures: failures}); err == nil {
+		t.Fatal("expected MergeWithEvictionStats to fail closed rather than dropping member resolution fingerprints")
 	}
 }

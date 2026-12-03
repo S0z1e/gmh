@@ -334,19 +334,10 @@ func EncodeForSummaryStats(s State, maxBytes int) ([]byte, EvictionStats, error)
 	// Eviction may move job/failure entries in place.
 	s.Jobs = slices.Clone(s.Jobs)
 	s.Failures = slices.Clone(s.Failures)
-	var maxSeq int64
-	for _, f := range s.Failures {
-		if f.Seq > maxSeq {
-			maxSeq = f.Seq
-		}
-	}
 	for i := range s.Failures {
 		s.Failures[i].Members = slices.Clone(s.Failures[i].Members)
-		if !s.Failures[i].Aggregate && s.Failures[i].Seq == 0 {
-			maxSeq++
-			s.Failures[i].Seq = maxSeq
-		}
 	}
+	ensureFailureSeqs(s.Failures)
 	if s.Evictions != nil {
 		cp := *s.Evictions
 		s.Evictions = &cp
@@ -411,9 +402,6 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 		return true
 	}
 	if compactOneFailure(s, stats) {
-		return true
-	}
-	if trimOldestAggregatedMember(s) {
 		return true
 	}
 	if evictConstraints && evictOneOldestConstraint(s, stats) {
@@ -492,16 +480,6 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	}
 	s.Failures = rest
 	return true
-}
-
-func trimOldestAggregatedMember(s *State) bool {
-	for i := range s.Failures {
-		if s.Failures[i].Aggregate && len(s.Failures[i].Members) > 0 {
-			s.Failures[i].Members = slices.Clone(s.Failures[i].Members[1:])
-			return true
-		}
-	}
-	return false
 }
 
 func constraintsBytes(constraints []Text) int {
@@ -665,23 +643,30 @@ func upsert[T any](old, added []T, key func(T) string) []T {
 	return out
 }
 
-func upsertFailures(old, added []Failure) []Failure {
-	if len(added) == 0 {
-		return old
-	}
-	out := slices.Clone(old)
+func ensureFailureSeqs(failures []Failure) int64 {
 	var nextSeq int64
-	for _, f := range out {
+	for _, f := range failures {
 		if f.Seq > nextSeq {
 			nextSeq = f.Seq
 		}
 	}
+	for i := range failures {
+		if !failures[i].Aggregate && failures[i].Seq == 0 {
+			nextSeq++
+			failures[i].Seq = nextSeq
+		}
+	}
+	return nextSeq
+}
+
+func upsertFailures(old, added []Failure) []Failure {
+	out := slices.Clone(old)
+	nextSeq := ensureFailureSeqs(out)
+	if len(added) == 0 {
+		return out
+	}
 	for i := range out {
 		out[i].Members = slices.Clone(out[i].Members)
-		if !out[i].Aggregate && out[i].Seq == 0 {
-			nextSeq++
-			out[i].Seq = nextSeq
-		}
 	}
 	for _, item := range added {
 		item.Members = slices.Clone(item.Members)
@@ -1047,11 +1032,8 @@ func (s State) validate() error {
 				}
 				memberOccurrences += m.occurrences()
 			}
-			if memberConfirmed > f.ConfirmedCount || memberInterrupted > f.InterruptedCount || memberOccurrences > f.Count {
-				return fmt.Errorf("checkpoint aggregate member counts exceed totals")
-			}
-			if f.Count-memberOccurrences < (f.ConfirmedCount-memberConfirmed)+(f.InterruptedCount-memberInterrupted) {
-				return fmt.Errorf("checkpoint aggregate occurrence count below member total")
+			if memberConfirmed != f.ConfirmedCount || memberInterrupted != f.InterruptedCount || memberOccurrences != f.Count {
+				return fmt.Errorf("checkpoint aggregate counts do not match members")
 			}
 		} else {
 			if f.Fingerprint == AggregateFailureFingerprint {
