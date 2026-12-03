@@ -964,7 +964,7 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 			p.pendingStop = nil
 			p.clearRestartFailure()
 		default:
-			if err := p.rebuildReadyLocked(ctx); err != nil {
+			if err := p.restartLocked(ctx); err != nil {
 				return err
 			}
 			p.retirePendingStopLocked()
@@ -973,24 +973,11 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 	if !p.broken {
 		return nil
 	}
-	if err := p.rebuildReadyLocked(ctx); err != nil {
+	if err := p.restartLocked(ctx); err != nil {
 		return err
 	}
 	p.broken = false
 	return nil
-}
-
-func (p *Plugin) rebuildReadyLocked(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if p.detachBusy() {
-		return fmt.Errorf("plugin %s runtime rebuild in progress; retry", p.Name)
-	}
-	if nextAt, lastErr, limited := p.restartBackoff(time.Now()); limited {
-		return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, lastErr, formatRetryWait(time.Until(nextAt)))
-	}
-	return p.restartLocked(ctx)
 }
 
 func (p *Plugin) retirePendingStopLocked() {
@@ -1340,6 +1327,9 @@ func (p *Plugin) restartLocked(ctx context.Context) error {
 	}
 	if p.detachBusy() {
 		return fmt.Errorf("plugin %s runtime rebuild in progress; retry", p.Name)
+	}
+	if nextAt, lastErr, limited := p.restartBackoff(time.Now()); limited {
+		return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, lastErr, formatRetryWait(time.Until(nextAt)))
 	}
 	if n := p.leakedCount(); n >= maxLeakedRuntimes {
 		return fmt.Errorf("plugin %s runtime has %d wedged calls unwinding; retry", p.Name, n)
