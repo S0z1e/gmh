@@ -6,7 +6,6 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -2553,6 +2552,20 @@ func TestUsageHeaderTamperingIsDetected(t *testing.T) {
 		t.Fatalf("tampered header was accepted on reopen: %v", err)
 	}
 
+	// Even with an unrelated pending marker present, a nonempty damaged journal
+	// (such as a header checksum mismatch) must still fail reopen with ErrUsageDamaged.
+	unrelatedMarker := filepath.Join(filepath.Dir(path), usagePendingPrefix+"UNRELATED")
+	if err := os.WriteFile(unrelatedMarker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open("header-tamper", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("tampered header with pending marker was accepted on reopen: %v", err)
+	}
+	_ = os.Remove(unrelatedMarker)
+
 	// Quarantine must exclude the mismatched 99-token header from carry-forward.
 	repairStore, err := Open("header-tamper", OpenOptions{Workspace: root, RepairDamagedUsage: true})
 	if err != nil {
@@ -2881,9 +2894,6 @@ func TestMidHeaderTruncationReportedAsDamagedJournal(t *testing.T) {
 }
 
 func TestFailedTipCatchUpRetainsCommittedPendingMarker(t *testing.T) {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		t.Skip("requires POSIX directory permissions")
-	}
 	setTestHome(t, t.TempDir())
 	root := t.TempDir()
 	s, err := Open("tip-catchup-marker", OpenOptions{Workspace: root})
@@ -2914,18 +2924,17 @@ func TestFailedTipCatchUpRetainsCommittedPendingMarker(t *testing.T) {
 	if err := os.WriteFile(tipPath, tip1, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(familyDir, 0500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(familyDir, 0700) })
+	tipErr := errors.New("injected tip write failure")
+	usageChainTipWriteFault = func() error { return tipErr }
+	t.Cleanup(func() { usageChainTipWriteFault = nil })
 
-	if reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root}); err == nil {
-		reopened.Close()
-		t.Fatal("reopen succeeded despite unwritable directory during tip catch-up")
+	if reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root}); !errors.Is(err, tipErr) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("expected injected tip write failure, got: %v", err)
 	}
-	if err := os.Chmod(familyDir, 0700); err != nil {
-		t.Fatal(err)
-	}
+	usageChainTipWriteFault = nil
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("committed marker was deleted despite failed tip catch-up: %v", err)
 	}

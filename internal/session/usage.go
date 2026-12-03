@@ -442,7 +442,11 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if tipErr != nil {
 		return s.damagedJournal(tipErr.Error())
 	}
-	zeroTruncated := !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "")
+	postRecoverInfo, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	zeroTruncated := postRecoverInfo.Size() == 0 && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "")
 	if scan.damaged && !zeroTruncated {
 		return s.damagedJournal(scan.damageReason)
 	}

@@ -9,11 +9,16 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"testing"
 )
 
 const usageChainStateFile = "usage-chain.json"
 
 var errInvalidUsageChainState = errors.New("invalid usage chain state")
+
+// usageChainTipWriteFault, when set by tests, fails writeUsageChainTipInRoot
+// before persisting usage-chain.json. Production leaves it nil.
+var usageChainTipWriteFault func() error
 
 // usageChain is continuity evidence for one journal record. A deleted middle
 // record breaks the chain even when every remaining line is valid JSON.
@@ -119,6 +124,11 @@ func readUsageChainTipInRoot(familyRoot *os.Root) (*usageChainTip, bool, error) 
 func writeUsageChainTipInRoot(familyRoot *os.Root, tip usageChainTip) error {
 	if err := tip.validate(); err != nil {
 		return err
+	}
+	if testing.Testing() && usageChainTipWriteFault != nil {
+		if err := usageChainTipWriteFault(); err != nil {
+			return err
+		}
 	}
 	return writePrivateJSONInRoot(familyRoot, usageChainStateFile, tip)
 }
