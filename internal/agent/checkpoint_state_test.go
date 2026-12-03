@@ -747,3 +747,53 @@ func TestSummarizeSummaryBudgetEvictionReportsStats(t *testing.T) {
 		t.Fatalf("expected EventNotice for summary eviction, got %+v", events)
 	}
 }
+
+func TestEvictionAuditWriteFailureSurfacesNoticeAndFailsCompaction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := session.New("audit-fail")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Make AuditPath unwritable by placing a directory there.
+	if err := os.MkdirAll(store.AuditPath(), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	var history []llm.Message
+	history = append(history, llm.Message{Role: "user", Kind: "task", Content: "check audit failure"})
+	longBody := strings.Repeat("detail\n", 800)
+	for i := 0; i < 70; i++ {
+		args := fmt.Sprintf(`{"command":"cmd-%03d","cwd":"."}`, i)
+		history = append(history, checkpointBatch(fmt.Sprintf("call-%03d", i), args, longBody, true)...)
+	}
+	for _, m := range history {
+		if err := store.Append(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var events []Event
+	cfg := &Config{
+		Session:      store,
+		ContextLimit: 500000,
+		OnEvent:      func(e Event) { events = append(events, e) },
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			t.Fatal("compaction proceeded after eviction audit write failed")
+			return "", llm.Usage{}, nil
+		},
+	}
+	if _, _, err := cfg.Compact(context.Background(), history); err == nil || !strings.Contains(err.Error(), "audit") {
+		t.Fatalf("expected compaction to fail on unwritable audit path, got err=%v", err)
+	}
+	sawAuditNotice := false
+	for _, ev := range events {
+		if ev.Kind == EventNotice && ev.Err != nil && strings.Contains(ev.Text, "failed to write eviction audit record") {
+			sawAuditNotice = true
+		}
+	}
+	if !sawAuditNotice {
+		t.Fatalf("expected EventNotice surfacing audit write failure, got events=%+v", events)
+	}
+}

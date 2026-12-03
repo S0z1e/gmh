@@ -336,18 +336,22 @@
   recent suffix with explicit omissions and head/tail excerpts. Human
   instructions (`constraints`) are deduplicated by content and bounded when
   historical tasks grow large while always keeping the active task. When a
-  checkpoint or summary input exceeds its byte or entry budget, older optional
-  records (artifacts, finished/unknown jobs, and decisions) are evicted first,
-  and unresolved failures (ordered by last occurrence, with interrupted unknown
+  persisted checkpoint exceeds its byte or entry budget, older optional records
+  (artifacts, finished/unknown jobs, and decisions) are evicted first,
+  unresolved failures (ordered by last occurrence, with interrupted unknown
   retries compacted before confirmed failures) are compacted into a single
-  aggregate entry carrying counts plus the latest excerpt instead of being
-  silently dropped; older non-active constraints are evicted only as a fallback.
-  Every eviction or failure compaction records counts by class in the
-  checkpoint, appends a `checkpoint_eviction` entry to the session audit log,
-  and emits a notice. Mandatory facts (active task, pending calls, latest
-  verification evidence, running jobs, and unresolved failure coverage) are
-  preserved; if they still exceed the byte, entry, or context limits, compaction
-  fails without replacing history.
+  aggregate entry carrying counts, member fingerprints, and the latest excerpt
+  instead of being silently dropped, and older non-active constraints are
+  evicted only as a fallback. Summary input requests also evict older optional
+  records and compact older failures into the aggregate entry to fit the 128 KiB
+  summary cap, but never evict `constraints`. Every eviction or failure
+  compaction records counts by class in the checkpoint, writes a
+  `checkpoint_eviction` entry to the session audit log (failing compaction if
+  the audit write fails), and emits a notice. Mandatory facts (active task,
+  pending calls, latest verification evidence, running jobs, and unresolved
+  failure coverage) are preserved; if they—or preserved constraints in summary
+  input—still exceed the byte, entry, or context limits, compaction fails
+  without replacing history.
 - Context checkpoints: normal requests use one fixed 32 KiB cap per tool
   result and never prune by age. At the compaction boundary, the harness first
   tries replacing older successful tool outputs with a fixed placeholder, keeping

@@ -202,7 +202,9 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 	var evicted checkpoint.EvictionStats
 	state, beforeTask, task, evicted, err = c.compactStateWithStats(history)
 	if err == nil {
-		c.reportCheckpointEviction("checkpoint", evicted)
+		if auditErr := c.reportCheckpointEviction("checkpoint", evicted); auditErr != nil {
+			err = auditErr
+		}
 	}
 	return
 }
@@ -431,14 +433,15 @@ type checkpointEvictionAudit struct {
 	Failures            int       `json:"failures"`
 }
 
-func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.EvictionStats) {
+func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.EvictionStats) error {
 	if stats.Total() == 0 {
-		return
+		return nil
 	}
 	var sessionID string
+	var auditErr error
 	if c.Session != nil {
 		sessionID = c.Session.ID
-		_ = c.Session.Audit(checkpointEvictionAudit{
+		auditErr = c.Session.Audit(checkpointEvictionAudit{
 			TS:                  time.Now(),
 			Kind:                "checkpoint_eviction",
 			Scope:               scope,
@@ -455,11 +458,18 @@ func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.Evictio
 	if scope != "" && scope != "checkpoint" {
 		msg = fmt.Sprintf("checkpoint exceeded %s limits; evicted/compacted oldest records (%s)", scope, stats.String())
 	}
-	if c.OnEvent != nil {
-		c.emit(Event{Kind: EventNotice, SessionID: sessionID, Text: msg})
-		return
+	if auditErr != nil {
+		msg = fmt.Sprintf("%s; failed to write eviction audit record: %v", msg, auditErr)
 	}
-	fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+	if c.OnEvent != nil {
+		c.emit(Event{Kind: EventNotice, SessionID: sessionID, Text: msg, Err: auditErr})
+	} else {
+		fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+	}
+	if auditErr != nil {
+		return fmt.Errorf("record checkpoint eviction audit: %w", auditErr)
+	}
+	return nil
 }
 
 func checkpointMessage(state checkpoint.State) (llm.Message, error) {

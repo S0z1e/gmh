@@ -249,7 +249,9 @@ func (c *Config) Summarize(ctx context.Context, history []llm.Message, extras []
 	if err != nil {
 		return "", llm.Usage{}, &summaryInputError{err}
 	}
-	c.reportCheckpointEviction("summary", summaryEvicted)
+	if err := c.reportCheckpointEviction("summary", summaryEvicted); err != nil {
+		return "", llm.Usage{}, &summaryInputError{err}
+	}
 	msgs := []llm.Message{{Role: "system", Content: system}, {Role: "user", Content: prompt}}
 	if estimatePromptTokens(msgs, nil) > budget {
 		return "", llm.Usage{}, &summaryInputError{fmt.Errorf("summary request exceeds context input budget")}
@@ -549,7 +551,9 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			return nil, llm.Usage{}, err
 		}
 	}
-	c.reportCheckpointEviction("checkpoint", evicted)
+	if err := c.reportCheckpointEviction("checkpoint", evicted); err != nil {
+		return nil, llm.Usage{}, err
+	}
 	facts, err := checkpointMessage(state)
 	if err != nil {
 		return nil, llm.Usage{}, err

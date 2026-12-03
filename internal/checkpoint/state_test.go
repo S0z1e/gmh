@@ -648,3 +648,89 @@ func TestEncodeForSummaryStatsAggregatesWithoutDropping(t *testing.T) {
 		t.Fatalf("expected aggregate failure in summary checkpoint, got %+v", decoded.Failures)
 	}
 }
+
+func TestCompactedFailuresResolveOnSuccessfulRerun(t *testing.T) {
+	var failures []Failure
+	var allFPs []string
+	for i := 0; i < 100; i++ {
+		fp := fmt.Sprintf("fp-%03d", i)
+		allFPs = append(allFPs, fp)
+		body := fmt.Sprintf("FAIL-%03d %s", i, strings.Repeat("x", 5000))
+		failures = append(failures, Failure{
+			Fingerprint: fp,
+			Source:      fmt.Sprintf("tool:%d", i),
+			Tool:        "bash",
+			Command:     fmt.Sprintf("cmd-%d", i),
+			Output:      observe(t, body, 4096),
+		})
+	}
+	s, stats, err := MergeWithEvictionStats(State{}, Delta{Failures: failures})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Failures == 0 || len(s.Failures) == 0 || !s.Failures[0].Aggregate {
+		t.Fatalf("expected compacted failures, got stats=%+v failures=%+v", stats, s.Failures)
+	}
+	// Resolve half of the compacted failures first.
+	half := s.Failures[0].ConfirmedCount / 2
+	partial, _, err := MergeWithEvictionStats(s, Delta{ResolvedFailures: allFPs[:half]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !partial.Failures[0].Aggregate || partial.Failures[0].ConfirmedCount != s.Failures[0].ConfirmedCount-half {
+		t.Fatalf("partial resolution did not update aggregate counts: got=%+v wantConfirmed=%d", partial.Failures[0], s.Failures[0].ConfirmedCount-half)
+	}
+	// Resolve every remaining fingerprint (both compacted and individual).
+	resolved, _, err := MergeWithEvictionStats(partial, Delta{ResolvedFailures: allFPs[half:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolved.Failures) != 0 {
+		t.Fatalf("expected all compacted and individual failures to resolve, got %+v", resolved.Failures)
+	}
+}
+
+func TestAggregateKeepsNewestExcerptAcrossEvictionPriority(t *testing.T) {
+	oldConfirmed := Failure{
+		Fingerprint: "old-confirmed",
+		Source:      "tool:1",
+		Tool:        "bash",
+		Output:      observe(t, "OLD-CONFIRMED-"+strings.Repeat("a", 4000), 4096),
+	}
+	newInterrupted := Failure{
+		Fingerprint: "new-interrupted",
+		Source:      "tool:2",
+		Tool:        "bash",
+		Interrupted: true,
+		Output:      observe(t, "NEW-INTERRUPTED-"+strings.Repeat("b", 4000), 4096),
+	}
+	newestConfirmed := Failure{
+		Fingerprint: "newest-confirmed",
+		Source:      "tool:3",
+		Tool:        "bash",
+		Output:      observe(t, "NEWEST-CONFIRMED-"+strings.Repeat("c", 4000), 4096),
+	}
+	s, err := Merge(State{}, Delta{Failures: []Failure{oldConfirmed, newInterrupted, newestConfirmed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fit aggregate + newestConfirmed (~9 KiB), forcing both newInterrupted (priority 1)
+	// and oldConfirmed (priority 2) into the aggregate.
+	b, stats, err := EncodeForSummaryStats(s, 9500)
+	if err != nil {
+		t.Fatalf("EncodeForSummaryStats failed: %v", err)
+	}
+	if stats.InterruptedFailures != 1 || stats.Failures != 1 {
+		t.Fatalf("expected 1 interrupted and 1 confirmed compacted, got %+v", stats)
+	}
+	decoded, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Failures) != 2 || !decoded.Failures[0].Aggregate {
+		t.Fatalf("expected aggregate + newestConfirmed, got %+v", decoded.Failures)
+	}
+	if !strings.HasPrefix(decoded.Failures[0].Output.Head, "NEW-INTERRUPTED-") {
+		t.Fatalf("aggregate replaced newer interrupted excerpt with older confirmed excerpt: %q", decoded.Failures[0].Output.Head)
+	}
+}

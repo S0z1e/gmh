@@ -93,35 +93,70 @@ func TestCheckpointEvictionEmitsRPCNoticeAndAudit(t *testing.T) {
 	a.Cfg.Client.MaxTokens = 1000
 	a.Cfg.ContextLimit = 500000
 
-	// Seed history with > MaxBytes of unresolved failures so manual compact triggers failure aggregation/eviction.
-	task := llm.Message{Role: "user", Kind: "task", Content: "check failures"}
-	if err := a.Store.Append(task); err != nil {
+	// Seed a valid near-limit checkpoint and one additional failure so manual
+	// compact triggers eviction immediately (fast even under -race).
+	obsText := "exit status 1\n" + strings.Repeat("err\n", 100)
+	obsExcerpt, err := checkpoint.Observe(obsText, 4096)
+	if err != nil {
 		t.Fatal(err)
 	}
-	a.History = append(a.History, task)
-	longBody := strings.Repeat("err\n", 1500)
-	for i := 0; i < 80; i++ {
-		id := fmt.Sprintf("c-%02d", i)
-		args := fmt.Sprintf(`{"command":"fail-%02d"}`, i)
-		obsText := "exit status 1\n" + longBody
-		obsExcerpt, err := checkpoint.Observe(obsText, 4096)
-		if err != nil {
+	seed := checkpoint.State{
+		Version: checkpoint.Version,
+		Failures: []checkpoint.Failure{{
+			Fingerprint: strings.Repeat("1", 64),
+			Source:      "tool:0",
+			Tool:        "bash",
+			Command:     "fail-0",
+			Output:      obsExcerpt,
+		}},
+	}
+	for i := 0; ; i++ {
+		next := seed
+		next.Artifacts = append(append([]checkpoint.Artifact(nil), seed.Artifacts...), checkpoint.Artifact{
+			Kind:   "workspace_path",
+			Path:   fmt.Sprintf("dir/file-%04d-%s", i, strings.Repeat("p", 900)),
+			Source: fmt.Sprintf("src:%d", i),
+		})
+		b, encErr := checkpoint.Encode(next)
+		if encErr != nil {
+			break
+		}
+		seed = next
+		if checkpoint.MaxBytes-len(b) < 960 {
+			pad := checkpoint.MaxBytes - len(b) - 80
+			if pad > 16 {
+				padded := seed
+				padded.Artifacts = append(append([]checkpoint.Artifact(nil), seed.Artifacts...), checkpoint.Artifact{
+					Kind:   "workspace_path",
+					Path:   fmt.Sprintf("dir/pad-%s", strings.Repeat("p", pad)),
+					Source: "src:pad",
+				})
+				if b2, err2 := checkpoint.Encode(padded); err2 == nil && len(b2) <= checkpoint.MaxBytes {
+					seed = padded
+				}
+			}
+			break
+		}
+	}
+	seedBytes, err := checkpoint.Encode(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpMsg := llm.Message{Role: "user", Kind: "checkpoint", Content: string(seedBytes)}
+	task := llm.Message{Role: "user", Kind: "task", Content: "check failures"}
+	assistant := llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c-1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"command":"fail-1"}`}}}}
+	toolMsg := llm.Message{
+		Role:        "tool",
+		ToolCallID:  "c-1",
+		Content:     obsText,
+		ToolError:   true,
+		Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: strings.Repeat("2", 64), Command: "fail-1", Failure: &obsExcerpt},
+	}
+	for _, m := range []llm.Message{cpMsg, task, assistant, toolMsg} {
+		if err := a.Store.Append(m); err != nil {
 			t.Fatal(err)
 		}
-		assistant := llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: args}}}}
-		toolMsg := llm.Message{
-			Role:        "tool",
-			ToolCallID:  id,
-			Content:     obsText,
-			ToolError:   true,
-			Observation: &llm.ToolObservation{Tool: "bash", Fingerprint: fmt.Sprintf("%064x", i+1), Command: fmt.Sprintf("fail-%02d", i), Failure: &obsExcerpt},
-		}
-		for _, m := range []llm.Message{assistant, toolMsg} {
-			if err := a.Store.Append(m); err != nil {
-				t.Fatal(err)
-			}
-			a.History = append(a.History, m)
-		}
+		a.History = append(a.History, m)
 	}
 
 	d := startDriver(t, a, runner)
@@ -129,7 +164,7 @@ func TestCheckpointEvictionEmitsRPCNoticeAndAudit(t *testing.T) {
 	d.send(map[string]any{"id": "compact", "type": "compact"})
 
 	notice := d.waitFor("notice", 5*time.Second)
-	if !strings.Contains(fmt.Sprint(notice["text"]), "failures=") || !strings.Contains(fmt.Sprint(notice["text"]), "evicted/compacted") {
+	if !strings.Contains(fmt.Sprint(notice["text"]), "artifacts=") || !strings.Contains(fmt.Sprint(notice["text"]), "evicted/compacted") {
 		t.Fatalf("unexpected eviction notice: %v", notice)
 	}
 	d.waitFor("compacted", 5*time.Second)

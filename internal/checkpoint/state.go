@@ -67,18 +67,33 @@ func Observe(text string, limit int) (Excerpt, error) {
 	return out, nil
 }
 
+type FailureMember struct {
+	Fingerprint string `json:"fingerprint"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	Count       int    `json:"count,omitempty"`
+}
+
+func (m FailureMember) occurrences() int {
+	if m.Count > 1 {
+		return m.Count
+	}
+	return 1
+}
+
 type Failure struct {
-	Fingerprint      string  `json:"fingerprint"`
-	Source           string  `json:"source"`
-	Tool             string  `json:"tool"`
-	Command          string  `json:"command,omitempty"`
-	Cwd              string  `json:"cwd,omitempty"`
-	Output           Excerpt `json:"output"`
-	Interrupted      bool    `json:"interrupted,omitempty"`
-	Aggregate        bool    `json:"aggregate,omitempty"`
-	Count            int     `json:"count,omitempty"`
-	ConfirmedCount   int     `json:"confirmed_count,omitempty"`
-	InterruptedCount int     `json:"interrupted_count,omitempty"`
+	Fingerprint      string          `json:"fingerprint"`
+	Source           string          `json:"source"`
+	Tool             string          `json:"tool"`
+	Command          string          `json:"command,omitempty"`
+	Cwd              string          `json:"cwd,omitempty"`
+	Output           Excerpt         `json:"output"`
+	Interrupted      bool            `json:"interrupted,omitempty"`
+	Seq              int64           `json:"seq,omitempty"`
+	Aggregate        bool            `json:"aggregate,omitempty"`
+	Count            int             `json:"count,omitempty"`
+	ConfirmedCount   int             `json:"confirmed_count,omitempty"`
+	InterruptedCount int             `json:"interrupted_count,omitempty"`
+	Members          []FailureMember `json:"members,omitempty"`
 }
 
 func (f Failure) occurrences() int {
@@ -319,6 +334,19 @@ func EncodeForSummaryStats(s State, maxBytes int) ([]byte, EvictionStats, error)
 	// Eviction may move job/failure entries in place.
 	s.Jobs = slices.Clone(s.Jobs)
 	s.Failures = slices.Clone(s.Failures)
+	var maxSeq int64
+	for _, f := range s.Failures {
+		if f.Seq > maxSeq {
+			maxSeq = f.Seq
+		}
+	}
+	for i := range s.Failures {
+		s.Failures[i].Members = slices.Clone(s.Failures[i].Members)
+		if !s.Failures[i].Aggregate && s.Failures[i].Seq == 0 {
+			maxSeq++
+			s.Failures[i].Seq = maxSeq
+		}
+	}
 	if s.Evictions != nil {
 		cp := *s.Evictions
 		s.Evictions = &cp
@@ -385,6 +413,9 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 	if compactOneFailure(s, stats) {
 		return true
 	}
+	if trimOldestAggregatedMember(s) {
+		return true
+	}
 	if evictConstraints && evictOneOldestConstraint(s, stats) {
 		return true
 	}
@@ -393,7 +424,8 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 
 // compactOneFailure folds the oldest non-aggregate failure (interrupted unknown
 // failures before confirmed failures) into the single aggregate failure entry,
-// keeping the latest excerpt and cumulative counts instead of dropping failures.
+// tracking member identities for resolution and preserving excerpt recency
+// independently of eviction priority.
 func compactOneFailure(s *State, stats *EvictionStats) bool {
 	aggIdx := -1
 	nonAgg := 0
@@ -422,18 +454,27 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	var agg Failure
 	if aggIdx >= 0 {
 		agg = s.Failures[aggIdx]
+		agg.Members = slices.Clone(agg.Members)
 	} else {
 		agg = Failure{
 			Fingerprint: AggregateFailureFingerprint,
 			Aggregate:   true,
 		}
 	}
-	agg.Source = victim.Source
-	agg.Tool = victim.Tool
-	agg.Command = victim.Command
-	agg.Cwd = victim.Cwd
-	agg.Output = victim.Output
+	if aggIdx < 0 || victim.Seq >= agg.Seq {
+		agg.Source = victim.Source
+		agg.Tool = victim.Tool
+		agg.Command = victim.Command
+		agg.Cwd = victim.Cwd
+		agg.Output = victim.Output
+		agg.Seq = victim.Seq
+	}
 	agg.Count += victim.occurrences()
+	agg.Members = append(agg.Members, FailureMember{
+		Fingerprint: victim.Fingerprint,
+		Interrupted: victim.Interrupted,
+		Count:       victim.Count,
+	})
 	if victim.Interrupted {
 		agg.InterruptedCount++
 		recordEviction(s, stats, func(e *EvictionStats) { e.InterruptedFailures++ })
@@ -451,6 +492,16 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	}
 	s.Failures = rest
 	return true
+}
+
+func trimOldestAggregatedMember(s *State) bool {
+	for i := range s.Failures {
+		if s.Failures[i].Aggregate && len(s.Failures[i].Members) > 0 {
+			s.Failures[i].Members = slices.Clone(s.Failures[i].Members[1:])
+			return true
+		}
+	}
+	return false
 }
 
 func constraintsBytes(constraints []Text) int {
@@ -619,7 +670,21 @@ func upsertFailures(old, added []Failure) []Failure {
 		return old
 	}
 	out := slices.Clone(old)
+	var nextSeq int64
+	for _, f := range out {
+		if f.Seq > nextSeq {
+			nextSeq = f.Seq
+		}
+	}
+	for i := range out {
+		out[i].Members = slices.Clone(out[i].Members)
+		if !out[i].Aggregate && out[i].Seq == 0 {
+			nextSeq++
+			out[i].Seq = nextSeq
+		}
+	}
 	for _, item := range added {
+		item.Members = slices.Clone(item.Members)
 		idx := slices.IndexFunc(out, func(f Failure) bool { return f.Fingerprint == item.Fingerprint })
 		if idx >= 0 {
 			prev := out[idx]
@@ -627,10 +692,33 @@ func upsertFailures(old, added []Failure) []Failure {
 				item.Count = prev.occurrences() + item.occurrences()
 			}
 			out = append(out[:idx], out[idx+1:]...)
+		} else if !item.Aggregate {
+			for ai := range out {
+				if !out[ai].Aggregate {
+					continue
+				}
+				if mi := slices.IndexFunc(out[ai].Members, func(m FailureMember) bool { return m.Fingerprint == item.Fingerprint }); mi >= 0 {
+					m := out[ai].Members[mi]
+					item.Count = m.occurrences() + item.occurrences()
+					out[ai].Members = append(out[ai].Members[:mi], out[ai].Members[mi+1:]...)
+					out[ai].Count -= m.occurrences()
+					if m.Interrupted {
+						out[ai].InterruptedCount--
+					} else {
+						out[ai].ConfirmedCount--
+					}
+					if out[ai].ConfirmedCount+out[ai].InterruptedCount <= 0 || out[ai].Count <= 0 {
+						out = append(out[:ai], out[ai+1:]...)
+					}
+					break
+				}
+			}
 		}
 		if item.Aggregate {
 			out = append([]Failure{item}, out...)
 		} else {
+			nextSeq++
+			item.Seq = nextSeq
 			out = append(out, item)
 		}
 	}
@@ -638,13 +726,40 @@ func upsertFailures(old, added []Failure) []Failure {
 }
 
 func removeFailures(old []Failure, keys []string) []Failure {
+	if len(keys) == 0 || len(old) == 0 {
+		return old
+	}
 	removed := make(map[string]bool, len(keys))
 	for _, k := range keys {
 		removed[k] = true
 	}
-	out := old[:0]
+	out := make([]Failure, 0, len(old))
 	for _, item := range old {
-		if item.Aggregate || !removed[item.Fingerprint] {
+		if !item.Aggregate {
+			if !removed[item.Fingerprint] {
+				out = append(out, item)
+			}
+			continue
+		}
+		if len(item.Members) == 0 {
+			out = append(out, item)
+			continue
+		}
+		kept := make([]FailureMember, 0, len(item.Members))
+		for _, m := range item.Members {
+			if removed[m.Fingerprint] {
+				item.Count -= m.occurrences()
+				if m.Interrupted {
+					item.InterruptedCount--
+				} else {
+					item.ConfirmedCount--
+				}
+				continue
+			}
+			kept = append(kept, m)
+		}
+		item.Members = kept
+		if item.ConfirmedCount+item.InterruptedCount > 0 && item.Count > 0 {
 			out = append(out, item)
 		}
 	}
@@ -907,18 +1022,42 @@ func (s State) validate() error {
 		if f.Fingerprint == "" || f.Source == "" || f.Tool == "" || !digest(f.Output.SHA256) || f.Output.Bytes < len(f.Output.Head)+len(f.Output.Tail) {
 			return fmt.Errorf("invalid checkpoint failure observation")
 		}
-		if f.Count < 0 || f.ConfirmedCount < 0 || f.InterruptedCount < 0 {
+		if f.Seq < 0 || f.Count < 0 || f.ConfirmedCount < 0 || f.InterruptedCount < 0 {
 			return fmt.Errorf("invalid checkpoint failure counts")
 		}
 		if f.Aggregate {
 			if f.Fingerprint != AggregateFailureFingerprint || f.Interrupted || f.ConfirmedCount+f.InterruptedCount == 0 || f.Count < f.ConfirmedCount+f.InterruptedCount {
 				return fmt.Errorf("invalid checkpoint aggregate failure")
 			}
+			var memberConfirmed, memberInterrupted, memberOccurrences int
+			for _, m := range f.Members {
+				if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 {
+					return fmt.Errorf("invalid checkpoint aggregate member")
+				}
+				if err := text(m.Fingerprint); err != nil {
+					return err
+				}
+				if err := unique("failure", m.Fingerprint); err != nil {
+					return err
+				}
+				if m.Interrupted {
+					memberInterrupted++
+				} else {
+					memberConfirmed++
+				}
+				memberOccurrences += m.occurrences()
+			}
+			if memberConfirmed > f.ConfirmedCount || memberInterrupted > f.InterruptedCount || memberOccurrences > f.Count {
+				return fmt.Errorf("checkpoint aggregate member counts exceed totals")
+			}
+			if f.Count-memberOccurrences < (f.ConfirmedCount-memberConfirmed)+(f.InterruptedCount-memberInterrupted) {
+				return fmt.Errorf("checkpoint aggregate occurrence count below member total")
+			}
 		} else {
 			if f.Fingerprint == AggregateFailureFingerprint {
 				return fmt.Errorf("reserved checkpoint aggregate failure fingerprint")
 			}
-			if f.ConfirmedCount != 0 || f.InterruptedCount != 0 {
+			if f.ConfirmedCount != 0 || f.InterruptedCount != 0 || len(f.Members) != 0 {
 				return fmt.Errorf("non-aggregate checkpoint failure carries aggregate counts")
 			}
 		}
