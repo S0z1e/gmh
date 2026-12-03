@@ -989,6 +989,9 @@ func (s *Server) handleReplay(req Request) {
 		if evicted > latest {
 			latest = evicted
 		}
+		if capAt > latest {
+			latest = capAt
+		}
 		page.LatestSequence = latest
 		page.ReplayLog = replayLog
 	}
@@ -1049,23 +1052,48 @@ func (s *Server) handleReplay(req Request) {
 	if !page.HasMore {
 		page.NextAfterSequence = max(req.AfterSequence, page.LatestSequence)
 	}
+	if !responseDataFits(req, page) {
+		s.respondReplayCannotFit(req, page, rest)
+		return
+	}
 	// A page is admitted only when it fits the frame cap and the bytes still
 	// available to a response. A page that does not fit is not sent and does
 	// not detach the connection. The error goes out on the reserved path, so
 	// a queue full of deltas cannot swallow it.
-	if !s.writeReplayPage(req, page) {
-		s.respond(req, nil, fmt.Errorf("replay deferred: output has no room for this page"))
+	if err := s.writeReplayPage(req, page); err != nil {
+		if errors.Is(err, errReplayFrameLimit) {
+			s.respondReplayCannotFit(req, page, rest)
+			return
+		}
+		s.respond(req, nil, err)
 	}
+}
+
+func replayCannotFitMessage(seq uint64) string {
+	return fmt.Sprintf("replay page cannot fit the output frame limit at sequence %d (pass after_sequence=%d to skip)", seq, seq)
 }
 
 func (s *Server) respondReplayCannotFit(req Request, page replayPage, rest []replayEvent) {
 	if len(rest) == 0 {
-		s.respond(req, nil, fmt.Errorf("replay page cannot fit the output frame limit"))
+		errMsg := "replay page cannot fit the output frame limit"
+		full := map[string]any{
+			"connection_id":       page.ConnectionID,
+			"session":             page.Session,
+			"next_after_sequence": page.NextAfterSequence,
+			"has_more":            false,
+			"latest_sequence":     page.LatestSequence,
+		}
+		minimal := map[string]any{
+			"next_after_sequence": page.NextAfterSequence,
+			"has_more":            false,
+			"latest_sequence":     page.LatestSequence,
+		}
+		s.sendStructuredReplayError(req, errMsg, full, minimal)
 		return
 	}
 	failedSeq := rest[0].sequence
-	errMsg := fmt.Sprintf("replay page cannot fit the output frame limit at sequence %d (pass after_sequence=%d to skip)", failedSeq, failedSeq)
-	data := map[string]any{
+	errMsg := replayCannotFitMessage(failedSeq)
+	full := map[string]any{
 		"connection_id":       page.ConnectionID,
 		"session":             page.Session,
 		"sequence":            failedSeq,
@@ -1073,21 +1101,50 @@ func (s *Server) respondReplayCannotFit(req Request, page replayPage, rest []rep
 		"has_more":            len(rest) > 1,
 		"latest_sequence":     page.LatestSequence,
 	}
-	resp := Response{ID: req.ID, Type: "error", Error: errMsg, Data: data}
-	if line, err := encodeLine(Response{ID: req.ID, Type: "error", Sequence: math.MaxUint64, Error: errMsg, Data: data}); err != nil || len(line) > maxOutputFrameBytes {
-		minimal := map[string]any{
-			"sequence":            failedSeq,
-			"next_after_sequence": failedSeq,
-			"has_more":            len(rest) > 1,
-			"latest_sequence":     page.LatestSequence,
-		}
-		if mLine, mErr := encodeLine(Response{ID: req.ID, Type: "error", Sequence: math.MaxUint64, Error: errMsg, Data: minimal}); mErr == nil && len(mLine) <= maxOutputFrameBytes {
-			resp.Data = minimal
-		} else {
-			resp.Data = nil
+	minimal := map[string]any{
+		"sequence":            failedSeq,
+		"next_after_sequence": failedSeq,
+		"has_more":            len(rest) > 1,
+		"latest_sequence":     page.LatestSequence,
+	}
+	s.sendStructuredReplayError(req, errMsg, full, minimal)
+}
+
+func (s *Server) sendStructuredReplayError(req Request, errMsg string, full, minimal map[string]any) {
+	fits := func(resp Response) bool {
+		probe := resp
+		probe.Sequence = math.MaxUint64
+		line, err := encodeLine(probe)
+		return err == nil && len(line) <= maxOutputFrameBytes
+	}
+	if full != nil {
+		resp := Response{ID: req.ID, Type: "error", Error: errMsg, Data: full}
+		if fits(resp) {
+			s.writeJSON(resp)
+			return
 		}
 	}
-	s.writeJSON(resp)
+	if minimal != nil {
+		resp := Response{ID: req.ID, Type: "error", Error: errMsg, Data: minimal}
+		if fits(resp) {
+			s.writeJSON(resp)
+			return
+		}
+		noID := Response{Type: "error", Error: errMsg, Data: minimal}
+		if fits(noID) {
+			s.writeJSON(noID)
+			return
+		}
+	}
+	s.writeJSON(Response{ID: req.ID, Type: "error", Error: errMsg})
+}
+
+type listConnectionsPage struct {
+	Session             string                    `json:"session"`
+	ReplayLog           string                    `json:"replay_log,omitempty"`
+	Connections         []replayConnectionSummary `json:"connections"`
+	HasMore             bool                      `json:"has_more"`
+	NextAfterConnection string                    `json:"next_after_connection,omitempty"`
 }
 
 func (s *Server) handleListConnections(req Request) {
@@ -1189,23 +1246,98 @@ func (s *Server) handleListConnections(req Request) {
 		}
 	}
 
+	if req.AfterConnection != "" {
+		idx := -1
+		for i, c := range out {
+			if c.ConnectionID == req.AfterConnection {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			s.respond(req, nil, fmt.Errorf("unknown after_connection %q", req.AfterConnection))
+			return
+		}
+		out = out[idx+1:]
+	}
+
 	health := fileHealth
 	if isLiveSession {
 		health = liveHealth
 	} else if pendingFailed {
 		health = replayHealthFailed
 	}
-	s.respond(req, map[string]any{
-		"session":     sessionID,
-		"replay_log":  health,
-		"connections": out,
-	}, nil)
+	page := listConnectionsPage{
+		Session:     sessionID,
+		ReplayLog:   health,
+		Connections: []replayConnectionSummary{},
+	}
+	empty := page
+	empty.HasMore = true
+	envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
+	if envErr != nil {
+		s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
+		return
+	}
+	// Reserve room for "has_more":false (+1 byte over true) and optional next_after_connection.
+	interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
+	if interior < 0 {
+		interior = 0
+	}
+	used := 0
+	for i, conn := range out {
+		encodedConn, mErr := json.Marshal(conn)
+		if mErr != nil {
+			s.respond(req, nil, mErr)
+			return
+		}
+		extra := len(encodedConn)
+		if len(page.Connections) > 0 {
+			extra++
+		}
+		nextFieldLen := 0
+		if i < len(out)-1 {
+			if nextJSON, nErr := json.Marshal(conn.ConnectionID); nErr == nil {
+				nextFieldLen = len(`,"next_after_connection":`) + len(nextJSON)
+			}
+		}
+		if used+extra+nextFieldLen > interior {
+			page.HasMore = true
+			break
+		}
+		page.Connections = append(page.Connections, conn)
+		page.HasMore = i < len(out)-1
+		if page.HasMore {
+			page.NextAfterConnection = conn.ConnectionID
+		} else {
+			page.NextAfterConnection = ""
+		}
+		used += extra
+	}
+	for len(page.Connections) > 0 && !responseDataFits(req, page) {
+		page.Connections = page.Connections[:len(page.Connections)-1]
+		page.HasMore = true
+		if n := len(page.Connections); n > 0 {
+			page.NextAfterConnection = page.Connections[n-1].ConnectionID
+		} else {
+			page.NextAfterConnection = ""
+		}
+	}
+	if !responseDataFits(req, page) || (page.HasMore && len(page.Connections) == 0) {
+		s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
+		return
+	}
+	s.writeJSON(Response{ID: req.ID, Type: "response", Data: page})
 }
 
 // replayPageFits reports whether page, once encoded as this request's
 // response, stays inside one output frame.
 func replayPageFits(req Request, page replayPage) bool {
-	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
+	return responseDataFits(req, page)
+}
+
+func responseDataFits(req Request, data any) bool {
+	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: data})
 	return err == nil && len(line) <= maxOutputFrameBytes
 }
 
@@ -3473,11 +3605,16 @@ func eventTypeOf(v any) string {
 	return ev.Type
 }
 
+var (
+	errReplayFrameLimit = errors.New("replay page cannot fit the output frame limit")
+	errReplayDeferred   = errors.New("replay deferred: output has no room for this page")
+)
+
 // writeReplayPage sends one replay response only when the encoded page fits
 // both the frame cap and the bytes still waiting on stdout. It does not
 // detach the connection when the page does not fit; the caller returns an
-// error the client can retry.
-func (s *Server) writeReplayPage(req Request, page replayPage) bool {
+// error the client can retry or skip.
+func (s *Server) writeReplayPage(req Request, page replayPage) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	// Held frames are already committed. Send the ones that fit before judging
@@ -3486,12 +3623,15 @@ func (s *Server) writeReplayPage(req Request, page replayPage) bool {
 	s.flushHeldLocked()
 	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: page})
 	if err != nil || len(line) > maxOutputFrameBytes {
-		return false
+		return errReplayFrameLimit
 	}
 	if s.output != nil && !s.output.canAdmit(len(line), true) {
-		return false
+		return errReplayDeferred
 	}
-	return s.writeFrameLocked(Response{ID: req.ID, Type: "response", Data: page})
+	if !s.writeFrameLocked(Response{ID: req.ID, Type: "response", Data: page}) {
+		return errReplayDeferred
+	}
+	return nil
 }
 
 // retainReplayEvent records an encoded event while writeMu is held.

@@ -202,7 +202,7 @@ echoed in the response):
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
   compact trigger uses), and `replay_log` (`ok`, `capped`, or `failed`).
-- `list_connections` `{"session":"<id>"}` → `{"session":"<id>","replay_log":"ok"|"capped"|"failed","connections":[{"connection_id":"<id>","current":bool,"oldest_sequence":N,"latest_sequence":N,"truncated":bool}]}`. Lists connection IDs recorded in the session's durable replay log (in log order) plus the active connection (`current: true`), without taking the session writer lock. Omit `session` for the current session; an unknown session id is an error.
+- `list_connections` `{"session":"<id>","after_connection":"<conn_id>"}` → `{"session":"<id>","replay_log":"ok"|"capped"|"failed","has_more":false,"next_after_connection":"...","connections":[{"connection_id":"<id>","current":bool,"oldest_sequence":N,"latest_sequence":N,"truncated":bool}]}`. Lists connection IDs recorded in the session's durable replay log (in log order) plus the active connection (`current: true`), without taking the session writer lock. Omit `session` for the current session; an unknown session id is an error. Results page automatically to fit the 8 MiB frame limit: when `has_more` is `true`, pass `next_after_connection` as `after_connection` on the next request.
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
   returns buffered events after that sequence in order, with `connection_id`,
   `session`, `oldest_sequence`, `latest_sequence`, `output_open`, `replay_log`,

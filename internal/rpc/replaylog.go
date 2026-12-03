@@ -940,7 +940,7 @@ func listReplayConnections(sessionID string) (conns []replayConnectionSummary, h
 		if len(st.events) > 0 {
 			oldest = st.events[0].sequence
 		}
-		latest := max(st.latest, st.evicted)
+		latest := max(st.latest, st.evicted, st.capAt)
 		if st.capAt > 0 {
 			health = replayHealthCapped
 		}
