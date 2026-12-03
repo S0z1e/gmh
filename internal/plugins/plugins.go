@@ -959,10 +959,10 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 		select {
 		case <-p.pendingStop.done:
 			// The cancelled call finished unwinding: reset and reuse its runtime.
+			// Preserve any active failed-load backoff until a rebuild actually installs.
 			p.rt.ClearInterrupt()
 			p.rt.ResetAllocation()
 			p.pendingStop = nil
-			p.clearRestartFailure()
 		default:
 			if err := p.restartLocked(ctx); err != nil {
 				return err
