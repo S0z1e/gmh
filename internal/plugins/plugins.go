@@ -71,6 +71,14 @@ const (
 	// The cap applies only while those goroutines are still unwinding: once they
 	// finish, the count drops and rebuilds are allowed again even if the window expired.
 	maxLeakedRuntimes = 4
+	// reloadStopGrace bounds how long a rebuild wait stays open after loadCtx
+	// expires and calls Interrupt, so a load stuck in a blocking host call cannot
+	// hang callers or keep the detached-rebuild window open forever.
+	reloadStopGrace = 500 * time.Millisecond
+	// failedRestartBaseBackoff and failedRestartMaxBackoff bound how often
+	// ensureReadyLocked retries a plugin whose entry fails to reload.
+	failedRestartBaseBackoff = time.Second
+	failedRestartMaxBackoff  = 5 * time.Minute
 	// MaxStoreBytes caps one file in a plugin's data dir, read or written.
 	MaxStoreBytes = 1 << 20
 	// MaxObservationRunes caps one plugin tool's observation text.
@@ -146,19 +154,20 @@ type Plugin struct {
 	restartTimes []time.Time
 	leakedMu     sync.Mutex
 	leaked       int // abandoned wedged call goroutines still unwinding
-	// observeMu publishes restart outcomes to tests. Production never waits on it.
-	observeMu sync.Mutex
-	observers []chan restartEvent
-	// restartGate and restartReady are test hooks. Production leaves both nil.
-	// restartGate runs in the restart goroutine before loadOne. restartReady
-	// runs after a load has been received and before it is installed, so a
-	// test can cancel once the result and the caller's context are both ready.
-	restartGate  func()
-	restartReady func()
-	// detachMu guards the single rebuild whose caller already returned.
-	// A second attempt is refused until that one has been joined.
+	// pendingStop tracks a cancelled call that was still running past
+	// interruptGrace. Cancellation never sets broken; the next call either
+	// reuses this runtime once it finishes unwinding or replaces it.
+	pendingStop *leakedCall
+	// restartObserver is nil in production; tests attach an observer to
+	// synchronize or assert on runtime rebuild steps.
+	restartObserver restartObserver
+	// detachMu guards detachInFlight (the single detached rebuild whose caller
+	// already returned) and the failed-load backoff state.
 	detachMu       sync.Mutex
 	detachInFlight bool
+	failedRestarts int
+	nextRestartAt  time.Time
+	lastRestartErr error
 	// registry is the owning registry: setMode/getMode read its
 	// ModeSetter/ModeGetter, which app.Setup wires after Load.
 	registry *Registry
@@ -441,6 +450,12 @@ func loadOne(ctx context.Context, reg *Registry, dir string) (*Plugin, error) {
 		MemoryLimit:        DefaultMemoryLimit,
 		DisableDynamicCode: true,
 	})
+	loaded := false
+	defer func() {
+		if !loaded {
+			closeRuntime(p.rt)
+		}
+	}()
 	if err := p.installHostAPI(); err != nil {
 		return nil, fmt.Errorf("install host API: %w", err)
 	}
@@ -458,6 +473,7 @@ func loadOne(ctx context.Context, reg *Registry, dir string) (*Plugin, error) {
 		return nil, err
 	}
 	p.loading = false
+	loaded = true
 	return p, nil
 }
 
@@ -939,14 +955,46 @@ func hookResultString(p *Plugin, res any) (string, bool) {
 }
 
 func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
+	if p.pendingStop != nil {
+		select {
+		case <-p.pendingStop.done:
+			// The cancelled call finished unwinding: reset and reuse its runtime.
+			// Preserve any active failed-load backoff until a rebuild actually installs.
+			p.rt.ClearInterrupt()
+			p.rt.ResetAllocation()
+			p.pendingStop = nil
+		default:
+			if err := p.restartLocked(ctx); err != nil {
+				return err
+			}
+			p.retirePendingStopLocked()
+		}
+	}
 	if !p.broken {
 		return nil
 	}
-	if p.tryRestartLocked(ctx) {
-		p.broken = false
-		return nil
+	if err := p.restartLocked(ctx); err != nil {
+		return err
 	}
-	return fmt.Errorf("plugin %s is unusable after a call that never stopped; restart the harness", p.Name)
+	p.broken = false
+	return nil
+}
+
+func (p *Plugin) retirePendingStopLocked() {
+	if p.pendingStop == nil {
+		return
+	}
+	lc := p.pendingStop
+	p.pendingStop = nil
+	lc.mu.Lock()
+	alreadyFinished := lc.finished
+	if !alreadyFinished {
+		lc.abandoned = true
+	}
+	lc.mu.Unlock()
+	if alreadyFinished {
+		closeRuntime(lc.rt)
+	}
 }
 
 // errPluginCancelled is a responsive user or harness cancellation. It is not
@@ -1140,22 +1188,69 @@ func (p *Plugin) leakedCount() int {
 	return n
 }
 
+// leakedCall tracks a cancelled call that did not stop within interruptGrace.
+// If it finishes before the next call needs the runtime, that runtime is reused;
+// otherwise the next call replaces it and marks abandoned so the background
+// waiter closes it on unwind.
+type leakedCall struct {
+	rt        *moejs.Runtime
+	done      chan struct{}
+	mu        sync.Mutex
+	finished  bool
+	abandoned bool
+}
+
+func (p *Plugin) trackLeaked(wait func() *moejs.Runtime) {
+	p.leakedMu.Lock()
+	p.leaked++
+	p.leakedMu.Unlock()
+	go func() {
+		if rt := wait(); rt != nil {
+			closeRuntime(rt)
+		}
+		p.leakedMu.Lock()
+		p.leaked--
+		p.leakedMu.Unlock()
+		p.publishRestart(restartLeakedFreed)
+	}()
+}
+
 // noteLeaked tracks an abandoned call until it unwinds. The count dropping
 // below the cap is what lets the next call rebuild: nothing retries on its
 // own when the goroutine finishes, including after pluginRestartWindow has
 // elapsed. The caller holds p.mu, so the goroutine must not take it.
 func (p *Plugin) noteLeaked(rt *moejs.Runtime, done chan callResult) {
-	p.leakedMu.Lock()
-	p.leaked++
-	p.leakedMu.Unlock()
-	go func() {
+	p.trackLeaked(func() *moejs.Runtime {
 		<-done
-		closeRuntime(rt)
-		p.leakedMu.Lock()
-		p.leaked--
-		p.leakedMu.Unlock()
-		p.publishRestart(restartEvent{kind: restartLeakedFreed})
-	}()
+		return rt
+	})
+}
+
+func (p *Plugin) noteLeakedReusable(rt *moejs.Runtime, done chan callResult) *leakedCall {
+	lc := &leakedCall{rt: rt, done: make(chan struct{})}
+	p.trackLeaked(func() *moejs.Runtime {
+		<-done
+		lc.mu.Lock()
+		lc.finished = true
+		closeRT := lc.abandoned
+		lc.mu.Unlock()
+		close(lc.done)
+		if closeRT {
+			return rt
+		}
+		return nil
+	})
+	return lc
+}
+
+func (p *Plugin) noteLeakedReload(done <-chan reloadResult) {
+	p.trackLeaked(func() *moejs.Runtime {
+		res := <-done
+		if res.plugin != nil {
+			return res.plugin.rt
+		}
+		return nil
+	})
 }
 
 // interruptAndWait stops a runaway call, then waits for it to
@@ -1165,9 +1260,9 @@ func (p *Plugin) noteLeaked(rt *moejs.Runtime, done chan callResult) {
 // cleared here. If the call never stops, the runtime is wedged.
 // A responsive cancellation (the call stops inside interruptGrace)
 // is not a wedge: the runtime is cleared and reused, and the plugin
-// is not marked broken. Only a call that is still running after the
-// grace period abandons the runtime; the plugin is marked broken
-// only when that abandoned runtime cannot be replaced.
+// is not marked broken. Cancellation never sets broken even if the
+// call stops after interruptGrace: the runtime is parked in pendingStop
+// so the next call can reuse or replace it.
 func (p *Plugin) interruptAndWait(ctx context.Context, done chan callResult, cause error) {
 	oldRT := p.rt
 	oldRT.Interrupt(cause)
@@ -1178,17 +1273,20 @@ func (p *Plugin) interruptAndWait(ctx context.Context, done chan callResult, cau
 		oldRT.ClearInterrupt()
 		oldRT.ResetAllocation()
 	case <-timer.C:
+		if errors.Is(cause, errPluginCancelled) || ctx.Err() != nil {
+			p.pendingStop = p.noteLeakedReusable(oldRT, done)
+			return
+		}
 		// Still running after the grace period: the runtime is wedged.
-		// User cancellation that already returned above is not this case.
 		p.noteLeaked(oldRT, done)
-		if !p.tryRestartLocked(ctx) {
+		if err := p.restartLocked(ctx); err != nil {
 			p.broken = true
 		}
 	}
 }
 
 // restartKind is the outcome of one rebuild attempt or one abandoned call
-// unwinding. Tests subscribe; production publishes and moves on.
+// unwinding.
 type restartKind int
 
 const (
@@ -1198,57 +1296,43 @@ const (
 	restartLeakedFreed
 )
 
-type restartEvent struct {
-	kind restartKind
+type restartObserver interface {
+	beforeLoad()
+	beforeInstall()
+	onEvent(kind restartKind)
 }
 
-func (p *Plugin) publishRestart(ev restartEvent) {
-	p.observeMu.Lock()
-	defer p.observeMu.Unlock()
-	kept := p.observers[:0]
-	for _, ch := range p.observers {
-		select {
-		case ch <- ev:
-			// Leaked-cap watchers outlive one unwind. Every other outcome is
-			// one-shot, so that subscriber is dropped once it has its event.
-			if ev.kind == restartLeakedFreed {
-				kept = append(kept, ch)
-			}
-		default:
-			// A full buffer means this subscriber already holds every event
-			// it asked to see. Drop it instead of blocking the publisher
-			// (the caller may hold p.mu).
-		}
+func (p *Plugin) publishRestart(kind restartKind) {
+	if p.restartObserver != nil {
+		p.restartObserver.onEvent(kind)
 	}
-	p.observers = kept
 }
 
-// watchRestart reports restart outcomes. The buffer holds one event per
-// abandoned runtime so concurrent unwinds are not lost. Test-only:
-// production callers publish and return.
-func (p *Plugin) watchRestart() <-chan restartEvent {
-	ch := make(chan restartEvent, maxLeakedRuntimes)
-	p.observeMu.Lock()
-	p.observers = append(p.observers, ch)
-	p.observeMu.Unlock()
-	return ch
-}
-
-// tryRestartLocked abandons a wedged runtime and rebuilds a fresh instance.
+// restartLocked abandons a wedged runtime and rebuilds a fresh instance.
 // Only a rebuild that installs a runtime consumes the successful-restart
 // allowance (maxPluginRestarts within pluginRestartWindow). Compile, load,
-// and registration failures do not. A cancelled attempt returns without
-// consuming it either; its goroutine is still joined and a late success is
-// discarded instead of installed after the caller has moved on.
+// registration, and timeout failures do not consume that allowance, and instead
+// trigger exponential backoff in ensureReadyLocked. A cancelled attempt returns
+// without consuming it either; its goroutine is still joined and a late success
+// is discarded instead of installed after the caller has moved on.
 // The caller holds p.mu.
-func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
+func (p *Plugin) restartLocked(ctx context.Context) error {
 	// An already-cancelled caller has nothing to race against. Starting a
 	// load here would only add a goroutine that the caller cannot use.
-	if p.Dir == "" || ctx.Err() != nil {
-		return false
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if p.leakedCount() >= maxLeakedRuntimes || p.detachBusy() {
-		return false
+	if p.Dir == "" {
+		return fmt.Errorf("plugin %s is unusable (no plugin directory to rebuild); restart the harness", p.Name)
+	}
+	if p.detachBusy() {
+		return fmt.Errorf("plugin %s runtime rebuild in progress; retry", p.Name)
+	}
+	if nextAt, lastErr, limited := p.restartBackoff(time.Now()); limited {
+		return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, lastErr, formatRetryWait(time.Until(nextAt)))
+	}
+	if n := p.leakedCount(); n >= maxLeakedRuntimes {
+		return fmt.Errorf("plugin %s runtime has %d wedged calls unwinding; retry", p.Name, n)
 	}
 	now := time.Now()
 	cutoff := now.Add(-pluginRestartWindow)
@@ -1260,33 +1344,47 @@ func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
 	}
 	p.restartTimes = kept
 	if len(p.restartTimes) >= maxPluginRestarts {
-		return false
+		wait := formatRetryWait(p.restartTimes[0].Add(pluginRestartWindow).Sub(now))
+		return fmt.Errorf("plugin %s runtime rebuild limit reached (%d/%d in %s); retry in %s", p.Name, maxPluginRestarts, maxPluginRestarts, pluginRestartWindow, wait)
 	}
 	// The load has its own deadline. It does not inherit the caller's
 	// context: a caller that is already cancelled, or that cancels while
 	// the load is in flight, still lets the load finish so a late success
-	// can be joined and discarded instead of installed. finishRestart is
-	// the only thing that cancels this context, and only after the result
-	// has been received, so the deadline is not cut short by the caller.
+	// can be joined and discarded instead of installed. Once loadCtx expires,
+	// we wait at most reloadStopGrace so a blocking host call cannot hang a
+	// caller without a deadline or pin the detached-rebuild window forever.
 	loadCtx, cancel := context.WithTimeout(context.Background(), interruptGrace)
 	done := make(chan reloadResult, 1)
 	reg, dir := p.registry, p.Dir
+	obs := p.restartObserver
 	go func() {
-		if p.restartGate != nil {
-			p.restartGate()
+		if obs != nil {
+			obs.beforeLoad()
 		}
 		fresh, err := loadOne(loadCtx, reg, dir)
 		done <- reloadResult{fresh, err}
 	}()
-	var fresh *Plugin
+	var result reloadResult
 	select {
-	case result := <-done:
+	case result = <-done:
 		cancel()
-		if result.err != nil {
-			p.failRestart(result.err)
-			return false
+	case <-loadCtx.Done():
+		cancel()
+		stopDeadline := time.Now().Add(reloadStopGrace)
+		grace := time.NewTimer(reloadStopGrace)
+		select {
+		case result = <-done:
+			grace.Stop()
+		case <-ctx.Done():
+			grace.Stop()
+			fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart stopped: %v\n", p.Name, ctx.Err())
+			p.setDetach()
+			go p.finishRestart(done, cancel, loadCtx, stopDeadline)
+			return ctx.Err()
+		case <-grace.C:
+			p.noteLeakedReload(done)
+			return p.recordAndFailRestart(fmt.Errorf("load timed out after %s", interruptGrace))
 		}
-		fresh = result.plugin
 	case <-ctx.Done():
 		// The caller left while this load was in flight. Join it without
 		// installing it. Cancel only once its own deadline passes, so a
@@ -1296,30 +1394,40 @@ func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
 		// the next attempt observes.
 		fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart stopped: %v\n", p.Name, ctx.Err())
 		p.setDetach()
-		go p.finishRestart(done, cancel, loadCtx)
-		return false
+		go p.finishRestart(done, cancel, loadCtx, time.Time{})
+		return ctx.Err()
 	}
-	if p.restartReady != nil {
-		p.restartReady()
+	if result.err != nil {
+		return p.recordAndFailRestart(result.err)
+	}
+	fresh := result.plugin
+	if obs != nil {
+		obs.beforeInstall()
 	}
 	if !p.sameRegistrations(fresh) {
 		closeRuntime(fresh.rt)
-		p.failRestart(errors.New("registrations changed"))
-		return false
+		return p.recordAndFailRestart(errors.New("registrations changed"))
 	}
-	if ctx.Err() != nil {
+	if err := ctx.Err(); err != nil {
 		// Completed in the same instant the caller cancelled. Installing now
 		// would race the caller's view of failure, so discard it.
 		p.discardRestart(fresh)
-		return false
+		return err
 	}
 	p.installRestartLocked(fresh, now)
-	p.publishRestart(restartEvent{kind: restartInstalled})
-	return true
+	p.clearRestartFailure()
+	p.publishRestart(restartInstalled)
+	return nil
+}
+
+func (p *Plugin) recordAndFailRestart(err error) error {
+	backoff := p.recordRestartFailure(time.Now(), err)
+	p.failRestart(err)
+	return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, err, formatRetryWait(backoff))
 }
 
 func (p *Plugin) failRestart(err error) {
-	p.publishRestart(restartEvent{kind: restartFailed})
+	p.publishRestart(restartFailed)
 	fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart failed: %v\n", p.Name, err)
 }
 
@@ -1327,7 +1435,7 @@ func (p *Plugin) discardRestart(fresh *Plugin) {
 	if fresh != nil {
 		closeRuntime(fresh.rt)
 	}
-	p.publishRestart(restartEvent{kind: restartDiscarded})
+	p.publishRestart(restartDiscarded)
 	fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart discarded after cancellation\n", p.Name)
 }
 
@@ -1356,21 +1464,90 @@ func (p *Plugin) clearDetach() {
 	p.detachMu.Unlock()
 }
 
+func (p *Plugin) recordRestartFailure(now time.Time, err error) time.Duration {
+	p.detachMu.Lock()
+	defer p.detachMu.Unlock()
+	p.failedRestarts++
+	backoff := failedRestartBackoff(p.failedRestarts)
+	p.nextRestartAt = now.Add(backoff)
+	p.lastRestartErr = err
+	return backoff
+}
+
+func (p *Plugin) clearRestartFailure() {
+	p.detachMu.Lock()
+	p.failedRestarts = 0
+	p.nextRestartAt = time.Time{}
+	p.lastRestartErr = nil
+	p.detachMu.Unlock()
+}
+
+func (p *Plugin) restartBackoff(now time.Time) (time.Time, error, bool) {
+	p.detachMu.Lock()
+	defer p.detachMu.Unlock()
+	if p.nextRestartAt.IsZero() || !now.Before(p.nextRestartAt) {
+		return time.Time{}, nil, false
+	}
+	return p.nextRestartAt, p.lastRestartErr, true
+}
+
+func failedRestartBackoff(failures int) time.Duration {
+	if failures <= 1 {
+		return failedRestartBaseBackoff
+	}
+	d := failedRestartBaseBackoff
+	for range failures - 1 {
+		d *= 2
+		if d >= failedRestartMaxBackoff {
+			return failedRestartMaxBackoff
+		}
+	}
+	return d
+}
+
+func formatRetryWait(d time.Duration) string {
+	if d <= time.Second {
+		return time.Second.String()
+	}
+	return d.Round(time.Second).String()
+}
+
 // finishRestart joins a rebuild whose caller already returned. A result that
-// arrives before loadCtx's deadline is dropped as-is, including a success,
-// which is not installed. When the deadline passes first, the load is
-// interrupted and that failure is joined too. The single-flight flag is
-// cleared before the outcome is published, so a waiter that starts another
-// rebuild is not refused for a load that has already finished.
-func (p *Plugin) finishRestart(done <-chan reloadResult, cancel context.CancelFunc, loadCtx context.Context) {
+// arrives before loadCtx's deadline (plus reloadStopGrace) is dropped as-is,
+// including a success, which is not installed. If the load still has not
+// returned after reloadStopGrace, it is tracked as leaked, the single-flight
+// flag is cleared, and the outcome is published.
+func (p *Plugin) finishRestart(done <-chan reloadResult, cancel context.CancelFunc, loadCtx context.Context, stopDeadline time.Time) {
 	var result reloadResult
+	var timedOut bool
 	select {
 	case result = <-done:
 	case <-loadCtx.Done():
 		cancel()
-		result = <-done
+		wait := reloadStopGrace
+		if !stopDeadline.IsZero() {
+			wait = max(time.Until(stopDeadline), 0)
+		}
+		grace := time.NewTimer(wait)
+		select {
+		case result = <-done:
+			grace.Stop()
+		case <-grace.C:
+			timedOut = true
+		}
 	}
 	cancel()
+	if timedOut {
+		err := fmt.Errorf("load timed out after %s", interruptGrace)
+		p.noteLeakedReload(done)
+		p.recordRestartFailure(time.Now(), err)
+		p.clearDetach()
+		p.failRestart(err)
+		return
+	}
+	if result.err != nil {
+		p.recordRestartFailure(time.Now(), result.err)
+	}
 	p.clearDetach()
 	if result.err != nil {
 		p.failRestart(result.err)
