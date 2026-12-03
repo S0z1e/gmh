@@ -541,11 +541,6 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	if err != nil {
 		return nil, llm.Usage{}, fmt.Errorf("preserve compaction facts: %w", err)
 	}
-	if hasCheckpointFacts(beforeTask) {
-		if err := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); err != nil {
-			return nil, llm.Usage{}, err
-		}
-	}
 	archiveName := ""
 	if c.Session != nil {
 		archiveName = fmt.Sprintf("%s-pre-compact-%d", c.Session.ID, time.Now().UnixNano())
@@ -556,7 +551,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			return nil, llm.Usage{}, err
 		}
 	}
-	if err := c.reportCheckpointEviction("checkpoint", evicted); err != nil {
+	if err := c.reportCheckpointFoldEvictions(beforeTask, beforeEvicted, evicted); err != nil {
 		return nil, llm.Usage{}, err
 	}
 	facts, err := checkpointMessage(state)

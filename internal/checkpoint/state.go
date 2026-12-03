@@ -25,6 +25,8 @@ const (
 	MaxTextBytes                = 64 << 10
 	MaxConstraintBytes          = 64 << 10
 	MaxConstraintEntries        = 128
+	MaxMemberToolBytes          = 64
+	MaxMemberCommandBytes       = 128
 	MaxMemberPreviewBytes       = 256
 	AggregateFailureFingerprint = "checkpoint:aggregated_unresolved_failures"
 )
@@ -206,10 +208,11 @@ type EvictionStats struct {
 	Decisions           int `json:"decisions,omitempty"`
 	InterruptedFailures int `json:"interrupted_failures,omitempty"`
 	Failures            int `json:"failures,omitempty"`
+	MemberPreviews      int `json:"member_previews,omitempty"`
 }
 
 func (e EvictionStats) Total() int {
-	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures
+	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures + e.MemberPreviews
 }
 
 func (e *EvictionStats) Add(other EvictionStats) {
@@ -219,11 +222,12 @@ func (e *EvictionStats) Add(other EvictionStats) {
 	e.Decisions += other.Decisions
 	e.InterruptedFailures += other.InterruptedFailures
 	e.Failures += other.Failures
+	e.MemberPreviews += other.MemberPreviews
 }
 
 func (e EvictionStats) String() string {
-	return fmt.Sprintf("constraints=%d artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d",
-		e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures)
+	return fmt.Sprintf("constraints=%d artifacts=%d jobs=%d decisions=%d interrupted_failures=%d failures=%d member_previews=%d",
+		e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures, e.MemberPreviews)
 }
 
 // MergeWithEviction behaves like Merge, but deduplicates and bounds older
@@ -491,7 +495,7 @@ func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool 
 	if compactOneFailure(s, stats) {
 		return true
 	}
-	if stripOldestMemberPreview(s) {
+	if stripOldestMemberPreview(s, stats) {
 		return true
 	}
 	if evictConstraints && evictOneOldestConstraint(s, stats) {
@@ -554,8 +558,8 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 		Interrupted: victim.Interrupted,
 		Count:       victim.Count,
 		Seq:         victim.Seq,
-		Tool:        victim.Tool,
-		Command:     victim.Command,
+		Tool:        truncateUTF8Prefix(victim.Tool, MaxMemberToolBytes),
+		Command:     truncateUTF8Prefix(victim.Command, MaxMemberCommandBytes),
 		Preview:     compactExcerptPreview(victim.Output, MaxMemberPreviewBytes),
 	})
 	if victim.Interrupted {
@@ -577,50 +581,87 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	return true
 }
 
-func stripOldestMemberPreview(s *State) bool {
+// stripOldestMemberPreview frees space by removing cached metadata/previews in
+// sequence order (oldest Seq first), while preserving the latest backup member's
+// preview (and keeping ExcerptFingerprint redundant preview strippable only after
+// older backups, or failing closed if no backup preview would remain).
+func stripOldestMemberPreview(s *State, stats *EvictionStats) bool {
 	for i := range s.Failures {
-		if !s.Failures[i].Aggregate {
+		agg := &s.Failures[i]
+		if !agg.Aggregate || len(agg.Members) == 0 {
 			continue
 		}
-		for j := range s.Failures[i].Members {
-			m := &s.Failures[i].Members[j]
-			if m.Preview != "" || m.Command != "" || m.Tool != "" {
-				s.Failures[i].Members = slices.Clone(s.Failures[i].Members)
-				s.Failures[i].Members[j].Preview = ""
-				s.Failures[i].Members[j].Command = ""
-				s.Failures[i].Members[j].Tool = ""
-				return true
+		// Protect the latest non-supplier member's preview so resolving the
+		// current ExcerptFingerprint always has a current unresolved excerpt.
+		protectedIdx := -1
+		var maxBackupSeq int64 = -1
+		for j, m := range agg.Members {
+			if m.Fingerprint == agg.ExcerptFingerprint {
+				continue
+			}
+			if m.Seq >= maxBackupSeq {
+				maxBackupSeq = m.Seq
+				protectedIdx = j
 			}
 		}
+		victimIdx := -1
+		for j, m := range agg.Members {
+			if j == protectedIdx {
+				continue
+			}
+			if m.Preview == "" && m.Command == "" && m.Tool == "" {
+				continue
+			}
+			if victimIdx < 0 || m.Seq < agg.Members[victimIdx].Seq {
+				victimIdx = j
+			}
+		}
+		if victimIdx < 0 {
+			continue
+		}
+		agg.Members = slices.Clone(agg.Members)
+		agg.Members[victimIdx].Preview = ""
+		agg.Members[victimIdx].Command = ""
+		agg.Members[victimIdx].Tool = ""
+		recordEviction(s, stats, func(e *EvictionStats) { e.MemberPreviews++ })
+		return true
 	}
 	return false
+}
+
+func truncateUTF8Prefix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func truncateUTF8Suffix(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 0 {
+		return ""
+	}
+	start := len(s) - n
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func compactExcerptPreview(ex Excerpt, limit int) string {
 	if limit < 8 || (ex.Head == "" && ex.Tail == "") {
 		return ""
 	}
-	trimPrefix := func(s string, n int) string {
-		if len(s) <= n {
-			return s
-		}
-		for n > 0 && !utf8.RuneStart(s[n]) {
-			n--
-		}
-		return s[:n]
-	}
-	trimSuffix := func(s string, n int) string {
-		if len(s) <= n {
-			return s
-		}
-		start := len(s) - n
-		for start < len(s) && !utf8.RuneStart(s[start]) {
-			start++
-		}
-		return s[start:]
-	}
 	if ex.Tail == "" {
-		return trimPrefix(ex.Head, limit)
+		return truncateUTF8Prefix(ex.Head, limit)
 	}
 	const sep = "\n...\n"
 	if len(ex.Head)+len(sep)+len(ex.Tail) <= limit {
@@ -628,9 +669,9 @@ func compactExcerptPreview(ex Excerpt, limit int) string {
 	}
 	avail := limit - len(sep)
 	if avail < 2 {
-		return trimPrefix(ex.Head, limit)
+		return truncateUTF8Prefix(ex.Head, limit)
 	}
-	return trimPrefix(ex.Head, avail/2) + sep + trimSuffix(ex.Tail, avail-avail/2)
+	return truncateUTF8Prefix(ex.Head, avail/2) + sep + truncateUTF8Suffix(ex.Tail, avail-avail/2)
 }
 
 func constraintsBytes(constraints []Text) int {
@@ -1321,7 +1362,7 @@ func (s State) validate() error {
 		}
 	}
 	if s.Evictions != nil {
-		if s.Evictions.Constraints < 0 || s.Evictions.Artifacts < 0 || s.Evictions.Jobs < 0 || s.Evictions.Decisions < 0 || s.Evictions.InterruptedFailures < 0 || s.Evictions.Failures < 0 || s.Evictions.Total() == 0 {
+		if s.Evictions.Constraints < 0 || s.Evictions.Artifacts < 0 || s.Evictions.Jobs < 0 || s.Evictions.Decisions < 0 || s.Evictions.InterruptedFailures < 0 || s.Evictions.Failures < 0 || s.Evictions.MemberPreviews < 0 || s.Evictions.Total() == 0 {
 			return fmt.Errorf("invalid checkpoint eviction counts")
 		}
 	}

@@ -202,17 +202,18 @@ func (c *Config) compactState(history []llm.Message) (state, beforeTask checkpoi
 	var evicted, beforeEvicted checkpoint.EvictionStats
 	state, beforeTask, task, evicted, beforeEvicted, err = c.compactStateWithStats(history)
 	if err == nil {
-		if hasCheckpointFacts(beforeTask) {
-			if auditErr := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); auditErr != nil {
-				err = auditErr
-				return
-			}
-		}
-		if auditErr := c.reportCheckpointEviction("checkpoint", evicted); auditErr != nil {
-			err = auditErr
-		}
+		err = c.reportCheckpointFoldEvictions(beforeTask, beforeEvicted, evicted)
 	}
 	return
+}
+
+func (c *Config) reportCheckpointFoldEvictions(beforeTask checkpoint.State, beforeEvicted, evicted checkpoint.EvictionStats) error {
+	if hasCheckpointFacts(beforeTask) {
+		if err := c.reportCheckpointEviction("rollback_baseline", beforeEvicted); err != nil {
+			return err
+		}
+	}
+	return c.reportCheckpointEviction("checkpoint", evicted)
 }
 
 func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, evicted, beforeEvicted checkpoint.EvictionStats, err error) {
@@ -441,6 +442,7 @@ type checkpointEvictionAudit struct {
 	Decisions           int       `json:"decisions"`
 	InterruptedFailures int       `json:"interrupted_failures"`
 	Failures            int       `json:"failures"`
+	MemberPreviews      int       `json:"member_previews"`
 }
 
 func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.EvictionStats) error {
@@ -462,6 +464,7 @@ func (c *Config) reportCheckpointEviction(scope string, stats checkpoint.Evictio
 			Decisions:           stats.Decisions,
 			InterruptedFailures: stats.InterruptedFailures,
 			Failures:            stats.Failures,
+			MemberPreviews:      stats.MemberPreviews,
 		})
 	}
 	msg := fmt.Sprintf("checkpoint exceeded limits; evicted/compacted oldest records (%s)", stats.String())

@@ -851,3 +851,79 @@ func TestAggregateFailsClosedRatherThanTrimmingMemberIdentities(t *testing.T) {
 		t.Fatal("expected MergeWithEvictionStats to fail closed rather than dropping member resolution fingerprints")
 	}
 }
+
+func TestPreviewTrimmingPreservesLatestExcerptInSeqOrderAndReportsStats(t *testing.T) {
+	// Put an older confirmed failure (Seq=1) before a newer interrupted failure (Seq=2)
+	// and a newest confirmed failure (Seq=3). Interrupted is compacted into Members[0]
+	// before Seq=1 (Members[1]), so sequence order differs from insertion order.
+	f1 := Failure{
+		Fingerprint: "fp-seq-1",
+		Source:      "tool:1",
+		Tool:        "bash",
+		Command:     "cmd-seq-1",
+		Output:      observe(t, "OLD-SEQ-1-"+strings.Repeat("a", 4000), 4096),
+	}
+	f2 := Failure{
+		Fingerprint: "fp-seq-2",
+		Source:      "tool:2",
+		Tool:        "bash",
+		Command:     "cmd-seq-2",
+		Interrupted: true,
+		Output:      observe(t, "NEWER-SEQ-2-"+strings.Repeat("b", 4000), 4096),
+	}
+	f3 := Failure{
+		Fingerprint: "fp-seq-3",
+		Source:      "tool:3",
+		Tool:        "bash",
+		Command:     "cmd-seq-3",
+		Output:      observe(t, "NEWEST-SEQ-3-"+strings.Repeat("c", 4000), 4096),
+	}
+	s, err := Merge(State{}, Delta{Failures: []Failure{f1, f2, f3}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First compact all 3 failures into an aggregate at a generous limit, then
+	// encode at a tight budget that forces stripping 1-2 previews (not the protected Seq=2 backup).
+	compactedBytes, _, err := EncodeForSummaryStats(s, 6000)
+	if err != nil {
+		t.Fatalf("initial compaction failed: %v", err)
+	}
+	compacted, err := Decode(compactedBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compacted.Failures) != 1 || !compacted.Failures[0].Aggregate || len(compacted.Failures[0].Members) != 3 {
+		t.Fatalf("expected 1 aggregate with 3 members, got %+v", compacted.Failures)
+	}
+	// Tight budget forces stripping older preview(s) while preserving protected backup Seq=2.
+	tightLimit := len(compactedBytes) - 200
+	tightBytes, stats, err := EncodeForSummaryStats(compacted, tightLimit)
+	if err != nil {
+		t.Fatalf("tight EncodeForSummaryStats failed: %v", err)
+	}
+	if stats.MemberPreviews == 0 {
+		t.Fatalf("expected MemberPreviews > 0 in stats, got %+v", stats)
+	}
+	tight, err := Decode(tightBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tight.Evictions == nil || tight.Evictions.MemberPreviews != stats.MemberPreviews {
+		t.Fatalf("checkpoint Evictions missing MemberPreviews: evictions=%+v stats=%+v", tight.Evictions, stats)
+	}
+	// Resolve ExcerptFingerprint (fp-seq-3); backup fp-seq-2 MUST supply its real excerpt!
+	resolved, _, err := MergeWithEvictionStats(tight, Delta{ResolvedFailures: []string{tight.Failures[0].ExcerptFingerprint}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resolved.Failures) != 1 || resolved.Failures[0].ExcerptFingerprint != "fp-seq-2" {
+		t.Fatalf("expected fp-seq-2 promoted as excerpt supplier, got %+v", resolved.Failures)
+	}
+	if !strings.HasPrefix(resolved.Failures[0].Output.Head, "NEWER-SEQ-2-") {
+		t.Fatalf("protected backup member lost its preview: %q", resolved.Failures[0].Output.Head)
+	}
+	// A budget too small to keep the protected backup preview fails closed rather than stripping it.
+	if _, _, err := EncodeForSummaryStats(compacted, len(compactedBytes)-1200); err == nil {
+		t.Fatal("expected EncodeForSummaryStats to fail closed when protected backup preview cannot fit")
+	}
+}
