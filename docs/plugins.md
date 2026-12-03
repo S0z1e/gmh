@@ -42,13 +42,22 @@ memory-limited call leaves the runtime usable for the next call),
 so it needs no approval in suggest mode. Cancelling a call that
 stops within five seconds reuses that runtime and does not mark the
 plugin broken. A call still running after those five seconds is
-wedged: the harness abandons it and rebuilds the runtime. Only a
-rebuild that actually installs counts toward the allowance of three
-successful rebuilds per ten minutes. Compile, load, and registration
-failures do not count, and nothing else bounds how often they are
-retried. At most four abandoned calls may be unwinding at once, and
-that cap lifts as soon as one of them finishes, even after the
-ten-minute window has elapsed.
+abandoned while it unwinds: user cancellation never marks the plugin
+broken (if the call stops before the next call needs the runtime,
+that runtime is reused; otherwise the next call rebuilds a fresh
+runtime), while a timed-out call triggers an immediate rebuild. Only
+a rebuild that actually installs counts toward the allowance of
+three successful rebuilds per ten minutes. Compile, load,
+registration, and load-timeout failures do not count against that
+allowance, and instead back off exponentially (from one second up to
+five minutes) so a broken entry cannot stall every tool call while
+still recovering once fixed. Every rebuild wait has a bounded
+deadline even when the caller has none, and temporary refusals
+(rebuild in progress, failed-load backoff, unwinding wedged calls,
+or exhausted rebuild window) report retryable errors rather than
+permanent unavailability. At most four abandoned calls or stuck loads
+may be unwinding at once, and that cap lifts as soon as one of them
+finishes, even after the ten-minute window has elapsed.
 
 A bad plugin is skipped with a warning on stderr and never fails
 startup; a missing
