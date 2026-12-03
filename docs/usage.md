@@ -152,6 +152,27 @@
   blocks accounting until it is quarantined. Unreported usage is recorded as
   unknown rather than zero. Ordinary UI usage totals remain separate from this
   per-attempt budget evidence.
+  Each sealed entry in `usage.jsonl` carries a `chain` envelope (`sequence`,
+  `previous` sealed-line SHA-256, and `record` payload SHA-256). Appending to an
+  older unchained journal starts a chain at `sequence: 1` for new records while
+  keeping the historical unchained prefix intact. Line 0 (the journal header,
+  including `legacy_history` and `carry_forward`) is written unsealed without a
+  `chain` wrapper so headers and unchained prefixes can precede `sequence: 1`.
+  A companion `usage-chain.json` sidecar in the session's output directory
+  stores the latest sealed `sequence`, `digest`, and `header_digest` on each
+  append and quarantine replacement. Together they detect record corruption,
+  deleted/reordered/inserted middle chained records, unchained records appended
+  after a chain started, tail truncation or shorter chain replacement, header
+  modification, and external deletion of `usage.jsonl` (quarantining
+  `usage-chain.json` when `usage.jsonl` is missing installs a fresh
+  lower-bound replacement header). What they do NOT
+  protect: both files use unkeyed local SHA-256 hashes in the same directory,
+  so an adversary with write access to the session directory can rewrite or
+  delete `usage-chain.json` alongside `usage.jsonl` (missing `usage-chain.json`
+  is accepted for journals created before the sidecar existed), and older
+  unchained prefixes are not retroactively hashed. While a writer is open, live
+  inode/size/mtime checks separately persist a pending discontinuity marker if
+  `usage.jsonl` is replaced, truncated, or deleted externally.
 - Required verification is opt-in in global, explicit or trusted project config:
 
   ```json
