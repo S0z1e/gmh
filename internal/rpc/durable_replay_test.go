@@ -3720,4 +3720,188 @@ func TestListConnectionsAndReplayShareCaseAliasLiveSessionIdentity(t *testing.T)
 	}
 }
 
+func TestReplayRetriesSmallerContinuationWhenSequenceGrowsBeforeWrite(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("r", maxReplayEventSize-256)})
+	// Advance s.sequence to 8 so next response wire seq is 9 (1 digit) initially.
+	for i := 0; i < 7; i++ {
+		s.respond(Request{ID: fmt.Sprintf("pad%d", i)}, map[string]any{"ok": true}, nil)
+	}
+	if s.sequence != 8 {
+		t.Fatalf("expected s.sequence=8, got %d", s.sequence)
+	}
+
+	// Size ID so terminal page (latest_sequence=9, has_more=false, next=9) fits
+	// at wire sequence 9, while at wire sequence 10 (2 digits) only continuation
+	// (has_more=true, next=1, 1 byte shorter) fits.
+	termAt9 := replayPage{
+		ConnectionID:      "live",
+		Session:           s.app.Store.ID,
+		LatestSequence:    9,
+		OldestSequence:    1,
+		NextAfterSequence: 9,
+		HasMore:           false,
+		OutputOpen:        true,
+		ReplayLog:         replayHealthFailed,
+		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
+		PendingApprovals:  []string{},
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: 9, Data: termAt9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("probe exceeded frame cap: %d", len(probe))
+	}
+	id := strings.Repeat("g", 1+pad)
+
+	// Inject one intervening frame after sizing at seq 9 so writeReplayPage sees seq 10.
+	injected := false
+	origHook := beforeWriteReplayPageHook
+	beforeWriteReplayPageHook = func() {
+		if !injected {
+			injected = true
+			s.respond(Request{ID: "intervening"}, map[string]any{"ok": true}, nil)
+		}
+	}
+	t.Cleanup(func() { beforeWriteReplayPageHook = origHook })
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("expected intervening response + replay response, got %d lines: %s", len(lines), out.String())
+	}
+	var rep struct {
+		ID   string     `json:"id"`
+		Type string     `json:"type"`
+		Data replayPage `json:"data"`
+	}
+	if err := json.Unmarshal(lines[len(lines)-1], &rep); err != nil || rep.Type != "response" || len(rep.Data.Events) != 1 || !rep.Data.HasMore || rep.Data.NextAfterSequence != 1 {
+		t.Fatalf("expected continuation fallback delivering event 1 after sequence growth, got %s err=%v", lines[len(lines)-1], err)
+	}
+}
+
+func TestReplaySendsExactFitBeforePendingGapWhenGapWouldOverflowFrame(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	w := newSlowCaptureWriter()
+	s.output = newProtocolOutput(w, nil)
+	s.done = make(chan struct{})
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("p", maxReplayEventSize-256)})
+	for i := 0; i < 7; i++ {
+		s.respond(Request{ID: fmt.Sprintf("pad%d", i)}, map[string]any{"ok": true}, nil)
+	}
+	if s.sequence != 8 {
+		t.Fatalf("expected s.sequence=8, got %d", s.sequence)
+	}
+
+	// Pending gap: reply fits at wire seq 9 (1 digit, exact 8 MiB) while seq 10
+	// (2 digits, if gap committed first) would exceed 8 MiB.
+	s.writeMu.Lock()
+	s.gap = &outputGap{dropped: 5, connection: "live"}
+	s.writeMu.Unlock()
+
+	contAt9 := replayPage{
+		ConnectionID:      "live",
+		Session:           s.app.Store.ID,
+		LatestSequence:    8,
+		OldestSequence:    1,
+		NextAfterSequence: 1,
+		HasMore:           true,
+		OutputOpen:        true,
+		ReplayLog:         replayHealthFailed,
+		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
+		PendingApprovals:  []string{},
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: 9, Data: contAt9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("probe exceeded frame cap: %d", len(probe))
+	}
+	id := strings.Repeat("q", 1+pad)
+
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	// Emit a lifecycle event so any pending gap flushes afterward.
+	s.writeEvent(Event{Type: "turn_started", Text: "after"})
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+	var sawReplay, sawGap bool
+	for _, f := range w.frames() {
+		if bytes.Contains(f, []byte(`"type":"output_gap"`)) {
+			sawGap = true
+		}
+		if bytes.Contains(f, []byte(`"events":[{`)) {
+			if len(f) != maxOutputFrameBytes {
+				t.Fatalf("expected exact %d-byte replay reply, got %d", maxOutputFrameBytes, len(f))
+			}
+			if sawGap {
+				t.Fatal("gap preceded reply even though committing gap first would overflow frame")
+			}
+			sawReplay = true
+		}
+	}
+	if !sawReplay || !sawGap {
+		t.Fatalf("missing replay (%t) or gap (%t)", sawReplay, sawGap)
+	}
+}
+
+func TestListConnectionsAcceptsSingleConnectionAtWireSequence(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	longSession := strings.Repeat("s", 128)
+	s.mu.Lock()
+	s.state.sessionID = longSession
+	s.mu.Unlock()
+	s.replayLogID = longSession
+	s.connectionID = "live-conn"
+	s.sequence = 1
+
+	page := listConnectionsPage{
+		Session:   longSession,
+		ReplayLog: replayHealthFailed,
+		Connections: []replayConnectionSummary{{
+			ConnectionID:   "live-conn",
+			Current:        true,
+			OldestSequence: 0,
+			LatestSequence: 1,
+		}},
+		HasMore: false,
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: 2, Data: page})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("probe exceeded frame cap: %d", len(probe))
+	}
+	// Note: a raw string < 4 MiB with '<' expands 6x in JSON to fill ~8 MiB,
+	// matching an accepted request under the 4 MiB input cap.
+	rawCount := (1 + pad) / 6
+	id := strings.Repeat("<", rawCount) + strings.Repeat("a", (1+pad)-rawCount*6)
+	if !requestIDFits(id) {
+		t.Fatal("expected request ID to be accepted by decodeRequest")
+	}
+	if responseDataFits(Request{ID: id}, page) {
+		t.Fatal("expected math.MaxUint64 probe to exceed frame cap")
+	}
+
+	out.Reset()
+	s.handleQuery(Request{ID: id, Type: "list_connections"})
+	var resp struct {
+		Type  string              `json:"type"`
+		Error string              `json:"error"`
+		Data  listConnectionsPage `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" || len(resp.Data.Connections) != 1 {
+		t.Fatalf("expected sole connection to fit at wire sequence 2, got type=%q err=%q conns=%d decode=%v", resp.Type, resp.Error, len(resp.Data.Connections), err)
+	}
+}
+
 func (w *blockingWriter) Close() error { w.unblock(); return nil }
