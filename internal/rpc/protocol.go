@@ -211,10 +211,12 @@ type Event struct {
 	// agent_settled.
 	Aborted bool `json:"aborted,omitempty"`
 	// agent_settled: structured terminal reason — "end_turn",
-	// "max_turns", "abort", "error" or "repeated_tool_call_denied"
-	// — so the GUI never has to parse an error string to tell how
-	// the turn ended. Aborted turns carry reason "abort" and no
-	// error string: cancellation is not an error.
+	// "max_turns", "abort", "error", "repeated_tool_call_denied"
+	// or "continuation_timed_out" (plus "output_limit", "blocked",
+	// "stop_cap", "verification_failed", "budget_exceeded",
+	// "budget_unavailable") — so the GUI never has to parse an error
+	// string to tell how the turn ended. Aborted turns carry reason
+	// "abort" and no error string: cancellation is not an error.
 	Reason string `json:"reason,omitempty"`
 	// outcome is a separate task-level result. Omitted when no completion claim
 	// was established; end_turn alone does not mean the task is completed.

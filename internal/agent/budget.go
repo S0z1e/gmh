@@ -223,7 +223,20 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 	}
 }
 
+// lockTerminalOutcome freezes the budget settlement gate before cleanup waits
+// (such as draining background jobs) when no budget failure has occurred yet,
+// so a turn deadline expiring during cleanup cannot overwrite an already
+// chosen terminal outcome like a dialog timeout.
+func (c *Config) lockTerminalOutcome() {
+	if c.resources != nil && !c.resources.settled && c.budgetError() == nil {
+		c.resources.settled = true
+	}
+}
+
 func (c *Config) budgetTerminal(e Event) Event {
+	if c.resources != nil && c.resources.settled {
+		return e
+	}
 	err := c.budgetError()
 	if c.resources != nil {
 		// Settlement precedes persistence and the synchronous event callback.

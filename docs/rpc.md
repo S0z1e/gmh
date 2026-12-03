@@ -158,8 +158,13 @@ echoed in the response):
   applies to it. Continuation ids are unique to the process's
   `connection_id` (an optional `connection_id` field is also checked
   when supplied); requests replayed from other connections cannot be
-  answered. In a headless run (`-p`, or no GUI) there is nobody
-  to ask and the guard denies.
+  answered. In `-p` print mode (`Headless`), there is nobody to ask: the
+  first trip emits a denied tool-error warning and resets the streak, and
+  the second trip ends the turn with `repeated_tool_call_denied`. Outside
+  `-p` (such as RPC, REPL, or TUI with `--deny-instead-of-prompt`, or when no
+  continuation callback is available), the first trip ends the turn
+  immediately. When an RPC continuation prompt times out, the turn ends with
+  `continuation_timed_out`.
 - `abort` → `{"aborted":true|false}`. Cancels the running turn, cancels
   running background jobs belonging to the active session, and
   fails any approval, continuation, or question waiting on a dialog,
@@ -346,8 +351,12 @@ Events (stdout):
   300 seconds and applies only to RPC (`approval_request`,
   `continuation_request`, and `question_request`). It does not apply to the
   REPL or TUI. Set `approvalTimeoutSeconds` in config, or
-  `HARNESS_APPROVAL_TIMEOUT_SECONDS` (the environment value wins). `0` disables
-  the deadline. Detach, including the shutdown that follows a detach, reports
+  `HARNESS_APPROVAL_TIMEOUT_SECONDS` (the environment value wins; an invalid
+  value emits an operational warning and falls back to the configured or
+  default timeout). `0` disables the dialog deadline, though waits remain
+  bounded by the turn deadline (`turnBudget.maxDurationSeconds`, default
+  3600s) unless `maxDurationSeconds` is also `0`. Detach, including the
+  shutdown that follows a detach, reports
   `approval cancelled: rpc client detached`, not `approval timed out`. A
   pending continuation or question uses the same detach error. Manual
   requests can come from `ask-for-approval`/`suggest` and from the
@@ -357,7 +366,7 @@ Events (stdout):
   `decision` (`approved` or `denied`), and a display `text`.
   The server emits it when automatic review finishes. The GUI sends no
   reply for this event.
-- `continuation_request` `{"id":"cont-<connection_id>-1","tool":"read","prompt":"<canonical args>","repeat_count":5,"threshold":5}` — the doom-loop guard: the same tool call (tool name + canonical arguments) was requested five consecutive times. A different file, command or error breaks the streak, and a tool result that differs from the previous one for the same call does too (the call is making progress). The agent blocks until the GUI answers with `continuation_response`.
+- `continuation_request` `{"id":"cont-<connection_id>-1","tool":"read","prompt":"<canonical args>","repeat_count":5,"threshold":5}` — the doom-loop guard: the same tool call (tool name + canonical arguments) was requested `threshold` (default five) consecutive times. A different file, command or error breaks the streak, and a tool result that differs from the previous one for the same call does too (the call is making progress). The agent blocks until the GUI answers with `continuation_response`, the client detaches (`abort`), or the RPC approval timeout elapses (`continuation_timed_out`).
 - `question_request` `{"id":"quest-<connection_id>-1","questions":[{"question":"Which database?","header":"DB","options":[{"label":"Postgres","description":"..."}],"multi_select":false}]}` — the model's `ask_user` tool: up to 4 questions, 2–4 options each. The agent blocks until the GUI answers with `question_response`. The answers reach the model as a tool observation; in a headless run there is nobody to ask, so the model gets an observation telling it to proceed with its best judgement and state its assumptions. The TUI does not ask either (same headless observation).
 - `stop_blocked` `{"text":"go test failed"}` — a plugin `stop` hook vetoed the turn end (see `docs/plugins.md`). The turn continues; the GUI should show the reason as a notice, not as a failure. After 8 consecutive vetoes the turn is allowed to end anyway.
 - `step_retry` `{"text":"LLM call failed (attempt 1/4): LLM API 403 Forbidden: ...; retrying in 2s"}` — a transient LLM failure is being retried; the turn continues. The GUI should show it as a notice, not as a failure.
@@ -392,12 +401,15 @@ arrived, a later error ends the turn instead. A turn that still fails reports
   conversation context. Completion/required-verification records are a separate
   contract; consumers must not infer `completed` from a missing outcome.
 - `agent_settled` — exactly one per turn, whatever happened:
-  `{"text":"...","usage":{...},"session_usage":{...},"cost_usd":null|N,"session_cost_usd":null|N,"fee":"...","aborted":false,"reason":"end_turn"|"output_limit"|"max_turns"|"abort"|"error"|"repeated_tool_call_denied"|"blocked"|"stop_cap"|"verification_failed","outcome":"completed"|"incomplete"|"blocked"|"aborted"|"verification_failed" (optional),"error":null|"...","tool_mode":"default"|"plan"}`.
+  `{"text":"...","usage":{...},"session_usage":{...},"cost_usd":null|N,"session_cost_usd":null|N,"fee":"...","aborted":false,"reason":"end_turn"|"output_limit"|"max_turns"|"abort"|"error"|"repeated_tool_call_denied"|"continuation_timed_out"|"blocked"|"stop_cap"|"verification_failed","outcome":"completed"|"incomplete"|"blocked"|"aborted"|"verification_failed" (optional),"error":null|"...","tool_mode":"default"|"plan"}`.
   `reason` is the structured terminal reason: `"end_turn"` (the model
   finished), `"max_turns"` (step cap), `"abort"` (the GUI aborted the
   turn), `"error"` (LLM/provider failure),
   `"repeated_tool_call_denied"` (the user denied a repeated call at
-  the continuation prompt, or no prompt was available) or `"blocked"`
+  the continuation prompt, or no prompt was available),
+  `"continuation_timed_out"` (the `continuation_request` timed out waiting for
+  a response, settling with `outcome: "incomplete"` and the timeout error) or
+  `"blocked"`
   (three failed tool attempts without proven state or result progress,
   including background failures). `aborted` is
   true only when the GUI aborted the turn — and an aborted turn

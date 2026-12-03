@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"minimalharness/internal/agent"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -210,6 +211,62 @@ func TestContinuationRequestOnceThenSession(t *testing.T) {
 	settled := d.waitFor("agent_settled", 10*time.Second)
 	if settled["reason"] != "max_turns" {
 		t.Fatalf("settled reason = %v, want max_turns after session allow", settled["reason"])
+	}
+	d.quit(t)
+}
+
+func TestContinuationRequestTimeout(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{
+		{kind: "tool", tool: "read", args: map[string]any{"path": "t.txt"}},
+	})
+	observeRPCServer = func(s *Server) {
+		s.approvalTimeout = 30 * time.Millisecond
+	}
+	t.Cleanup(func() { observeRPCServer = nil })
+
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Read t.txt"})
+	d.waitFor("response", 5*time.Second)
+	cont := d.waitFor("continuation_request", 10*time.Second)
+	id, _ := cont["id"].(string)
+	if id == "" {
+		t.Fatal("continuation_request has no id")
+	}
+
+	settled := d.waitFor("agent_settled", 10*time.Second)
+	if settled["reason"] != "continuation_timed_out" {
+		t.Fatalf("settled reason = %v, want continuation_timed_out", settled["reason"])
+	}
+	if settled["outcome"] != "incomplete" {
+		t.Fatalf("settled outcome = %v, want incomplete", settled["outcome"])
+	}
+	if settled["aborted"] == true {
+		t.Fatalf("settled aborted = true, want false")
+	}
+	errStr, _ := settled["error"].(string)
+	if !strings.Contains(errStr, "approval timed out") || !strings.Contains(errStr, "continuation request "+id) {
+		t.Fatalf("settled error = %q, want timeout error naming %s", errStr, id)
+	}
+
+	// Expired continuation requests must reject late answers.
+	d.send(map[string]any{"id": "late", "type": "continuation_response", "continuation_id": id, "decision": "once"})
+	lateResp := d.waitFor("error", 5*time.Second)
+	lateErr, _ := lateResp["error"].(string)
+	if !strings.Contains(lateErr, "unknown continuation id") {
+		t.Fatalf("late continuation_response error = %q, want unknown continuation id", lateErr)
+	}
+
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditText := string(auditBytes)
+	if !strings.Contains(auditText, `"approver":"timeout"`) || !strings.Contains(auditText, "continuation request "+id) {
+		t.Fatalf("audit entry missing timeout details: %s", auditText)
+	}
+	if strings.Contains(auditText, "repeated tool call denied") {
+		t.Fatalf("audit entry recorded timeout as user denial: %s", auditText)
 	}
 	d.quit(t)
 }

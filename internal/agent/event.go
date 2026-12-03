@@ -98,6 +98,9 @@ const (
 	// tool call at the doom-loop continuation prompt, or no prompt
 	// was available in a headless run.
 	TerminalRepeatedToolCallDenied TerminalReason = "repeated_tool_call_denied"
+	// TerminalContinuationTimedOut: a repeated-tool-call continuation
+	// prompt timed out waiting for the user.
+	TerminalContinuationTimedOut TerminalReason = "continuation_timed_out"
 	// TerminalBlocked: the task was marked blocked after three
 	// consecutive failed fix attempts — the model kept trying and
 	// failing, so the turn ends instead of looping.

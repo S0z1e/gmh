@@ -19,7 +19,8 @@ protected writes and host Git status. Tool validation, path restrictions,
 the denylist and a configured Bash sandbox still apply.
 `--deny-instead-of-prompt`, `OPENAI_DENY_INSTEAD_OF_PROMPT=1` or the config
 field `denyInsteadOfPrompt` refuses any call that still needs approval
-without asking the user or reviewer.
+without asking the user or reviewer, and denies doom-loop continuation
+prompts immediately (or after one warning in `-p` print mode).
 
 What is enforced:
 - read/write/edit/grep/glob paths are jailed to the workspace root
