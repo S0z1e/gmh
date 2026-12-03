@@ -245,7 +245,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 		source := fmt.Sprintf("%s:%s:%d:%s", speaker, epoch, i, factDigest(string(raw)))
 		var d checkpoint.Delta
 		if session.IsTurnStart(m) {
-			beforeTask = state
+			beforeTask = checkpoint.Clone(state)
 			copy := m
 			task = &copy
 			if strings.TrimSpace(m.Content) != "" {
@@ -329,9 +329,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 				}
 				// Fold completion order before the stop acknowledgement. A
 				// prior success must not resolve a later job's failure.
-				var stats checkpoint.EvictionStats
-				state, stats, err = checkpoint.MergeWithEvictionStats(state, outcome)
-				evicted.Add(stats)
+				state, err = checkpoint.MergeUnbounded(state, outcome)
 				if err != nil {
 					return
 				}
@@ -389,9 +387,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 				}
 			}
 		}
-		var stats checkpoint.EvictionStats
-		state, stats, err = checkpoint.MergeWithEvictionStats(state, d)
-		evicted.Add(stats)
+		state, err = checkpoint.MergeUnbounded(state, d)
 		if err != nil {
 			return
 		}
@@ -414,9 +410,17 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 			jobs = append(jobs, current)
 		}
 	}
-	var finalStats checkpoint.EvictionStats
-	state, finalStats, err = checkpoint.MergeWithEvictionStats(state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true})
-	evicted.Add(finalStats)
+	state, err = checkpoint.MergeUnbounded(state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true})
+	if err != nil {
+		return
+	}
+	if hasCheckpointFacts(beforeTask) {
+		beforeTask, _, err = checkpoint.FinalizeWithEvictionStats(beforeTask)
+		if err != nil {
+			return
+		}
+	}
+	state, evicted, err = checkpoint.FinalizeWithEvictionStats(state)
 	return
 }
 

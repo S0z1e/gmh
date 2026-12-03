@@ -672,17 +672,39 @@ func TestCompactedFailuresResolveOnSuccessfulRerun(t *testing.T) {
 	if stats.Failures == 0 || len(s.Failures) == 0 || !s.Failures[0].Aggregate {
 		t.Fatalf("expected compacted failures, got stats=%+v failures=%+v", stats, s.Failures)
 	}
-	// Resolve half of the compacted failures first.
-	half := s.Failures[0].ConfirmedCount / 2
-	partial, _, err := MergeWithEvictionStats(s, Delta{ResolvedFailures: allFPs[:half]})
+	// Resolve the member that supplied the aggregate excerpt (while other members remain).
+	excerptFP := s.Failures[0].ExcerptFingerprint
+	if excerptFP == "" {
+		t.Fatal("expected ExcerptFingerprint on compacted aggregate")
+	}
+	excerptCleared, _, err := MergeWithEvictionStats(s, Delta{ResolvedFailures: []string{excerptFP}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !partial.Failures[0].Aggregate || partial.Failures[0].ConfirmedCount != s.Failures[0].ConfirmedCount-half {
-		t.Fatalf("partial resolution did not update aggregate counts: got=%+v wantConfirmed=%d", partial.Failures[0], s.Failures[0].ConfirmedCount-half)
+	if len(excerptCleared.Failures) == 0 || !excerptCleared.Failures[0].Aggregate {
+		t.Fatalf("expected remaining aggregate entry, got %+v", excerptCleared.Failures)
+	}
+	agg := excerptCleared.Failures[0]
+	if agg.ExcerptFingerprint != "" || agg.Command != "" || strings.Contains(agg.Output.Head, "FAIL-") {
+		t.Fatalf("aggregate retained excerpt/command for resolved member %q: %+v", excerptFP, agg)
+	}
+	if agg.ConfirmedCount != s.Failures[0].ConfirmedCount-1 {
+		t.Fatalf("confirmed count = %d, want %d", agg.ConfirmedCount, s.Failures[0].ConfirmedCount-1)
+	}
+	// Resolve half of the remaining compacted failures first.
+	var remaining []string
+	for _, fp := range allFPs {
+		if fp != excerptFP {
+			remaining = append(remaining, fp)
+		}
+	}
+	half := len(remaining) / 2
+	partial, _, err := MergeWithEvictionStats(excerptCleared, Delta{ResolvedFailures: remaining[:half]})
+	if err != nil {
+		t.Fatal(err)
 	}
 	// Resolve every remaining fingerprint (both compacted and individual).
-	resolved, _, err := MergeWithEvictionStats(partial, Delta{ResolvedFailures: allFPs[half:]})
+	resolved, _, err := MergeWithEvictionStats(partial, Delta{ResolvedFailures: remaining[half:]})
 	if err != nil {
 		t.Fatal(err)
 	}

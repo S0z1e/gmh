@@ -797,3 +797,61 @@ func TestEvictionAuditWriteFailureSurfacesNoticeAndFailsCompaction(t *testing.T)
 		t.Fatalf("expected EventNotice surfacing audit write failure, got events=%+v", events)
 	}
 }
+
+func TestCompactStateTemporaryOverflowResolvedLaterSucceeds(t *testing.T) {
+	// Seed a valid checkpoint near MaxBytes using mandatory Pending calls and one failure.
+	failObs, err := checkpoint.Observe("old failure\n"+strings.Repeat("a", 3000), 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldArgs := `{"command":"old-fail"}`
+	oldFP := factDigest(CanonicalToolKey("bash", oldArgs))
+	seed := checkpoint.State{
+		Version: checkpoint.Version,
+		Failures: []checkpoint.Failure{{
+			Fingerprint: oldFP,
+			Source:      "tool:0",
+			Tool:        "bash",
+			Command:     "old-fail",
+			Output:      failObs,
+		}},
+	}
+	for i := 0; ; i++ {
+		next := checkpoint.Clone(seed)
+		next.Pending = append(next.Pending, checkpoint.PendingCall{
+			ID:              fmt.Sprintf("pend-%04d-%s", i, strings.Repeat("p", 900)),
+			Tool:            "bash",
+			ArgumentsSHA256: strings.Repeat("a", 64),
+		})
+		b, encErr := checkpoint.Encode(next)
+		if encErr != nil {
+			break
+		}
+		seed = next
+		if checkpoint.MaxBytes-len(b) < 2000 {
+			break
+		}
+	}
+	seedBytes, err := checkpoint.Encode(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Now append a new failing command (which temporarily pushes the state over
+	// MaxBytes while both failures are present), followed by a successful rerun
+	// of old-fail (bringing the final unresolved set back under MaxBytes).
+	history := []llm.Message{
+		{Role: "user", Kind: "checkpoint", Content: string(seedBytes)},
+		{Role: "user", Kind: "task", Content: "fix old-fail"},
+	}
+	history = append(history, checkpointBatch("new-fail", `{"command":"new-fail"}`, "new failure\n"+strings.Repeat("b", 3500), true)...)
+	history = append(history, checkpointBatch("old-pass", oldArgs, "passed", false)...)
+
+	state, _, _, err := (&Config{}).compactState(history)
+	if err != nil {
+		t.Fatalf("compactState failed on temporary intermediate overflow resolved later in transcript: %v", err)
+	}
+	if len(state.Failures) != 1 || state.Failures[0].Command != "new-fail" {
+		t.Fatalf("expected only new-fail remaining unresolved, got %+v", state.Failures)
+	}
+}
