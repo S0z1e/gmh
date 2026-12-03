@@ -442,8 +442,39 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if tipErr != nil {
 		return s.damagedJournal(tipErr.Error())
 	}
-	if scan.damaged {
+	zeroTruncated := !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "")
+	if scan.damaged && !zeroTruncated {
 		return s.damagedJournal(scan.damageReason)
+	}
+	if !scan.hasHeader && !scan.hasNonHeader {
+		// An empty file is not history. It is created before the first request
+		// and must not look like a session that predates metering.
+		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
+			scan.totals.LegacyHistory = true
+		}
+	}
+	s.usageChainHeaderDigest = scan.headerDigest
+	if scan.chainStarted {
+		s.usageChainSeq = scan.sequences
+		s.usageChainDigest = scan.lastDigest
+	} else {
+		// Old unchained journals and header-only journals start their chain at
+		// sequence 1 on the next append; linkUsageChain accepts an unchained
+		// prefix followed by sequence 1.
+		s.usageChainSeq = 0
+		s.usageChainDigest = ""
+	}
+	// Persist any recovered chain tip catch-up before clearing committed markers
+	// so a failed sidecar update leaves the pending evidence intact.
+	if scan.hasHeader && (!tipExists || s.usageChainSeq > tip.Sequence || (tip.HeaderDigest == "" && s.usageChainHeaderDigest != "")) {
+		if err := s.writeUsageChainTipLocked(usageChainTip{
+			Version:      1,
+			Sequence:     s.usageChainSeq,
+			Digest:       s.usageChainDigest,
+			HeaderDigest: s.usageChainHeaderDigest,
+		}); err != nil {
+			return err
+		}
 	}
 	// A marker removed before dispatch is not missing usage. Clear it on open
 	// so a crash cannot leave RecoveryGap set for a request that never left.
@@ -490,37 +521,8 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 			s.rememberNotDispatched(id)
 		}
 	}
-	zeroTruncated := !scan.hasHeader && !scan.hasNonHeader && tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "")
 	if zeroTruncated && len(pending) == 0 {
 		return s.damagedJournal("usage journal was truncated")
-	}
-	if !scan.hasHeader && !scan.hasNonHeader {
-		// An empty file is not history. It is created before the first request
-		// and must not look like a session that predates metering.
-		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
-			scan.totals.LegacyHistory = true
-		}
-	}
-	s.usageChainHeaderDigest = scan.headerDigest
-	if scan.chainStarted {
-		s.usageChainSeq = scan.sequences
-		s.usageChainDigest = scan.lastDigest
-	} else {
-		// Old unchained journals and header-only journals start their chain at
-		// sequence 1 on the next append; linkUsageChain accepts an unchained
-		// prefix followed by sequence 1.
-		s.usageChainSeq = 0
-		s.usageChainDigest = ""
-	}
-	if scan.hasHeader && (!tipExists || s.usageChainSeq > tip.Sequence || (tip.HeaderDigest == "" && s.usageChainHeaderDigest != "")) {
-		if err := s.writeUsageChainTipLocked(usageChainTip{
-			Version:      1,
-			Sequence:     s.usageChainSeq,
-			Digest:       s.usageChainDigest,
-			HeaderDigest: s.usageChainHeaderDigest,
-		}); err != nil {
-			return err
-		}
 	}
 	artifacts := usageArtifactsLocked(f.Name(), pending, backups)
 	if zeroTruncated {

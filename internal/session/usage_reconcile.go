@@ -495,11 +495,6 @@ func scanUsageJournalWithTip(r io.Reader, tip *usageChainTip, onValid func(Usage
 			if lineDigest != tip.Digest {
 				scan.damaged = true
 				scan.damageReason = fmt.Sprintf("usage journal checksum mismatch at sequence %d", tip.Sequence)
-				scan.totals = headerVerifiedTotals
-				scan.ids = map[string]bool{}
-				scan.sequences = 0
-				scan.lastDigest = ""
-				scan.chainStarted = false
 				break
 			}
 			scan.sawTipSequence = true
@@ -596,7 +591,14 @@ func scanUsageJournalWithTip(r io.Reader, tip *usageChainTip, onValid func(Usage
 }
 
 func verifyUsageChainTip(scan *usageJournalScan, tip *usageChainTip) {
-	if tip == nil || !scan.hasHeader {
+	if tip == nil {
+		return
+	}
+	if !scan.hasHeader {
+		if tip.Sequence > 0 || tip.HeaderDigest != "" {
+			scan.damaged = true
+			scan.damageReason = "usage journal was truncated"
+		}
 		return
 	}
 	if tip.HeaderDigest != "" && scan.headerDigest != tip.HeaderDigest {
@@ -677,9 +679,6 @@ func (s *Store) readUsageJournalWithOptionsLocked(skipChainTip bool) (usageJourn
 	if !scan.hasHeader && !scan.hasNonHeader {
 		if info, statErr := f.Stat(); statErr == nil && info.Size() > 0 {
 			scan.totals.LegacyHistory = true
-		} else if !skipChainTip && tip != nil && (tip.Sequence > 0 || tip.HeaderDigest != "") {
-			scan.damaged = true
-			scan.damageReason = "usage journal was truncated"
 		}
 	}
 	return scan, true, nil

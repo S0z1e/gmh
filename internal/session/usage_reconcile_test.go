@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -2845,5 +2846,106 @@ func TestUsageChainTipRecoversAfterInterruptedSidecarUpdate(t *testing.T) {
 	}
 	if report.CarryForward == nil || report.CarryForward.Usage.TotalTokens != 30 {
 		t.Fatalf("unexpected repair report after corrupt sidecar: %+v", report)
+	}
+}
+
+func TestMidHeaderTruncationReportedAsDamagedJournal(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("mid-header", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	s.Close()
+
+	if err := os.WriteFile(path, []byte(`{"ve`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report, _, err := InspectUsageRecovery("mid-header", root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !report.RecoveryGap || len(report.Artifacts) != 1 || report.Artifacts[0].Kind != "damaged_journal" {
+		t.Fatalf("mid-header truncation was not reported as damaged_journal: %+v", report)
+	}
+	if reopened, err := Open("mid-header", OpenOptions{Workspace: root}); !errors.Is(err, ErrUsageDamaged) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("mid-header truncation was accepted on reopen: %v", err)
+	}
+}
+
+func TestFailedTipCatchUpRetainsCommittedPendingMarker(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires POSIX directory permissions")
+	}
+	setTestHome(t, t.TempDir())
+	root := t.TempDir()
+	s, err := Open("tip-catchup-marker", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+		t.Fatal(err)
+	}
+	path := s.usagePathLocked()
+	familyDir := filepath.Dir(path)
+	tipPath := filepath.Join(familyDir, usageChainStateFile)
+	tip1, err := os.ReadFile(tipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordUsage(usageAttempt("SECONDID", 20)); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// Simulate crash after syncing sequence 2 to usage.jsonl and before clearing
+	// its pending marker or advancing usage-chain.json.
+	marker := filepath.Join(familyDir, usagePendingPrefix+"SECONDID")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tipPath, tip1, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(familyDir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(familyDir, 0700) })
+
+	if reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root}); err == nil {
+		reopened.Close()
+		t.Fatal("reopen succeeded despite unwritable directory during tip catch-up")
+	}
+	if err := os.Chmod(familyDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("committed marker was deleted despite failed tip catch-up: %v", err)
+	}
+
+	// If sequence 2 is now truncated, the surviving pending marker keeps RecoveryGap=true.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	if err := os.WriteFile(path, []byte(strings.Join(lines[:2], "\n")+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open("tip-catchup-marker", OpenOptions{Workspace: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	totals, err := reopened.UsageTotals()
+	if err != nil || !totals.RecoveryGap || totals.TokenCountsComplete() {
+		t.Fatalf("lost recovery gap after failed catch-up and sequence 2 truncation: %+v %v", totals, err)
 	}
 }
