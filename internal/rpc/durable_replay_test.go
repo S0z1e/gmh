@@ -3642,7 +3642,7 @@ func TestReplaySkipOnlyCannotFitReturnsOffendingMarkerCursor(t *testing.T) {
 	// Accepted request ID just large enough that a minimal page with skip marker 1
 	// exceeds maxOutputFrameBytes, while the structured error still fits.
 	id := strings.Repeat("q", maxOutputFrameBytes-360)
-	if !requestIDFits(id) {
+	if !replayRequestIDFits(id) {
 		t.Fatal("expected request id to be accepted by decodeRequest")
 	}
 
@@ -3995,6 +3995,24 @@ func TestReplayDefersWithCaptureUnderGapAndBackpressure(t *testing.T) {
 	mu.Unlock()
 	if deferredCount != 1 || cannotFitCount != 0 {
 		t.Fatalf("expected 1 deferred and 0 cannot-fit under backpressure, got deferred=%d cannotFit=%d", deferredCount, cannotFitCount)
+	}
+}
+
+func TestNonReplayRequestKeepsGenericIDLimit(t *testing.T) {
+	id := strings.Repeat("<", 1398070)
+	quitLine, err := json.Marshal(map[string]any{"id": id, "type": "quit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeRequest(string(quitLine)); err != nil {
+		t.Fatalf("expected non-replay request to keep generic ID limit, got %v", err)
+	}
+	replayLine, err := json.Marshal(map[string]any{"id": id, "type": "replay"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeRequest(string(replayLine)); err == nil {
+		t.Fatal("expected replay request with oversized escaped ID to be rejected")
 	}
 }
 

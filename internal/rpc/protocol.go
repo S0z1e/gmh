@@ -262,17 +262,30 @@ func decodeRequest(line string) (Request, error) {
 	if req.Type == "" {
 		return req, fmt.Errorf("request has no type")
 	}
-	if !requestIDFits(req.ID) {
+	if req.Type == "replay" {
+		if !replayRequestIDFits(req.ID) {
+			return Request{}, fmt.Errorf("request id exceeds the output frame limit")
+		}
+	} else if !requestIDFits(req.ID) {
 		return Request{}, fmt.Errorf("request id exceeds the output frame limit")
 	}
 	return req, nil
 }
 
-// requestIDFits reports whether an error response—including a compact
-// structured replay skip hint—can echo id. JSON encoding expands <, > and &
-// to \u escapes, so an id that fit in the 4 MiB input can still make the error
-// envelope larger than one output frame.
+// requestIDFits reports whether an error response can echo id. JSON encoding
+// expands <, > and & to \u escapes, so an id that fit in the 4 MiB input can
+// still make the error envelope larger than one output frame.
 func requestIDFits(id string) bool {
+	if id == "" {
+		return true
+	}
+	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
+	return err == nil && len(line)+1 <= maxOutputFrameBytes
+}
+
+// replayRequestIDFits reports whether a compact structured replay skip-hint
+// error response can echo id within one output frame.
+func replayRequestIDFits(id string) bool {
 	if id == "" {
 		return true
 	}
