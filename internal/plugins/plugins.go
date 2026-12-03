@@ -964,7 +964,7 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 			p.pendingStop = nil
 			p.clearRestartFailure()
 		default:
-			if err := p.restartLocked(ctx); err != nil {
+			if err := p.rebuildReadyLocked(ctx); err != nil {
 				return err
 			}
 			p.retirePendingStopLocked()
@@ -973,11 +973,16 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 	if !p.broken {
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
+	if err := p.rebuildReadyLocked(ctx); err != nil {
 		return err
 	}
-	if p.Dir == "" {
-		return fmt.Errorf("plugin %s is unusable (no plugin directory to rebuild); restart the harness", p.Name)
+	p.broken = false
+	return nil
+}
+
+func (p *Plugin) rebuildReadyLocked(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if p.detachBusy() {
 		return fmt.Errorf("plugin %s runtime rebuild in progress; retry", p.Name)
@@ -985,11 +990,7 @@ func (p *Plugin) ensureReadyLocked(ctx context.Context) error {
 	if nextAt, lastErr, limited := p.restartBackoff(time.Now()); limited {
 		return fmt.Errorf("plugin %s runtime rebuild failed (%v); retry in %s", p.Name, lastErr, formatRetryWait(time.Until(nextAt)))
 	}
-	if err := p.restartLocked(ctx); err != nil {
-		return err
-	}
-	p.broken = false
-	return nil
+	return p.restartLocked(ctx)
 }
 
 func (p *Plugin) retirePendingStopLocked() {
@@ -1318,12 +1319,6 @@ func (p *Plugin) publishRestart(kind restartKind) {
 	if p.restartObserver != nil {
 		p.restartObserver.onEvent(kind)
 	}
-}
-
-// tryRestartLocked attempts a rebuild and reports whether a fresh runtime was
-// installed. The caller holds p.mu.
-func (p *Plugin) tryRestartLocked(ctx context.Context) bool {
-	return p.restartLocked(ctx) == nil
 }
 
 // restartLocked abandons a wedged runtime and rebuilds a fresh instance.
