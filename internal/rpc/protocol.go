@@ -29,7 +29,7 @@ type Request struct {
 	// clear, compact, usage, jobs, skill, quit, attach_image, attach_file, list_pending_files,
 	// set_model, list_sessions, rename_session, resume_session, steal_session,
 	// delete_session, set_tool_mode, set_approval_mode, rollback, list_plugins,
-	// list_models, list_skills, history, command.
+	// list_models, list_skills, list_connections, history, replay, command.
 	Type string `json:"type"`
 	// Message is the task for prompt, and the raw args string for
 	// command (the text after "/name", unparsed).
@@ -84,6 +84,8 @@ type Request struct {
 	Answers []agent.QuestionAnswer `json:"answers,omitempty"`
 	// AfterSequence requests buffered events with Sequence > AfterSequence for replay.
 	AfterSequence uint64 `json:"after_sequence,omitempty"`
+	// AfterConnection resumes paged list_connections after this connection ID.
+	AfterConnection string `json:"after_connection,omitempty"`
 	// ConnectionID resumes a previous RPC connection's durable replay log,
 	// or verifies the target connection for approval_response,
 	// continuation_response, and question_response. Empty means the current
@@ -96,8 +98,9 @@ type Request struct {
 	JobID string `json:"job_id,omitempty"`
 }
 
-// Response is the reply to one request, correlated by ID. Exactly one
-// of Data and Error is set: Type is "response" or "error".
+// Response is the reply to one request, correlated by ID. Type is "response"
+// or "error"; an error response sets Error and may also include Data when
+// structured recovery metadata applies (such as replay paging skip hints).
 type Response struct {
 	Sequence uint64 `json:"sequence,omitempty"`
 	ID       string `json:"id,omitempty"`
@@ -259,7 +262,11 @@ func decodeRequest(line string) (Request, error) {
 	if req.Type == "" {
 		return req, fmt.Errorf("request has no type")
 	}
-	if !requestIDFits(req.ID) {
+	if req.Type == "replay" {
+		if !replayRequestIDFits(req.ID) {
+			return Request{}, fmt.Errorf("request id exceeds the output frame limit")
+		}
+	} else if !requestIDFits(req.ID) {
 		return Request{}, fmt.Errorf("request id exceeds the output frame limit")
 	}
 	return req, nil
@@ -273,6 +280,27 @@ func requestIDFits(id string) bool {
 		return true
 	}
 	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
+	return err == nil && len(line)+1 <= maxOutputFrameBytes
+}
+
+// replayRequestIDFits reports whether a compact structured replay skip-hint
+// error response can echo id within one output frame.
+func replayRequestIDFits(id string) bool {
+	if id == "" {
+		return true
+	}
+	line, err := json.Marshal(Response{
+		ID:       id,
+		Type:     "error",
+		Sequence: math.MaxUint64,
+		Error:    replayCannotFitMessage(math.MaxUint64),
+		Data: map[string]any{
+			"sequence":            uint64(math.MaxUint64),
+			"next_after_sequence": uint64(math.MaxUint64),
+			"has_more":            true,
+			"latest_sequence":     uint64(math.MaxUint64),
+		},
+	})
 	return err == nil && len(line)+1 <= maxOutputFrameBytes
 }
 

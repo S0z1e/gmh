@@ -44,6 +44,20 @@ func replayLogPath(sessionID string) (string, error) {
 	return filepath.Join(session.Dir(), "rpc-replay", sessionID+".jsonl"), nil
 }
 
+func sessionTranscriptExists(sessionID string) (bool, error) {
+	if err := session.ValidateSessionID(sessionID); err != nil {
+		return false, err
+	}
+	_, err := os.Stat(filepath.Join(session.Dir(), sessionID+".jsonl"))
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
 const maxReplayLogBytes int64 = 64 << 20
 
 // Tests lower this. Production stays at 64 MiB.
@@ -729,21 +743,33 @@ func (l *replayLog) close() error {
 	return err
 }
 
-// loadReplayLog reads a connection's durable events. A truncated final line is
-// ignored so a crash mid-write does not drop the prefix. Events larger than
-// maxReplayEventSize are reported as gaps and do not erase earlier records.
-// An unreadable line is not attributed to the requested connection. When the
-// connection never appears, known is false and the caller returns an error
-// instead of a false truncation.
-func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicted, capAt uint64, oversized []uint64, known bool, err error) {
+type replayConnectionSummary struct {
+	ConnectionID   string `json:"connection_id"`
+	Current        bool   `json:"current"`
+	OldestSequence uint64 `json:"oldest_sequence"`
+	LatestSequence uint64 `json:"latest_sequence"`
+	Truncated      bool   `json:"truncated"`
+}
+
+type replayConnState struct {
+	events    []replayEvent
+	stored    int
+	evicted   uint64
+	capAt     uint64
+	latest    uint64
+	oversized []uint64
+	seen      bool
+}
+
+func readReplaySnapshot(sessionID string) ([]byte, bool, error) {
 	if err := session.ValidateSessionID(sessionID); err != nil {
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	if _, err := replayDirectory(); err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, 0, nil, false, nil
+			return nil, false, nil
 		}
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	// O_RDWR: Windows sharing rules match the writers. The bytes are copied
 	// under the sidecar lock, then parsed after the lock is released so an
@@ -751,33 +777,34 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 	f, err := openReplayFile(sessionID, os.O_RDWR)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, 0, 0, nil, false, nil
+			return nil, false, nil
 		}
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	defer f.Close()
 	unlock, err := lockSidecar(sessionID)
 	if err != nil {
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		unlock()
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	size := info.Size()
 	unlock()
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
 	snapshot, err := io.ReadAll(io.LimitReader(f, size))
 	if err != nil {
-		return nil, 0, 0, nil, false, err
+		return nil, false, err
 	}
+	return snapshot, true, nil
+}
+
+func scanReplaySnapshot(snapshot []byte, visit func(line []byte, head replayHead)) error {
 	reader := bufio.NewReaderSize(bytes.NewReader(snapshot), 64*1024)
-	var stored int
-	var last uint64
-	var sawConnection bool
 	for {
 		line, _, torn, tooLong, err := readReplayLine(reader)
 		if torn {
@@ -791,7 +818,7 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 			break
 		}
 		if err != nil {
-			return events, evicted, capAt, oversized, sawConnection, err
+			return err
 		}
 		if len(line) == 0 {
 			continue
@@ -800,59 +827,131 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 		if err := json.Unmarshal(line, &head); err != nil {
 			continue
 		}
-		if head.Type == "replay_rotated" {
-			if head.ConnectionID == connectionID {
-				sawConnection = true
-				through := head.EvictedThrough
-				if through == 0 {
-					through = head.Sequence
-				}
-				raiseEvicted(&evicted, through)
-			}
-			continue
+		visit(line, head)
+	}
+	return nil
+}
+
+func applyReplayLine(st *replayConnState, line []byte, head replayHead, copyData bool) {
+	payload := line
+	if copyData {
+		payload = append([]byte(nil), line...)
+	}
+	switch head.Type {
+	case "replay_rotated":
+		st.seen = true
+		through := head.EvictedThrough
+		if through == 0 {
+			through = head.Sequence
 		}
-		if head.Type == "replay_boundary" {
-			if head.ConnectionID == connectionID {
-				sawConnection = true
-				if head.Sequence > last {
-					last = head.Sequence
-				}
-				copied := append([]byte(nil), line...)
-				events = append(events, replayEvent{sequence: head.Sequence, data: copied, critical: true})
-			}
-			continue
+		raiseEvicted(&st.evicted, through)
+	case "replay_boundary":
+		st.seen = true
+		if head.Sequence > st.latest {
+			st.latest = head.Sequence
 		}
-		if head.Type == "replay_capped" {
-			if head.ConnectionID == connectionID {
-				sawConnection = true
-				if head.Sequence > capAt {
-					capAt = head.Sequence
-				}
-			}
-			continue
+		st.events = append(st.events, replayEvent{sequence: head.Sequence, data: payload, critical: true})
+	case "replay_capped":
+		st.seen = true
+		if head.Sequence > st.capAt {
+			st.capAt = head.Sequence
 		}
-		if head.ConnectionID != connectionID || head.Sequence == 0 {
-			continue
+	default:
+		if head.Sequence == 0 {
+			return
 		}
-		sawConnection = true
-		if head.Sequence > last {
-			last = head.Sequence
+		st.seen = true
+		if head.Sequence > st.latest {
+			st.latest = head.Sequence
 		}
 		if head.Type == "replay_omitted" || len(line) > maxReplayEventSize {
-			oversized = append(oversized, head.Sequence)
-			raiseEvicted(&evicted, head.Sequence)
-			continue
+			st.oversized = append(st.oversized, head.Sequence)
+			raiseEvicted(&st.evicted, head.Sequence)
+			return
 		}
-		copied := append([]byte(nil), line...)
 		var dropped uint64
-		events, stored, dropped = admitReplayEvent(events, stored, replayEvent{sequence: head.Sequence, data: copied, critical: criticalReplayType(copied)})
-		raiseEvicted(&evicted, dropped)
+		st.events, st.stored, dropped = admitReplayEvent(st.events, st.stored, replayEvent{
+			sequence: head.Sequence,
+			data:     payload,
+			critical: criticalReplayType(payload),
+		})
+		raiseEvicted(&st.evicted, dropped)
 	}
-	if !sawConnection {
+}
+
+// loadReplayLog reads a connection's durable events. A truncated final line is
+// ignored so a crash mid-write does not drop the prefix. Events larger than
+// maxReplayEventSize are reported as gaps and do not erase earlier records.
+// An unreadable line is not attributed to the requested connection. When the
+// connection never appears, known is false and the caller returns an error
+// instead of a false truncation.
+func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicted, capAt uint64, oversized []uint64, known bool, err error) {
+	snapshot, exists, err := readReplaySnapshot(sessionID)
+	if err != nil || !exists {
+		return nil, 0, 0, nil, false, err
+	}
+	var st replayConnState
+	if err := scanReplaySnapshot(snapshot, func(line []byte, head replayHead) {
+		if head.ConnectionID != connectionID {
+			return
+		}
+		applyReplayLine(&st, line, head, true)
+	}); err != nil {
+		return st.events, st.evicted, st.capAt, st.oversized, st.seen, err
+	}
+	if !st.seen {
 		// The file may contain other connections. This id is still unknown.
 		return nil, 0, 0, nil, false, nil
 	}
-	return events, evicted, capAt, oversized, true, nil
+	return st.events, st.evicted, st.capAt, st.oversized, true, nil
+}
+
+// listReplayConnections returns the connections present in sessionID's durable
+// replay log in order of first appearance, along with their sequence bounds.
+func listReplayConnections(sessionID string) (conns []replayConnectionSummary, health string, exists bool, err error) {
+	snapshot, exists, err := readReplaySnapshot(sessionID)
+	if err != nil || !exists {
+		return nil, replayHealthOK, exists, err
+	}
+	var order []string
+	states := map[string]*replayConnState{}
+	if err := scanReplaySnapshot(snapshot, func(line []byte, head replayHead) {
+		if head.ConnectionID == "" {
+			return
+		}
+		st := states[head.ConnectionID]
+		if st == nil {
+			st = &replayConnState{}
+			states[head.ConnectionID] = st
+			order = append(order, head.ConnectionID)
+		}
+		applyReplayLine(st, line, head, false)
+	}); err != nil {
+		return nil, replayHealthFailed, true, err
+	}
+	health = replayHealthOK
+	conns = make([]replayConnectionSummary, 0, len(order))
+	for _, id := range order {
+		st := states[id]
+		if !st.seen {
+			continue
+		}
+		var oldest uint64
+		if len(st.events) > 0 {
+			oldest = st.events[0].sequence
+		}
+		latest := max(st.latest, st.evicted, st.capAt)
+		if st.capAt > 0 {
+			health = replayHealthCapped
+		}
+		conns = append(conns, replayConnectionSummary{
+			ConnectionID:   id,
+			OldestSequence: oldest,
+			LatestSequence: latest,
+			Truncated:      st.evicted > 0 || st.capAt > 0,
+		})
+	}
+	return conns, health, true, nil
 }
 
 func raiseEvicted(evicted *uint64, seq uint64) {
