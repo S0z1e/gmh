@@ -84,6 +84,8 @@ type Request struct {
 	Answers []agent.QuestionAnswer `json:"answers,omitempty"`
 	// AfterSequence requests buffered events with Sequence > AfterSequence for replay.
 	AfterSequence uint64 `json:"after_sequence,omitempty"`
+	// AfterConnection resumes paged list_connections after this connection ID.
+	AfterConnection string `json:"after_connection,omitempty"`
 	// ConnectionID resumes a previous RPC connection's durable replay log,
 	// or verifies the target connection for approval_response,
 	// continuation_response, and question_response. Empty means the current
@@ -266,14 +268,26 @@ func decodeRequest(line string) (Request, error) {
 	return req, nil
 }
 
-// requestIDFits reports whether an error response can echo id. JSON encoding
-// expands <, > and & to \u escapes, so an id that fit in the 4 MiB input can
-// still make the error envelope larger than one output frame.
+// requestIDFits reports whether an error response—including a compact
+// structured replay skip hint—can echo id. JSON encoding expands <, > and &
+// to \u escapes, so an id that fit in the 4 MiB input can still make the error
+// envelope larger than one output frame.
 func requestIDFits(id string) bool {
 	if id == "" {
 		return true
 	}
-	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
+	line, err := json.Marshal(Response{
+		ID:       id,
+		Type:     "error",
+		Sequence: math.MaxUint64,
+		Error:    replayCannotFitMessage(math.MaxUint64),
+		Data: map[string]any{
+			"sequence":            uint64(math.MaxUint64),
+			"next_after_sequence": uint64(math.MaxUint64),
+			"has_more":            true,
+			"latest_sequence":     uint64(math.MaxUint64),
+		},
+	})
 	return err == nil && len(line)+1 <= maxOutputFrameBytes
 }
 

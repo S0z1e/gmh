@@ -2954,4 +2954,151 @@ func TestReplayCannotFitReturnsSequenceAndSkipHint(t *testing.T) {
 	}
 }
 
+func TestRequestIDAcceptedByDecodePreservesReplaySkipHint(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("a", maxReplayEventSize-256)})
+
+	// An ID constructed with '<' expands 6x when JSON-marshaled; find the longest
+	// '<'-filled ID that decodeRequest still accepts.
+	low, high := 1, maxOutputFrameBytes/6
+	best := 0
+	for low <= high {
+		mid := (low + high) / 2
+		cand := strings.Repeat("<", mid)
+		line, err := json.Marshal(map[string]any{"id": cand, "type": "replay", "after_sequence": 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, decErr := decodeRequest(string(line)); decErr == nil {
+			best = mid
+			low = mid + 1
+		} else {
+			high = mid - 1
+		}
+	}
+	if best == 0 {
+		t.Fatal("expected at least one '<' id to be accepted")
+	}
+	maxID := strings.Repeat("<", best)
+
+	out.Reset()
+	s.handleQuery(Request{ID: maxID, Type: "replay", AfterSequence: 0})
+	var errResp struct {
+		ID    string `json:"id"`
+		Type  string `json:"type"`
+		Error string `json:"error"`
+		Data  struct {
+			Sequence          uint64 `json:"sequence"`
+			NextAfterSequence uint64 `json:"next_after_sequence"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode structured error: %v", err)
+	}
+	if errResp.Type != "error" || !strings.Contains(errResp.Error, "cannot fit") {
+		t.Fatalf("expected cannot-fit error, got type=%q err=%q", errResp.Type, errResp.Error)
+	}
+	if errResp.ID != maxID {
+		t.Fatalf("expected echoed request ID of len %d, got %d", len(maxID), len(errResp.ID))
+	}
+	if errResp.Data.Sequence != 1 || errResp.Data.NextAfterSequence != 1 {
+		t.Fatalf("lost recovery cursor at max accepted ID: %+v", errResp.Data)
+	}
+}
+
+func TestReplayOversizedEmptyEnvelopeReturnsCannotFitNotDeferred(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	s.writeEvent(Event{Type: "turn_started", Text: "first"})
+	// Construct a skipped list large enough (>8 MiB) that even an empty page
+	// cannot fit the output frame limit, with zero unread events.
+	s.writeMu.Lock()
+	for i := uint64(1); i <= 1_200_000; i++ {
+		s.skippedSeqs = append(s.skippedSeqs, i)
+	}
+	s.writeMu.Unlock()
+
+	out.Reset()
+	s.handleQuery(Request{ID: "oversized-empty", Type: "replay", AfterSequence: 1})
+	var errResp Response
+	if err := json.Unmarshal(out.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode error: %v", err)
+	}
+	if errResp.Type != "error" || !strings.Contains(errResp.Error, "cannot fit") || strings.Contains(errResp.Error, "deferred") {
+		t.Fatalf("expected cannot-fit error instead of deferred, got %+v", errResp)
+	}
+}
+
+func TestListConnectionsPagesLargeRetainedLogAndIncludesCappedBound(t *testing.T) {
+	s, out := usageRegressionServer(t, false)
+	other, err := session.Open("many-conns", session.OpenOptions{Workspace: s.app.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Append(llm.Message{Role: "user", Content: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+
+	path, err := replayLogPath("many-conns")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepathDir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Write 75,000 connections (~7.5 MiB raw log, well under 64 MiB retention cap,
+	// and >8 MiB when serialized as list_connections JSON).
+	var buf bytes.Buffer
+	const totalConns = 75_000
+	for i := 0; i < totalConns; i++ {
+		fmt.Fprintf(&buf, "{\"sequence\":1,\"connection_id\":\"conn-xxxxxxxxxxxxxxxx-%06d\",\"type\":\"turn_started\"}\n", i)
+	}
+	// Add a capped marker for sequence 2 on the last connection to verify capAt
+	// updates latest_sequence.
+	fmt.Fprintf(&buf, "{\"sequence\":2,\"connection_id\":\"conn-xxxxxxxxxxxxxxxx-%06d\",\"type\":\"replay_capped\"}\n", totalConns-1)
+	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var seen []replayConnectionSummary
+	cursor := ""
+	pages := 0
+	for {
+		out.Reset()
+		s.handleQuery(Request{ID: "lc", Type: "list_connections", Session: "many-conns", AfterConnection: cursor})
+		if out.Len() > maxOutputFrameBytes {
+			t.Fatalf("list_connections page %d exceeded output frame limit: %d", pages, out.Len())
+		}
+		var resp struct {
+			Type  string              `json:"type"`
+			Error string              `json:"error"`
+			Data  listConnectionsPage `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" {
+			t.Fatalf("page %d failed: type=%q err=%q decode=%v", pages, resp.Type, resp.Error, err)
+		}
+		pages++
+		seen = append(seen, resp.Data.Connections...)
+		if !resp.Data.HasMore {
+			break
+		}
+		if resp.Data.NextAfterConnection == "" {
+			t.Fatalf("page %d has_more=true without next_after_connection", pages)
+		}
+		cursor = resp.Data.NextAfterConnection
+	}
+	if pages < 2 {
+		t.Fatalf("expected at least 2 pages for %d connections, got %d", totalConns, pages)
+	}
+	if len(seen) != totalConns {
+		t.Fatalf("enumerated %d connections, want %d", len(seen), totalConns)
+	}
+	last := seen[len(seen)-1]
+	if last.ConnectionID != fmt.Sprintf("conn-xxxxxxxxxxxxxxxx-%06d", totalConns-1) || last.LatestSequence != 2 || !last.Truncated {
+		t.Fatalf("capped connection bounds = %+v, want latest_sequence=2 truncated=true", last)
+	}
+}
+
 func (w *blockingWriter) Close() error { w.unblock(); return nil }
