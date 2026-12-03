@@ -980,9 +980,9 @@ func (s *Server) handleReplay(req Request) {
 	page := replayPage{
 		ConnectionID: connectionID, Session: sessionID, LatestSequence: liveSequence,
 		NextAfterSequence: math.MaxUint64, Truncated: req.AfterSequence < evicted || capCovers(req.AfterSequence, capAt),
-		OutputOpen:       outputOpen,
-		ReplayLog:        replayLog,
-		Events:           []json.RawMessage{}, PendingApprovals: pendingApprovals,
+		OutputOpen: outputOpen,
+		ReplayLog:  replayLog,
+		Events:     []json.RawMessage{}, PendingApprovals: pendingApprovals,
 	}
 	if durable {
 		var latest uint64
