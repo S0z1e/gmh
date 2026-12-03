@@ -578,9 +578,9 @@ func scanUsageJournalWithTip(r io.Reader, tip *usageChainTip, onValid func(Usage
 			scan.damaged = true
 			scan.tooLong = true
 			scan.damageReason = "usage journal record exceeds 64 KiB limit"
-			return scan, nil
+		} else {
+			return scan, err
 		}
-		return scan, err
 	}
 	if !scan.damaged {
 		verifyUsageChainTip(&scan, tip)

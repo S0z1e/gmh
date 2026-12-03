@@ -2424,7 +2424,22 @@ func TestTailTruncationAndReplacementAreDetected(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Normal writes must remain blocked while usage.jsonl is missing so usage-chain.json cannot be overwritten.
+		// Normal writes and pre-dispatch marker creation must remain blocked while usage.jsonl is missing
+		// so neither usage.jsonl is recreated nor usage-chain.json can be overwritten.
+		if err := reopened.BeginUsageAttempt("PREOPENED"); err == nil {
+			reopened.Close()
+			t.Fatal("BeginUsageAttempt recreated missing usage journal before repair")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			reopened.Close()
+			t.Fatalf("blocked BeginUsageAttempt created %s: %v", path, err)
+		}
+		reopened.Close()
+
+		reopened, err = Open("tail-del", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := reopened.RecordUsage(usageAttempt("UNREPAIRED", 5)); err == nil {
 			reopened.Close()
 			t.Fatal("RecordUsage recreated missing usage journal before repair")
@@ -2659,6 +2674,99 @@ func TestQuarantineExcludesShorterUnverifiedReplacementAndPendingResolution(t *t
 	if !qReport.RecoveryGap || qReport.States["UNVERIFIEDID"] != usageStateUnknown {
 		t.Fatalf("unverified shorter replacement falsely resolved pending marker: %+v", qReport)
 	}
+}
+
+func TestQuarantineOversizedRecordAppliesTipVerification(t *testing.T) {
+	t.Run("unverified_shorter_prefix_before_oversized_line_excluded", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("oversized-unverified", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"FIRSTID", "SECONDID"} {
+			if err := s.RecordUsage(usageAttempt(id, 10)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := s.BeginUsageAttempt("UNVERIFIEDID"); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		foreignRaw, err := json.Marshal(usageAttempt("UNVERIFIEDID", 500))
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignSealed, _, err := sealUsageRecord(foreignRaw, 1, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		oversized := strings.Repeat("x", (64<<10)+100) + "\n"
+		content := strings.Join([]string{lines[0], string(foreignSealed)}, "\n") + "\n" + oversized
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		repairStore, err := Open("oversized-unverified", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 0 || !qReport.CarryForward.LowerBound {
+			t.Fatalf("carry-forward included unverified prefix before oversized line: %+v", qReport.CarryForward)
+		}
+		if !qReport.RecoveryGap || qReport.States["UNVERIFIEDID"] != usageStateUnknown {
+			t.Fatalf("unverified prefix before oversized line falsely resolved pending marker: %+v", qReport)
+		}
+	})
+
+	t.Run("verified_prefix_before_oversized_line_preserved", func(t *testing.T) {
+		setTestHome(t, t.TempDir())
+		root := t.TempDir()
+		s, err := Open("oversized-verified", OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.RecordUsage(usageAttempt("FIRSTID", 10)); err != nil {
+			t.Fatal(err)
+		}
+		path := s.usagePathLocked()
+		s.Close()
+
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteString(strings.Repeat("x", (64<<10)+100) + "\n"); err != nil {
+			f.Close()
+			t.Fatal(err)
+		}
+		f.Close()
+
+		repairStore, err := Open("oversized-verified", OpenOptions{Workspace: root, RepairDamagedUsage: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer repairStore.Close()
+		qReport, err := repairStore.RepairUsage(UsageRepairQuarantine, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if qReport.CarryForward == nil || qReport.CarryForward.Usage.TotalTokens != 10 || !qReport.CarryForward.LowerBound {
+			t.Fatalf("verified prefix before oversized line was lost: %+v", qReport.CarryForward)
+		}
+	})
 }
 
 func TestUsageChainTipRecoversAfterInterruptedSidecarUpdate(t *testing.T) {

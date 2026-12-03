@@ -650,45 +650,57 @@ func (s *Store) RecordUsage(a UsageAttempt) (writeErr error) {
 	return nil
 }
 
+func (s *Store) openUsageForAppendLocked() (*os.File, os.FileInfo, error) {
+	f, err := s.openUsageLocked(false)
+	if os.IsNotExist(err) {
+		missingArt, hasMissing, mErr := s.missingUsageJournalArtifactLocked()
+		if mErr != nil {
+			return nil, nil, mErr
+		}
+		if hasMissing {
+			return nil, nil, BlockingUsageError([]UsageArtifact{missingArt})
+		}
+		f, err = s.openUsageLocked(true)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		f.Close()
+		return nil, nil, statErr
+	}
+	if !info.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("usage journal must be a regular file")
+	}
+	if info.Size() == 0 {
+		tip, tipExists, tipErr := s.readUsageChainTipLocked()
+		if tipErr != nil {
+			f.Close()
+			if errors.Is(tipErr, errInvalidUsageChainState) {
+				return nil, nil, s.damagedJournal(tipErr.Error())
+			}
+			return nil, nil, tipErr
+		}
+		if tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") {
+			f.Close()
+			return nil, nil, s.damagedJournal("usage journal was truncated")
+		}
+	}
+	return f, info, nil
+}
+
 func (s *Store) appendJournalLineLocked(data []byte, legacyHistory bool) error {
 	if len(data) >= 64<<10 {
 		return fmt.Errorf("usage record exceeds limit")
 	}
 	path := s.usagePathLocked()
-	f, err := s.openUsageLocked(false)
-	if os.IsNotExist(err) {
-		missingArt, hasMissing, mErr := s.missingUsageJournalArtifactLocked()
-		if mErr != nil {
-			return mErr
-		}
-		if hasMissing {
-			return BlockingUsageError([]UsageArtifact{missingArt})
-		}
-		f, err = s.openUsageLocked(true)
-	}
+	f, info, err := s.openUsageForAppendLocked()
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("usage journal must be a regular file")
-	}
-	if info.Size() == 0 {
-		tip, tipExists, tipErr := s.readUsageChainTipLocked()
-		if tipErr != nil {
-			if errors.Is(tipErr, errInvalidUsageChainState) {
-				return s.damagedJournal(tipErr.Error())
-			}
-			return tipErr
-		}
-		if tipExists && (tip.Sequence > 0 || tip.HeaderDigest != "") {
-			return s.damagedJournal("usage journal was truncated")
-		}
-	}
 	if err := f.Chmod(0600); err != nil {
 		return err
 	}

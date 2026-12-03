@@ -74,8 +74,9 @@ func (s *Store) BeginUsageAttempt(id string) (beginErr error) {
 	if err := s.loadUsageLocked(); err != nil {
 		return err
 	}
-	// This also validates/creates the owned family, with durable parent entries.
-	f, err := s.openUsageLocked(true)
+	// This also validates/creates the owned family, with durable parent entries,
+	// while refusing to recreate a missing or truncated journal before repair.
+	f, _, err := s.openUsageForAppendLocked()
 	if err != nil {
 		return err
 	}
