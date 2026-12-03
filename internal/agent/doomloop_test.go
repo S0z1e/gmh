@@ -8,10 +8,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
 )
 
@@ -192,5 +194,176 @@ func TestRunDoomLoopHeadlessDeniesWithoutPrompt(t *testing.T) {
 	_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
 	if !errors.Is(err, ErrRepeatedToolCallDenied) {
 		t.Fatalf("headless Run error = %v, want ErrRepeatedToolCallDenied", err)
+	}
+}
+
+func TestRunDoomLoopPrintModeWarnsThenDenies(t *testing.T) {
+	for _, denyInstead := range []bool{false, true} {
+		name := "no-callback"
+		if denyInstead {
+			name = "deny-instead-of-prompt"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			var calls int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				atomic.AddInt32(&calls, 1)
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n")
+				fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			var events []Event
+			cfg := &Config{
+				Client:              &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
+				Exec:                &tools.Executor{Root: root},
+				Tools:               ToolDefs(),
+				System:              "test system",
+				Mode:                "auto",
+				MaxSteps:            10,
+				Headless:            true,
+				DenyInsteadOfPrompt: denyInstead,
+				DoomLoopThreshold:   2,
+				OnEvent:             func(ev Event) { events = append(events, ev) },
+			}
+			if denyInstead {
+				cfg.ConfirmContinuation = func(ContinuationRequest) (ContinuationDecision, error) {
+					t.Fatal("DenyInsteadOfPrompt must not invoke ConfirmContinuation")
+					return ContinuationDecision{}, nil
+				}
+			}
+			_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
+			if !errors.Is(err, ErrRepeatedToolCallDenied) {
+				t.Fatalf("Run error = %v, want ErrRepeatedToolCallDenied", err)
+			}
+			if cfg.LastTerminalReason != TerminalRepeatedToolCallDenied {
+				t.Fatalf("terminal reason = %q, want %q", cfg.LastTerminalReason, TerminalRepeatedToolCallDenied)
+			}
+			if !strings.Contains(err.Error(), "repeated 2 times") {
+				t.Fatalf("denial error = %q, want configured threshold 2", err.Error())
+			}
+			// Threshold 2: call 1 runs; call 2 trips (1st trip warns & clears streak);
+			// call 3 runs; call 4 trips (2nd trip denies and ends the turn).
+			if got := atomic.LoadInt32(&calls); got != 4 {
+				t.Fatalf("LLM calls = %d, want 4 (warn on 2nd, deny on 4th)", got)
+			}
+			var doomEnds int
+			for _, ev := range events {
+				if ev.Kind == EventToolEnd && errors.Is(ev.ToolErr, ErrRepeatedToolCallDenied) {
+					doomEnds++
+					if !strings.Contains(ev.ToolOutput, "requested 2 times") {
+						t.Fatalf("tool warning = %q, want configured threshold 2", ev.ToolOutput)
+					}
+				}
+			}
+			if doomEnds != 2 {
+				t.Fatalf("doom-loop tool denials = %d, want 2 (1 warning + 1 terminal)", doomEnds)
+			}
+		})
+	}
+}
+
+func TestRunDoomLoopDenyInsteadOfPromptEndsImmediately(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		atomic.AddInt32(&calls, 1)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n")
+		fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Client:              &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
+		Exec:                &tools.Executor{Root: root},
+		Tools:               ToolDefs(),
+		System:              "test system",
+		Mode:                "auto",
+		MaxSteps:            10,
+		DenyInsteadOfPrompt: true,
+		DoomLoopThreshold:   3,
+		ConfirmContinuation: func(ContinuationRequest) (ContinuationDecision, error) {
+			t.Fatal("DenyInsteadOfPrompt must not invoke ConfirmContinuation")
+			return ContinuationDecision{}, nil
+		},
+	}
+	_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
+	if !errors.Is(err, ErrRepeatedToolCallDenied) {
+		t.Fatalf("Run error = %v, want ErrRepeatedToolCallDenied", err)
+	}
+	if !strings.Contains(err.Error(), "repeated 3 times") {
+		t.Fatalf("denial error = %q, want configured threshold 3", err.Error())
+	}
+	if got := atomic.LoadInt32(&calls); got != 3 {
+		t.Fatalf("LLM calls = %d, want 3 (immediate denial on first trip)", got)
+	}
+}
+
+func TestRunDoomLoopContinuationTimeoutPreservesTimeout(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := session.New("cont-timeout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n")
+		fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Client:            &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
+		Exec:              &tools.Executor{Root: root},
+		Tools:             ToolDefs(),
+		Session:           store,
+		System:            "test system",
+		Mode:              "auto",
+		MaxSteps:          10,
+		DoomLoopThreshold: 2,
+		ConfirmContinuation: func(ContinuationRequest) (ContinuationDecision, error) {
+			return ContinuationDecision{Outcome: ContinuationDeny}, fmt.Errorf("%w: continuation request cont-1 after 1s", ErrApprovalTimedOut)
+		},
+	}
+	_, _, err = cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
+	if !errors.Is(err, ErrApprovalTimedOut) {
+		t.Fatalf("Run error = %v, want ErrApprovalTimedOut", err)
+	}
+	if errors.Is(err, ErrRepeatedToolCallDenied) {
+		t.Fatalf("continuation timeout reported as user denial: %v", err)
+	}
+	if cfg.LastTerminalReason != TerminalContinuationTimedOut {
+		t.Fatalf("terminal reason = %q, want %q", cfg.LastTerminalReason, TerminalContinuationTimedOut)
+	}
+	if cfg.LastTaskOutcome != OutcomeIncomplete {
+		t.Fatalf("task outcome = %q, want %q", cfg.LastTaskOutcome, OutcomeIncomplete)
+	}
+	auditBytes, err := os.ReadFile(store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditText := string(auditBytes)
+	if !strings.Contains(auditText, `"approver":"timeout"`) || !strings.Contains(auditText, "approval timed out: continuation request cont-1") {
+		t.Fatalf("audit missing timeout details: %s", auditText)
+	}
+	if strings.Contains(auditText, "repeated tool call denied") {
+		t.Fatalf("audit wrongly recorded user denial: %s", auditText)
 	}
 }

@@ -1448,34 +1448,63 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, err
 			}
-			if !allowed {
+			if errors.Is(contErr, ErrApprovalTimedOut) || (!allowed && contErr == nil) {
 				if err := recordInvocation(argsJSON); err != nil {
 					return lastText, total, err
 				}
-				obs := RepeatedToolCallMessage(tc.Function.Name, RepeatedToolCallThreshold)
+				threshold := c.DoomLoop().Threshold()
+				timedOut := errors.Is(contErr, ErrApprovalTimedOut)
+				obs := RepeatedToolCallMessage(tc.Function.Name, threshold)
+				toolErr := ErrRepeatedToolCallDenied
+				auditEntry := tools.AuditEntry{
+					ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(),
+					Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500),
+					Decision: "denied", ExitCode: -1, Error: "repeated tool call denied",
+				}
+				if timedOut {
+					obs = ContinuationTimedOutMessage(tc.Function.Name, threshold)
+					toolErr = contErr
+					auditEntry.Approver = "timeout"
+					auditEntry.Reason = "continuation prompt timed out"
+					auditEntry.Error = contErr.Error()
+				}
 				if c.Session != nil {
-					_ = c.Session.Audit(tools.AuditEntry{ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(), Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500), Decision: "denied", ExitCode: -1, Error: "repeated tool call denied"})
+					_ = c.Session.Audit(auditEntry)
 				}
 				startTool(argsJSON)
-				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: ErrRepeatedToolCallDenied})
+				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
 				msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
 				if c.Session != nil {
 					c.persist(msgs[len(msgs)-1])
 				}
-				// In headless mode, give the model one soft tool-error chance to
+				// In -p print mode (Headless), give the model one soft tool-error chance to
 				// change approach or summarize progress before terminating the turn.
-				if warnOnDoomLoop && ctx.Err() == nil {
+				if !timedOut && warnOnDoomLoop && ctx.Err() == nil {
 					warnOnDoomLoop = false
 					c.DoomLoop().clearStreak()
 					continue
 				}
+				reason := TerminalRepeatedToolCallDenied
+				termErr := fmt.Errorf("%w: %s repeated %d times with identical input", ErrRepeatedToolCallDenied, tc.Function.Name, threshold)
+				if timedOut {
+					reason = TerminalContinuationTimedOut
+					termErr = fmt.Errorf("%s repeated %d times with identical input: %w", tc.Function.Name, threshold, contErr)
+				}
+				if i+1 < len(assistant.ToolCalls) {
+					c.rejectBudgetTools(assistant.ToolCalls[i+1:], toolErr)
+				}
 				if len(pending) > 0 {
 					_, _ = c.drainPending(ctx, msgs, pending)
 				}
-				c.LastTerminalReason = TerminalRepeatedToolCallDenied
-				denied := fmt.Errorf("%w: %s repeated %d times with identical input", ErrRepeatedToolCallDenied, tc.Function.Name, RepeatedToolCallThreshold)
-				c.emit(Event{Kind: EventError, Err: denied, Text: lastText, TerminalReason: TerminalRepeatedToolCallDenied})
-				return lastText, total, denied
+				c.LastTerminalReason = reason
+				c.emit(Event{Kind: EventError, Err: termErr, Text: lastText, Usage: total, TerminalReason: reason})
+				return lastText, total, termErr
+			}
+			if contErr != nil {
+				c.rejectBudgetTools(assistant.ToolCalls[i:], contErr)
+				c.LastTerminalReason = TerminalError
+				c.emit(Event{Kind: EventError, Err: contErr, Text: lastText, Usage: total, TerminalReason: TerminalError})
+				return lastText, total, contErr
 			}
 			if useArgs != argsJSON {
 				inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "continuation", Arguments: useArgs})

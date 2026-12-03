@@ -3231,9 +3231,14 @@ func applyApprovalTimeout(s *Server) {
 		s.approvalTimeout = time.Duration(*s.app.Config.ApprovalTimeoutSeconds) * time.Second
 	}
 	if raw := strings.TrimSpace(os.Getenv("HARNESS_APPROVAL_TIMEOUT_SECONDS")); raw != "" {
-		if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
-			s.approvalTimeout = time.Duration(secs) * time.Second
+		secs, err := strconv.Atoi(raw)
+		if err != nil || secs < 0 {
+			msg := fmt.Sprintf("invalid HARNESS_APPROVAL_TIMEOUT_SECONDS %q (must be a non-negative integer); using %s", raw, s.approvalTimeout)
+			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
+			s.onEvent(agent.Event{Kind: agent.EventNotice, Text: msg})
+			return
 		}
+		s.approvalTimeout = time.Duration(secs) * time.Second
 	}
 }
 

@@ -31,12 +31,24 @@ import (
 // also breaks the streak (Observe, below): the call is making
 // progress, even if its arguments have not changed yet.
 //
-// On the 5th identical call the loop asks the user once / for the
-// session / deny, and the user may supply updated arguments. In a
-// headless run there is nobody to ask (ConfirmContinuation is nil,
-// or DenyInsteadOfPrompt is set): the guard denies, and the turn
-// ends with TerminalRepeatedToolCallDenied — it must never assume
-// approval.
+// On the Threshold-th identical call (default 5) the loop asks the
+// user once / for the session / deny, and the user may supply updated
+// arguments.
+//
+// In -p print mode (Headless is true and no prompt is available or
+// DenyInsteadOfPrompt is set), the first trip records a denied
+// tool-error observation and clears the streak so the model has one
+// soft chance to change approach or summarize progress; a second trip
+// in the same turn ends the turn with TerminalRepeatedToolCallDenied.
+// Outside -p mode (Headless is false, including REPL, TUI, and RPC
+// with --deny-instead-of-prompt, or programmatic runs with
+// ConfirmContinuation nil), the first trip denies and ends the turn
+// immediately with TerminalRepeatedToolCallDenied — it must never
+// assume approval.
+//
+// When ConfirmContinuation times out (ErrApprovalTimedOut), the turn
+// ends with TerminalContinuationTimedOut and preserves the timeout
+// error rather than reporting a user denial.
 //
 // ErrRepeatedToolCallDenied is the Run error when the user denies
 // (or nobody can be asked). It is a terminal reason, not a crash:
@@ -264,8 +276,19 @@ func (g *DoomLoopGuard) clearStreak() {
 	g.lastObs = ""
 }
 
+// Threshold returns the guard's configured repetition threshold.
+func (g *DoomLoopGuard) Threshold() int {
+	return g.threshold
+}
+
 // RepeatedToolCallMessage is the observation / error text when a
 // repeated call is denied.
 func RepeatedToolCallMessage(toolName string, repeatCount int) string {
 	return fmt.Sprintf("Repeated tool call detected: %s was requested %d times with identical input and the continuation was denied. Do not retry this tool call; explain what is stuck and propose a different approach.", toolName, repeatCount)
+}
+
+// ContinuationTimedOutMessage is the observation text when a
+// continuation prompt times out.
+func ContinuationTimedOutMessage(toolName string, repeatCount int) string {
+	return fmt.Sprintf("Repeated tool call detected: %s was requested %d times with identical input and the continuation prompt timed out before a response arrived.", toolName, repeatCount)
 }
