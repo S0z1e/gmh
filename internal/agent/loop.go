@@ -1449,11 +1449,14 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				return lastText, total, err
 			}
 			if errors.Is(contErr, ErrApprovalTimedOut) || (!allowed && contErr == nil) {
+				timedOut := errors.Is(contErr, ErrApprovalTimedOut)
+				if timedOut || !warnOnDoomLoop || ctx.Err() != nil {
+					c.lockTerminalOutcome()
+				}
 				if err := recordInvocation(argsJSON); err != nil {
 					return lastText, total, err
 				}
 				threshold := c.DoomLoop().Threshold()
-				timedOut := errors.Is(contErr, ErrApprovalTimedOut)
 				obs := RepeatedToolCallMessage(tc.Function.Name, threshold)
 				toolErr := ErrRepeatedToolCallDenied
 				auditEntry := tools.AuditEntry{
@@ -1493,7 +1496,6 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				if i+1 < len(assistant.ToolCalls) {
 					c.rejectBudgetTools(assistant.ToolCalls[i+1:], toolErr)
 				}
-				c.lockTerminalOutcome()
 				if len(pending) > 0 {
 					_, _ = c.drainPending(ctx, msgs, pending)
 				}
