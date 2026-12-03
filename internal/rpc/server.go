@@ -1047,10 +1047,14 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 		probe.Events = []json.RawMessage{}
 		probe.HasMore = len(rest) > 0
 		probe.NextAfterSequence = terminalNext
-		if envelope, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: probe}); err == nil && len(envelope) <= maxOutputFrameBytes {
-			if len(rest) == 0 || (len(envelope)-2)+len(rest[0].data)+1 <= maxOutputFrameBytes {
-				allSkippedFits = true
+		if len(rest) > 0 {
+			probe.Events = []json.RawMessage{json.RawMessage(rest[0].data)}
+			if len(rest) > 1 {
+				probe.NextAfterSequence = rest[0].sequence
 			}
+		}
+		if responseDataFits(req, probe) {
+			allSkippedFits = true
 		}
 	}
 
@@ -1097,26 +1101,47 @@ func (s *Server) populateReplayPage(req Request, page *replayPage, rest []replay
 			}
 		}
 		if page.HasMore && len(page.Events) == 0 {
-			return rest, false
-		}
-		if !page.HasMore {
-			if terminalNext > page.NextAfterSequence {
-				candidate := *page
-				candidate.NextAfterSequence = terminalNext
-				if responseDataFits(req, candidate) {
-					*page = candidate
-				} else if len(page.Events) > 0 {
-					// Preserve the fitting events and let the next replay advance
-					// through the remaining snapshot cursor without skipping an event.
-					page.HasMore = true
+			if len(skippedAfter) == 0 && len(rest) > 0 {
+				// A single unread event may fit with has_more=true and its own
+				// cursor even when has_more=false or terminalNext pushes it over.
+				cont := *page
+				cont.Events = []json.RawMessage{json.RawMessage(rest[0].data)}
+				cont.HasMore = true
+				cont.NextAfterSequence = rest[0].sequence
+				if responseDataFits(req, cont) {
+					*page = cont
+					return nil, true
+				}
+				return rest, false
+			}
+			if len(skippedAfter) == 0 {
+				return rest, false
+			}
+			// Fall back to merged paging without skippedAfter blocking rest[0].
+			page.SkippedSequences = nil
+			page.Events = []json.RawMessage{}
+			page.HasMore = false
+			page.NextAfterSequence = req.AfterSequence
+		} else {
+			if !page.HasMore {
+				if terminalNext > page.NextAfterSequence {
+					candidate := *page
+					candidate.NextAfterSequence = terminalNext
+					if responseDataFits(req, candidate) {
+						*page = candidate
+					} else if len(page.Events) > 0 {
+						// Preserve the fitting events and let the next replay advance
+						// through the remaining snapshot cursor without skipping an event.
+						page.HasMore = true
+					} else {
+						page.NextAfterSequence = terminalNext
+					}
 				} else {
 					page.NextAfterSequence = terminalNext
 				}
-			} else {
-				page.NextAfterSequence = terminalNext
 			}
+			return nil, true
 		}
-		return nil, true
 	}
 
 	// Merged paging path: interleave retained events and skipped sequences in
