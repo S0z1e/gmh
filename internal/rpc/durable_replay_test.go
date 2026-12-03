@@ -3904,4 +3904,109 @@ func TestListConnectionsAcceptsSingleConnectionAtWireSequence(t *testing.T) {
 	}
 }
 
+func TestReplayDefersWithCaptureUnderGapAndBackpressure(t *testing.T) {
+	s, _ := usageRegressionServer(t, false)
+	s.connectionID = "live"
+	var mu sync.Mutex
+	var frames [][]byte
+	hold := make(chan struct{})
+	blocked := make(chan struct{})
+	var blockOnce sync.Once
+	pw := &pausedCaptureWriter{
+		onWrite: func(p []byte) {
+			blockOnce.Do(func() {
+				close(blocked)
+				<-hold
+			})
+			mu.Lock()
+			frames = append(frames, append([]byte(nil), p...))
+			mu.Unlock()
+		},
+	}
+	s.writeEvent(Event{Type: "tool_end", Output: strings.Repeat("d", maxReplayEventSize-256)})
+	for i := 0; i < 7; i++ {
+		s.respond(Request{ID: fmt.Sprintf("pad%d", i)}, map[string]any{"ok": true}, nil)
+	}
+	if s.sequence != 8 {
+		t.Fatalf("expected s.sequence=8, got %d", s.sequence)
+	}
+	s.output = newProtocolOutput(pw, nil)
+	s.done = make(chan struct{})
+
+	contAt9 := replayPage{
+		ConnectionID:      "live",
+		Session:           s.app.Store.ID,
+		LatestSequence:    8,
+		OldestSequence:    1,
+		NextAfterSequence: 1,
+		HasMore:           true,
+		OutputOpen:        true,
+		ReplayLog:         replayHealthFailed,
+		Events:            []json.RawMessage{json.RawMessage(s.eventHistory[0].data)},
+		PendingApprovals:  []string{},
+	}
+	probe, err := encodeLine(Response{ID: "x", Type: "response", Sequence: 9, Data: contAt9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pad := maxOutputFrameBytes - len(probe)
+	if pad <= 0 {
+		t.Fatalf("probe exceeded frame cap: %d", len(probe))
+	}
+	id := strings.Repeat("z", 1+pad)
+
+	if !s.output.enqueueCritical(bytes.Repeat([]byte("a"), 1024)) {
+		t.Fatal("failed to enqueue first frame")
+	}
+	select {
+	case <-blocked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writer did not block")
+	}
+	if !s.output.enqueueCritical(bytes.Repeat([]byte("b"), maxCriticalBytes-2048)) {
+		t.Fatal("failed to saturate critical reserve")
+	}
+	s.writeMu.Lock()
+	s.gap = &outputGap{dropped: 3, connection: "live"}
+	s.writeMu.Unlock()
+
+	s.handleQuery(Request{ID: id, Type: "replay", AfterSequence: 0})
+	close(hold)
+	s.writeMu.Lock()
+	if drainErr := s.drainHeldLocked(); drainErr != nil {
+		s.writeMu.Unlock()
+		t.Fatal(drainErr)
+	}
+	s.writeMu.Unlock()
+	if err := s.output.finish(); err != nil {
+		t.Fatal(err)
+	}
+
+	var deferredCount, cannotFitCount int
+	mu.Lock()
+	for _, f := range frames {
+		if bytes.Contains(f, []byte("replay deferred")) {
+			deferredCount++
+		}
+		if bytes.Contains(f, []byte("cannot fit")) {
+			cannotFitCount++
+		}
+	}
+	mu.Unlock()
+	if deferredCount != 1 || cannotFitCount != 0 {
+		t.Fatalf("expected 1 deferred and 0 cannot-fit under backpressure, got deferred=%d cannotFit=%d", deferredCount, cannotFitCount)
+	}
+}
+
+type pausedCaptureWriter struct {
+	onWrite func([]byte)
+}
+
+func (w *pausedCaptureWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite(p)
+	}
+	return len(p), nil
+}
+
 func (w *blockingWriter) Close() error { w.unblock(); return nil }
