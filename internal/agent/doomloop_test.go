@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -312,7 +313,9 @@ func TestRunDoomLoopDenyInsteadOfPromptEndsImmediately(t *testing.T) {
 }
 
 func TestRunDoomLoopContinuationTimeoutPreservesTimeout(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -361,12 +364,110 @@ func TestRunDoomLoopContinuationTimeoutPreservesTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auditText := string(auditBytes)
-	if !strings.Contains(auditText, `"approver":"timeout"`) || !strings.Contains(auditText, "approval timed out: continuation request cont-1") {
-		t.Fatalf("audit missing timeout details: %s", auditText)
+	entry := decodeSingleAuditEntry(t, auditBytes)
+	if entry.Kind != tools.AuditKindContinuation || entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout {
+		t.Fatalf("unexpected continuation timeout audit classification: %+v", entry)
 	}
-	if strings.Contains(auditText, "repeated tool call denied") {
-		t.Fatalf("audit wrongly recorded user denial: %s", auditText)
+	if entry.Approver != tools.AuditSourceTimeout || entry.Reason != "continuation prompt timed out" || !strings.Contains(entry.Error, "approval timed out: continuation request cont-1") {
+		t.Fatalf("audit missing timeout details: %+v", entry)
+	}
+	if entry.ToolCallID != "call_1" || entry.InvocationID == "" {
+		t.Fatalf("audit missing correlation IDs: %+v", entry)
+	}
+	if got := entry.Classify(); got.Kind != tools.AuditKindContinuation || got.Disposition != tools.AuditDispositionTimedOut || got.OutcomeSource != tools.AuditSourceTimeout || got.ToolCallID != "call_1" || got.InvocationID != entry.InvocationID {
+		t.Fatalf("Classify() = %+v", got)
+	}
+	if strings.Contains(string(auditBytes), "repeated tool call denied") {
+		t.Fatalf("audit wrongly recorded user denial: %s", auditBytes)
+	}
+}
+
+func decodeSingleAuditEntry(t *testing.T, data []byte) tools.AuditEntry {
+	t.Helper()
+	var matched []tools.AuditEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry tools.AuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode audit line %q: %v", line, err)
+		}
+		if entry.Kind == tools.AuditKindApproval || entry.Kind == tools.AuditKindContinuation || entry.Kind == tools.AuditKindDenied {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("got %d decision audit entries (%+v), want 1; raw=%s", len(matched), matched, data)
+	}
+	return matched[0]
+}
+
+func TestRunDoomLoopContinuationDenyAuditClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ask        bool
+		wantSource string
+	}{
+		{name: "explicit user denial", ask: true, wantSource: tools.AuditSourceUser},
+		{name: "policy denial without prompt", ask: false, wantSource: tools.AuditSourcePolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			store, err := session.New("cont-deny")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_deny\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n")
+				fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer srv.Close()
+
+			cfg := &Config{
+				Client:            &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
+				Exec:              &tools.Executor{Root: root},
+				Tools:             ToolDefs(),
+				Session:           store,
+				System:            "test system",
+				Mode:              "auto",
+				MaxSteps:          10,
+				DoomLoopThreshold: 2,
+			}
+			if tc.ask {
+				cfg.ConfirmContinuation = func(ContinuationRequest) (ContinuationDecision, error) {
+					return ContinuationDecision{Outcome: ContinuationDeny}, nil
+				}
+			}
+			_, _, err = cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
+			if !errors.Is(err, ErrRepeatedToolCallDenied) {
+				t.Fatalf("Run error = %v, want ErrRepeatedToolCallDenied", err)
+			}
+			auditBytes, err := os.ReadFile(store.AuditPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := decodeSingleAuditEntry(t, auditBytes)
+			if entry.Kind != tools.AuditKindContinuation || entry.Decision != tools.AuditDispositionDenied || entry.Disposition != tools.AuditDispositionDenied || entry.OutcomeSource != tc.wantSource || entry.Approver != tc.wantSource {
+				t.Fatalf("unexpected continuation denial audit entry: %+v", entry)
+			}
+			if entry.Error != "repeated tool call denied" || entry.ToolCallID != "call_deny" || entry.InvocationID == "" {
+				t.Fatalf("audit missing error or correlation IDs: %+v", entry)
+			}
+			if got := entry.Classify(); got.Kind != tools.AuditKindContinuation || got.Disposition != tools.AuditDispositionDenied || got.OutcomeSource != tc.wantSource || got.ToolCallID != "call_deny" || got.InvocationID != entry.InvocationID {
+				t.Fatalf("Classify() = %+v", got)
+			}
+		})
 	}
 }
 

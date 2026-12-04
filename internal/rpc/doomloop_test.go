@@ -3,9 +3,13 @@ package rpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"minimalharness/internal/agent"
+	"minimalharness/internal/tools"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +177,20 @@ func TestContinuationRequestDeny(t *testing.T) {
 	if !strings.Contains(errStr, "repeated tool call denied") {
 		t.Fatalf("settled error = %q, want it to mention the denial", errStr)
 	}
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := decodeSingleRPCAuditEntry(t, auditBytes)
+	if entry.Kind != tools.AuditKindContinuation || entry.Decision != tools.AuditDispositionDenied || entry.Disposition != tools.AuditDispositionDenied || entry.OutcomeSource != tools.AuditSourceUser || entry.Approver != tools.AuditSourceUser {
+		t.Fatalf("unexpected continuation explicit denial audit entry: %+v", entry)
+	}
+	if entry.Error != "repeated tool call denied" || entry.ToolCallID == "" || entry.InvocationID == "" {
+		t.Fatalf("audit missing error or correlation IDs: %+v", entry)
+	}
+	if got := entry.Classify(); got.Kind != tools.AuditKindContinuation || got.Disposition != tools.AuditDispositionDenied || got.OutcomeSource != tools.AuditSourceUser {
+		t.Fatalf("Classify() = %+v", got)
+	}
 	d.quit(t)
 }
 
@@ -261,12 +279,144 @@ func TestContinuationRequestTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auditText := string(auditBytes)
-	if !strings.Contains(auditText, `"approver":"timeout"`) || !strings.Contains(auditText, "continuation request "+id) {
-		t.Fatalf("audit entry missing timeout details: %s", auditText)
+	entry := decodeSingleRPCAuditEntry(t, auditBytes)
+	if entry.Kind != tools.AuditKindContinuation || entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout || entry.Approver != tools.AuditSourceTimeout {
+		t.Fatalf("unexpected continuation timeout audit classification: %+v", entry)
 	}
-	if strings.Contains(auditText, "repeated tool call denied") {
-		t.Fatalf("audit entry recorded timeout as user denial: %s", auditText)
+	if entry.Reason != "continuation prompt timed out" || !strings.Contains(entry.Error, "continuation request "+id) || entry.ToolCallID == "" || entry.InvocationID == "" {
+		t.Fatalf("audit missing timeout details or correlation IDs: %+v", entry)
+	}
+	if got := entry.Classify(); got.Kind != tools.AuditKindContinuation || got.Disposition != tools.AuditDispositionTimedOut || got.OutcomeSource != tools.AuditSourceTimeout || got.ToolCallID != entry.ToolCallID || got.InvocationID != entry.InvocationID {
+		t.Fatalf("Classify() = %+v", got)
+	}
+	if strings.Contains(string(auditBytes), "repeated tool call denied") {
+		t.Fatalf("audit entry recorded timeout as user denial: %s", auditBytes)
 	}
 	d.quit(t)
+}
+
+func TestApprovalRequestTimeoutBlocksOnlyInvocationAndAudits(t *testing.T) {
+	a, runner, root := setupTestApp(t, "suggest", []fakeStep{
+		{kind: "tool", tool: "write", args: map[string]any{"path": "timedout.txt", "content": "nope"}},
+		{kind: "text", text: "continued after approval timeout"},
+	})
+	observeRPCServer = func(s *Server) {
+		s.approvalTimeout = 30 * time.Millisecond
+	}
+	t.Cleanup(func() { observeRPCServer = nil })
+
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Write timedout.txt"})
+	d.waitFor("response", 5*time.Second)
+
+	appr := d.waitFor("approval_request", 10*time.Second)
+	id, _ := appr["id"].(string)
+	toolCallID, _ := appr["tool_call_id"].(string)
+	invocationID, _ := appr["invocation_id"].(string)
+	if id == "" || toolCallID == "" || invocationID == "" {
+		t.Fatalf("approval_request missing IDs: %+v", appr)
+	}
+
+	toolEnd := d.waitFor("tool_end", 10*time.Second)
+	if toolEnd["status"] != "error" || toolEnd["tool_call_id"] != toolCallID || toolEnd["invocation_id"] != invocationID {
+		t.Fatalf("unexpected tool_end after approval timeout: %+v", toolEnd)
+	}
+	toolErr, _ := toolEnd["error"].(string)
+	if !strings.Contains(toolErr, "approval timed out") || !strings.Contains(toolErr, id) {
+		t.Fatalf("tool_end error = %q, want approval timeout naming %s", toolErr, id)
+	}
+
+	settled := d.waitFor("agent_settled", 10*time.Second)
+	if settled["reason"] != "end_turn" {
+		t.Fatalf("settled reason = %v, want end_turn (approval timeout must block only one invocation)", settled["reason"])
+	}
+	if _, err := os.Stat(filepath.Join(root, "timedout.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("timed-out write reached disk: %v", err)
+	}
+
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := decodeSingleRPCAuditEntry(t, auditBytes)
+	if entry.Kind != tools.AuditKindApproval || entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout || entry.Approver != tools.AuditSourceTimeout {
+		t.Fatalf("unexpected approval timeout audit classification: %+v", entry)
+	}
+	if entry.Reason != "Approval request timed out before a response arrived." || !strings.Contains(entry.Error, "approval request "+id) {
+		t.Fatalf("audit missing timeout reason or error: %+v", entry)
+	}
+	if entry.ToolCallID != toolCallID || entry.InvocationID != invocationID {
+		t.Fatalf("audit IDs (%q, %q) != request IDs (%q, %q)", entry.ToolCallID, entry.InvocationID, toolCallID, invocationID)
+	}
+	if got := entry.Classify(); got.Kind != tools.AuditKindApproval || got.Disposition != tools.AuditDispositionTimedOut || got.OutcomeSource != tools.AuditSourceTimeout || got.ToolCallID != toolCallID || got.InvocationID != invocationID {
+		t.Fatalf("Classify() = %+v", got)
+	}
+	d.quit(t)
+}
+
+func TestApprovalRequestExplicitDenyAuditClassification(t *testing.T) {
+	a, runner, root := setupTestApp(t, "suggest", []fakeStep{
+		{kind: "tool", tool: "write", args: map[string]any{"path": "denied.txt", "content": "nope"}},
+		{kind: "text", text: "understood denial"},
+	})
+	d := startDriver(t, a, runner)
+	d.waitFor("ready", 5*time.Second)
+	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Write denied.txt"})
+	d.waitFor("response", 5*time.Second)
+
+	appr := d.waitFor("approval_request", 10*time.Second)
+	id, _ := appr["id"].(string)
+	toolCallID, _ := appr["tool_call_id"].(string)
+	invocationID, _ := appr["invocation_id"].(string)
+	d.send(map[string]any{"id": "a1", "type": "approval_response", "approval_id": id, "approved": false})
+	resp := d.waitFor("response", 5*time.Second)
+	if resp["type"] != "response" {
+		t.Fatalf("approval_response reply = %v", resp)
+	}
+
+	settled := d.waitFor("agent_settled", 10*time.Second)
+	if settled["reason"] != "end_turn" {
+		t.Fatalf("settled reason = %v, want end_turn", settled["reason"])
+	}
+	if _, err := os.Stat(filepath.Join(root, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("denied write reached disk: %v", err)
+	}
+
+	auditBytes, err := os.ReadFile(a.Store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := decodeSingleRPCAuditEntry(t, auditBytes)
+	if entry.Kind != tools.AuditKindApproval || entry.Decision != tools.AuditDispositionDenied || entry.Disposition != tools.AuditDispositionDenied || entry.OutcomeSource != tools.AuditSourceUser || entry.Approver != tools.AuditSourceUser {
+		t.Fatalf("unexpected explicit denial audit classification: %+v", entry)
+	}
+	if entry.Error != "" || entry.ToolCallID != toolCallID || entry.InvocationID != invocationID {
+		t.Fatalf("audit error or IDs mismatch: %+v", entry)
+	}
+	if got := entry.Classify(); got.Kind != tools.AuditKindApproval || got.Disposition != tools.AuditDispositionDenied || got.OutcomeSource != tools.AuditSourceUser || got.ToolCallID != toolCallID || got.InvocationID != invocationID {
+		t.Fatalf("Classify() = %+v", got)
+	}
+	d.quit(t)
+}
+
+func decodeSingleRPCAuditEntry(t *testing.T, data []byte) tools.AuditEntry {
+	t.Helper()
+	var matched []tools.AuditEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry tools.AuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode audit line %q: %v", line, err)
+		}
+		if entry.Kind == tools.AuditKindApproval || entry.Kind == tools.AuditKindContinuation || entry.Kind == tools.AuditKindDenied {
+			matched = append(matched, entry)
+		}
+	}
+	if len(matched) != 1 {
+		t.Fatalf("got %d decision audit entries (%+v), want 1; raw=%s", len(matched), matched, data)
+	}
+	return matched[0]
 }

@@ -223,7 +223,9 @@ func setupTestApp(t *testing.T, mode string, steps []fakeStep, writePlugins ...f
 	t.Helper()
 	srv := httptest.NewServer(fakeHandler(t, steps))
 	t.Cleanup(srv.Close)
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "t.txt"), []byte("theta\n"), 0o644); err != nil {
 		t.Fatal(err)

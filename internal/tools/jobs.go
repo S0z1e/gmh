@@ -1132,7 +1132,7 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		}
 	}()
 	if reason := DeniedCommand(a.Command); reason != "" {
-		e.audit(ctx, AuditEntry{Kind: "denied", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: -1, Error: reason})
+		e.audit(ctx, AuditEntry{Kind: AuditKindDenied, Tool: "bash", Args: truncate(a.Command, 500), Disposition: AuditDispositionDenied, OutcomeSource: AuditSourceDenylist, ExitCode: -1, Error: reason})
 		return nil, &PolicyError{Reason: reason}
 	}
 	dir, err := e.bashDir(a)

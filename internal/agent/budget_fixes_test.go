@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
+	"minimalharness/internal/tools"
 	"minimalharness/internal/turnbudget"
 )
 
@@ -226,7 +228,16 @@ func TestBudgetAnthropicCostBudgetWithCacheWriteRates(t *testing.T) {
 }
 
 func TestApprovalTimeoutDeniesSingleCallWithoutKillingTurn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	c := budgetConfig(t, nil)
+	store, err := session.Open("approval-timeout-audit", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	c.Session = store
 	c.Mode = "suggest"
 	c.Ask = func(req ApprovalRequest) (bool, error) {
 		return false, fmt.Errorf("%w: timed out waiting for user", ErrApprovalTimedOut)
@@ -235,6 +246,36 @@ func TestApprovalTimeoutDeniesSingleCallWithoutKillingTurn(t *testing.T) {
 	events, bodies, err := runVerification(t, c, budgetSSE("", calls, newInt(5), true), budgetSSE("continued after timeout", nil, newInt(5), true))
 	if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 2 || countKind(events, EventDone) != 1 {
 		t.Fatalf("approval timeout killed turn: reason=%s bodies=%d err=%v", c.LastTerminalReason, len(bodies), err)
+	}
+	auditBytes, err := os.ReadFile(store.AuditPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []tools.AuditEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(auditBytes)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry tools.AuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("decode audit line %q: %v", line, err)
+		}
+		if entry.Kind == tools.AuditKindApproval {
+			entries = append(entries, entry)
+		}
+	}
+	if len(entries) != 1 {
+		t.Fatalf("got %d approval audit entries (%+v), want 1", len(entries), entries)
+	}
+	entry := entries[0]
+	if entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout || entry.Approver != tools.AuditSourceTimeout {
+		t.Fatalf("unexpected approval timeout audit classification: %+v", entry)
+	}
+	if entry.Reason != "Approval request timed out before a response arrived." || !strings.Contains(entry.Error, "approval timed out: timed out waiting for user") {
+		t.Fatalf("audit missing timeout reason or error: %+v", entry)
+	}
+	if entry.ToolCallID != "a" || entry.InvocationID == "" {
+		t.Fatalf("audit missing correlation IDs: %+v", entry)
 	}
 }
 

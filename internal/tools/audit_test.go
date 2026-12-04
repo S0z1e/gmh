@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 )
 
@@ -24,13 +25,13 @@ func TestBashAudit(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("got %d audit entries, want 3", len(entries))
 	}
-	if entries[0].Kind != "bash" || entries[0].ExitCode != 0 {
+	if entries[0].Kind != AuditKindBash || entries[0].ExitCode != 0 {
 		t.Fatalf("success entry = %+v", entries[0])
 	}
-	if entries[1].Kind != "bash" || entries[1].ExitCode != 3 {
+	if entries[1].Kind != AuditKindBash || entries[1].ExitCode != 3 {
 		t.Fatalf("failure entry = %+v", entries[1])
 	}
-	if entries[2].Kind != "denied" || entries[2].ExitCode != -1 || entries[2].Error == "" {
+	if entries[2].Kind != AuditKindDenied || entries[2].Disposition != AuditDispositionDenied || entries[2].OutcomeSource != AuditSourceDenylist || entries[2].ExitCode != -1 || entries[2].Error == "" {
 		t.Fatalf("denial entry = %+v", entries[2])
 	}
 	if entries[2].Args != "rm -rf /" {
@@ -48,5 +49,72 @@ func TestBashTimeoutAudit(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].ExitCode != -1 {
 		t.Fatalf("timeout entry = %+v", entries)
+	}
+}
+
+func TestAuditEntryClassifyCompatibility(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want AuditClassification
+	}{
+		{
+			name: "current approval timeout",
+			raw:  `{"kind":"approval","tool":"write","decision":"timed_out","disposition":"timed_out","outcome_source":"timeout","approver":"timeout","reason":"Approval request timed out before a response arrived.","exit_code":-1,"error":"approval timed out: approval request appr-1 after 30ms","tool_call_id":"call_1","invocation_id":"inv_1"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionTimedOut, OutcomeSource: AuditSourceTimeout, ToolCallID: "call_1", InvocationID: "inv_1"},
+		},
+		{
+			name: "current continuation timeout",
+			raw:  `{"kind":"continuation","tool":"read","decision":"timed_out","disposition":"timed_out","outcome_source":"timeout","approver":"timeout","reason":"continuation prompt timed out","exit_code":-1,"error":"approval timed out: continuation request cont-1 after 30ms","tool_call_id":"call_2","invocation_id":"inv_2"}`,
+			want: AuditClassification{Kind: AuditKindContinuation, Disposition: AuditDispositionTimedOut, OutcomeSource: AuditSourceTimeout, ToolCallID: "call_2", InvocationID: "inv_2"},
+		},
+		{
+			name: "current explicit user denial",
+			raw:  `{"kind":"approval","tool":"write","decision":"denied","disposition":"denied","outcome_source":"user","approver":"user","exit_code":-1,"tool_call_id":"call_3","invocation_id":"inv_3"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionDenied, OutcomeSource: AuditSourceUser, ToolCallID: "call_3", InvocationID: "inv_3"},
+		},
+		{
+			name: "legacy approval timeout",
+			raw:  `{"kind":"approval","tool":"write","decision":"denied","approver":"timeout","reason":"Approval request timed out before a response arrived.","exit_code":-1,"tool_call_id":"call_4","invocation_id":"inv_4"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionTimedOut, OutcomeSource: AuditSourceTimeout, ToolCallID: "call_4", InvocationID: "inv_4"},
+		},
+		{
+			name: "legacy continuation timeout",
+			raw:  `{"kind":"denied","tool":"read","decision":"denied","approver":"timeout","reason":"continuation prompt timed out","exit_code":-1,"error":"approval timed out: continuation request cont-9 after 300s","tool_call_id":"call_5","invocation_id":"inv_5"}`,
+			want: AuditClassification{Kind: AuditKindContinuation, Disposition: AuditDispositionTimedOut, OutcomeSource: AuditSourceTimeout, ToolCallID: "call_5", InvocationID: "inv_5"},
+		},
+		{
+			name: "legacy approval user denial",
+			raw:  `{"kind":"approval","tool":"write","decision":"denied","approver":"user","exit_code":-1,"tool_call_id":"call_6","invocation_id":"inv_6"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionDenied, OutcomeSource: AuditSourceUser, ToolCallID: "call_6", InvocationID: "inv_6"},
+		},
+		{
+			name: "legacy approval user approval",
+			raw:  `{"kind":"approval","tool":"write","decision":"approved","approver":"user","exit_code":-1,"tool_call_id":"call_7","invocation_id":"inv_7"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionApproved, OutcomeSource: AuditSourceUser, ToolCallID: "call_7", InvocationID: "inv_7"},
+		},
+		{
+			name: "legacy approval errored",
+			raw:  `{"kind":"approval","tool":"write","exit_code":-1,"error":"approval cancelled: rpc client detached","tool_call_id":"call_8","invocation_id":"inv_8"}`,
+			want: AuditClassification{Kind: AuditKindApproval, Disposition: AuditDispositionErrored, OutcomeSource: "", ToolCallID: "call_8", InvocationID: "inv_8"},
+		},
+		{
+			name: "legacy policy denial without approver",
+			raw:  `{"kind":"denied","tool":"read","decision":"denied","exit_code":-1,"error":"repeated tool call denied","tool_call_id":"call_9","invocation_id":"inv_9"}`,
+			want: AuditClassification{Kind: AuditKindDenied, Disposition: AuditDispositionDenied, OutcomeSource: "", ToolCallID: "call_9", InvocationID: "inv_9"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var entry AuditEntry
+			if err := json.Unmarshal([]byte(tc.raw), &entry); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			got := entry.Classify()
+			if got != tc.want {
+				t.Fatalf("Classify() = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
