@@ -2192,15 +2192,16 @@ func (r *Runner) doCompact(ctx context.Context) {
 	if err != nil {
 		r.LastErr = err
 		r.Print("[compact] failed: %v (history unchanged)", err)
-		if note := r.unenforcedCostNote(); note != "" {
-			r.Print("[compact] %s", note)
-		}
-		return
+	} else {
+		r.App.Cfg.LastPromptTokens = 0
 	}
 	if note := r.unenforcedCostNote(); note != "" {
-		r.Print("[compact] %s", note)
+		if budget := r.App.Cfg.LastTurnBudget; budget != nil {
+			r.Print("[compact] %s. Token limits (0 disables a limit): turn %d, session %d", note, budget.Limits.Tokens, budget.Limits.SessionTokens)
+		} else {
+			r.Print("[compact] %s", note)
+		}
 	}
-	r.App.Cfg.LastPromptTokens = 0
 }
 
 // configureCompaction keeps persistence in the agent and rendering in the app.

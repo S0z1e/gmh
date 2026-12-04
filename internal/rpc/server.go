@@ -2772,8 +2772,13 @@ func (s *Server) doControl(req Request) {
 	case "compact":
 		s.runner.Handle(ctx, "/compact")
 		s.refreshState()
-		if s.runner.LastErr != nil {
-			s.respond(req, nil, s.runner.LastErr)
+		if err := s.runner.LastErr; err != nil {
+			var unavailable *turnbudget.Unavailable
+			if errors.As(err, &unavailable) {
+				s.writeJSON(Response{ID: req.ID, Type: "error", Error: err.Error(), Data: map[string]any{"reason": agent.TerminalBudgetUnavailable}})
+				return
+			}
+			s.respond(req, nil, err)
 			return
 		}
 		s.respond(req, map[string]any{"ok": true}, nil)
