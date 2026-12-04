@@ -815,7 +815,14 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if job != nil {
 		cmd.Env = append(cmd.Env, jobTokenEnvVar+"="+job.JobToken)
 		if recordExit {
-			recorder = prepareBashExitRecorder(cmd, job)
+			var err error
+			recorder, err = prepareBashExitRecorder(cmd, job)
+			if err != nil {
+				cleanupScript()
+				cancel()
+				output.Close()
+				return nil, fmt.Errorf("prepare Linux job exit recorder: %w", err)
+			}
 		}
 	}
 	// Own process group, killed as a whole on timeout/abort (see
@@ -1601,6 +1608,18 @@ func (j *Job) prepareAdoptedDowntimeTimeoutSummary(pid, pgid int, deadline time.
 	return summary, preview
 }
 
+func (j *Job) stopPendingAdoptedGroup(proof *processGroupProof) error {
+	j.persist()
+	_, known, err := j.recordedBashExit()
+	if err != nil {
+		return fmt.Errorf("read Linux job exit record: %w", err)
+	}
+	proof.ExitRecorded = known
+	err = j.runStopGroupAfterExit(proof)
+	j.mergeLearnedGroupMembers(*proof)
+	return err
+}
+
 func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 	j.proofFDMu.Lock()
 	j.mu.Lock()
@@ -1647,27 +1666,13 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 		j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, err), summary, preview)
 		return err
 	}
+	var groupErr error
 	if errors.Is(err, os.ErrProcessDone) {
 		j.mu.Lock()
 		proof = j.preparePendingPostExitCleanupLocked()
 		j.mu.Unlock()
-		j.persist()
-		gerr := j.runStopGroupAfterExit(&proof)
-		j.mergeLearnedGroupMembers(proof)
+		groupErr = j.stopPendingAdoptedGroup(&proof)
 		j.proofFDMu.Unlock()
-		if errors.Is(gerr, ErrProcessIdentityMismatch) {
-			if _, known := j.recordedBashExit(); known {
-				j.recordStopError(gerr)
-				return gerr
-			}
-			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
-			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
-			return gerr
-		}
-		if gerr != nil && !errors.Is(gerr, os.ErrProcessDone) {
-			j.recordStopError(gerr)
-			return gerr
-		}
 	} else if err != nil {
 		if isProcessAccessError(err) && hasIndependentGroupProof(proof) {
 			// Leader PID denied access (for instance, a protected process reused
@@ -1702,33 +1707,32 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 			j.proofFDMu.Unlock()
 			return nil
 		}
-		j.persist()
-		gerr := j.runStopGroupAfterExit(&proof)
-		j.mergeLearnedGroupMembers(proof)
+		groupErr = j.stopPendingAdoptedGroup(&proof)
 		j.proofFDMu.Unlock()
-		if errors.Is(gerr, ErrProcessIdentityMismatch) {
-			if _, known := j.recordedBashExit(); known {
-				j.recordStopError(gerr)
-				return gerr
-			}
-			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
-			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
-			return gerr
-		}
-		if gerr != nil && !errors.Is(gerr, os.ErrProcessDone) {
-			j.recordStopError(gerr)
-			return gerr
-		}
 	} else {
 		j.proofFDMu.Unlock()
 	}
+	if errors.Is(groupErr, ErrProcessIdentityMismatch) && !proof.ExitRecorded {
+		summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
+		j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, groupErr), summary, preview)
+		return groupErr
+	}
+	if groupErr != nil && !errors.Is(groupErr, os.ErrProcessDone) {
+		j.recordStopError(groupErr)
+		return groupErr
+	}
 	if mustFinalize {
+		code, known, readErr := j.recordedBashExit()
+		if readErr != nil {
+			j.recordStopError(readErr)
+			return readErr
+		}
 		note := pipeCaptureEndedNote(outFile)
 		summary, preview := formatAdoptedSummaryPreview(outFile, cwd, fmt.Sprintf("(adopted background job stopped; %s)", note), note)
 		resErr := cause
 		var exitCode int
 		var exitUnknown bool
-		if code, known := j.recordedBashExit(); known {
+		if known {
 			exitCode = code
 			resErr = recordedBashExitError(code)
 		} else if isTimeout {

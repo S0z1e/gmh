@@ -228,13 +228,23 @@ func TestStopAdoptedProcessGroupAfterExitEMFILEBoundsAndPartialCleanupLinux(t *t
 	root := t.TempDir()
 	c1File := filepath.Join(root, "c1.pid")
 	c2File := filepath.Join(root, "c2.pid")
-	releaseFile := filepath.Join(root, "release")
 	jobTok := "test-emfile-job-token"
 	cmd := exec.CommandContext(t.Context(), "bash", "-c",
-		fmt.Sprintf("sleep 30 & echo $! > %q; while [ ! -f %q ]; do sleep 0.02; done; sleep 30 & echo $! > %q", c1File, releaseFile, c2File),
+		fmt.Sprintf("sleep 30 & echo $! > %q; read _; sleep 30 & echo $! > %q", c1File, c2File),
 	)
 	cmd.Env = append(os.Environ(), jobTokenEnvVar+"="+jobTok)
 	configureProcess(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if cmd.ProcessState == nil && cmd.Process != nil {
+			_ = killProcessTree(cmd)
+			_ = cmd.Wait()
+		}
+	})
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +289,7 @@ func TestStopAdoptedProcessGroupAfterExitEMFILEBoundsAndPartialCleanupLinux(t *t
 	}
 
 	// Fork uncaptured c2 and let leader exit.
-	if err := os.WriteFile(releaseFile, []byte("go\n"), 0644); err != nil {
+	if _, err := stdin.Write([]byte("go\n")); err != nil {
 		t.Fatal(err)
 	}
 	_ = cmd.Wait()
@@ -326,9 +336,27 @@ func TestStopAdoptedProcessGroupAfterExitEMFILEBoundsAndPartialCleanupLinux(t *t
 
 	// With exactly 1 FD free: PidfdOpen on c2 consumes the last FD and /proc
 	// revalidation hits EMFILE. Cleanup MUST preserve EMFILE rather than returning nil.
+	// Pin the revalidation failure so unrelated runtime FD closes cannot alter it.
+	openPIDFD, inspectMeta := pidfdOpenFn, inspectLinuxProcMetaFn
+	t.Cleanup(func() { pidfdOpenFn, inspectLinuxProcMetaFn = openPIDFD, inspectMeta })
+	var openedChild bool
+	pidfdOpenFn = func(pid, flags int) (int, error) {
+		fd, err := openPIDFD(pid, flags)
+		if pid == c2PID && err == nil {
+			openedChild = true
+		}
+		return fd, err
+	}
+	inspectLinuxProcMetaFn = func(pid int) (linuxProcMeta, error) {
+		if pid == c2PID && openedChild {
+			return linuxProcMeta{}, unix.EMFILE
+		}
+		return inspectMeta(pid)
+	}
 	cleanupOne := exhaustFDsLeaving(t, 1)
 	errOne := stopAdoptedProcessGroupAfterExit(proof)
 	cleanupOne()
+	pidfdOpenFn, inspectLinuxProcMetaFn = openPIDFD, inspectMeta
 	if !isFDLimitErr(errOne) {
 		t.Fatalf("1-FD partial cleanup err = %v, want EMFILE/ENFILE", errOne)
 	}

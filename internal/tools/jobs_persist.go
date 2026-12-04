@@ -966,11 +966,36 @@ func recordedBashExitError(code int) error {
 	return fmt.Errorf("exit status %d", code)
 }
 
-func (j *Job) recordedBashExit() (int, bool) {
+func (j *Job) recordedBashExit() (int, bool, error) {
 	return readBashExitCode(j.jobsDir, PersistedJob{
 		ID: j.ID, Started: j.Started, JobToken: j.JobToken, ExitRecordKey: j.exitRecordKey,
 		PID: j.PID, PGID: j.PGID, ProcessStarted: j.ProcessStarted,
 	})
+}
+
+func (j *Job) waitRecordedBashExit(ctx context.Context, closed <-chan struct{}) (int, bool, error) {
+	code, known, err := j.recordedBashExit()
+	if err == nil {
+		return code, known, nil
+	}
+	j.recordStopError(fmt.Errorf("read Linux job exit record: %w", err))
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return -1, false, err
+		case <-closed:
+			return -1, false, err
+		case <-j.Done():
+			return -1, false, err
+		case <-ticker.C:
+			code, known, err = j.recordedBashExit()
+			if err == nil {
+				return code, known, nil
+			}
+		}
+	}
 }
 
 func (e *Executor) finishRecoveredJobExit(sessionID, jobsDir string, rec PersistedJob, delivered, adoptedNotice bool, note string, code int, known, timedOut bool) *Job {
@@ -1136,8 +1161,13 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 							return e.stopAdoptedGroupAfterExit(*p)
 						}
 					}
-					_, exitRecorded := readBashExitCode(jobsDir, rec)
-					if gerr := stopGroupAfterExitTrackFn(&groupProof); errors.Is(gerr, ErrProcessIdentityMismatch) && !exitRecorded {
+					code, exitRecorded, readErr := readBashExitCode(jobsDir, rec)
+					groupProof.ExitRecorded = exitRecorded
+					gerr := readErr
+					if gerr == nil {
+						gerr = stopGroupAfterExitTrackFn(&groupProof)
+					}
+					if errors.Is(gerr, ErrProcessIdentityMismatch) && !exitRecorded {
 						closeVerifiedGroupProof(&proof)
 						reason := fmt.Sprintf("refused to attach to PID %d: %v", id.PID, gerr)
 						return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
@@ -1148,7 +1178,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 						break
 					}
 					closeVerifiedGroupProof(&proof)
-					if code, known := readBashExitCode(jobsDir, rec); known {
+					if exitRecorded {
 						note := fmt.Sprintf("process PID %d exited before deadline cleanup; %s", id.PID, pipeCaptureEndedNote(rec.OutputFile))
 						return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, true, false), nil
 					}
@@ -1198,9 +1228,23 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 			return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 		}
 
-		code, exitKnown := readBashExitCode(jobsDir, rec)
+		code, exitKnown, readErr := readBashExitCode(jobsDir, rec)
+		if readErr != nil {
+			proof := groupProofFromPersisted(rec, id, rec.OutputFile)
+			if proof.ExitObservedAt.IsZero() {
+				proof.ExitObservedAt = time.Now()
+			}
+			note := fmt.Sprintf("waiting to read the exit record for PID %d after restart: %v", id.PID, readErr)
+			job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, doneDelivered, adoptionNoticed, note, JobResult{})
+			job.sessionID = sessionID
+			job.groupProof = proof
+			job.cleanupPending = true
+			job.WaitError = readErr.Error()
+			return e.attachAdoptedStopControls(sessionID, job, jobsDir)
+		}
 		if (!info.Alive || info.Zombie || !id.Matches(info)) && id.Valid() && rec.GroupProof != nil && !rec.GroupProof.VerifiedAt.IsZero() {
 			proof := groupProofFromPersisted(rec, id, rec.OutputFile)
+			proof.ExitRecorded = exitKnown
 			liveMember := rec.GroupProof.CleanupPending
 			var scanErr error
 			if !liveMember {
@@ -1802,8 +1846,12 @@ func (e *Executor) monitorAdoptedJob(m adoptionMonitor, audit func(AuditEntry)) 
 	}
 
 	var recordedExit bool
-	if errors.Is(err, errAdoptedProcessExited) || isTimedOut {
-		if code, ok := job.recordedBashExit(); ok {
+	if errors.Is(err, errAdoptedProcessExited) || errors.Is(err, ErrExecutorClosed) || isTimedOut {
+		code, ok, readErr := job.waitRecordedBashExit(ctx, m.closeCh)
+		if readErr != nil {
+			return
+		}
+		if ok {
 			exitCode, exitKnown, recordedExit = code, true, true
 			err = recordedBashExitError(code)
 		}
@@ -1860,6 +1908,7 @@ func (j *Job) cleanupAdoptedGroupAfterExit(recordedExit bool) bool {
 		return false
 	}
 	proof := j.preparePendingPostExitCleanupLocked()
+	proof.ExitRecorded = recordedExit
 	outFile, cwd := j.OutputFile, j.Cwd
 	j.mu.Unlock()
 

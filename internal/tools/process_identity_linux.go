@@ -1044,13 +1044,13 @@ func stopAdoptedProcessGroupAfterExitTrack(proof *processGroupProof) error {
 		return leaderErr
 	}
 	if leaderErr == nil && info.Alive && !id.Matches(info) {
-		// A reused leader cannot authorize a group signal. Previously verified
-		// descendants can still be addressed by their own pinned identities.
-		signalled, fdLimited, err := signalVerifiedKnownMembersLinux(*proof, id)
-		if fdLimited {
-			return stopKnownMembersFDFree(*proof, err)
-		}
-		if signalled || err != nil {
+		if proof.ExitRecorded {
+			// The signed completion establishes that the leader is gone. Check
+			// independently verified descendants without signalling the reused PID.
+			_, fdLimited, err := signalVerifiedKnownMembersLinux(*proof, id)
+			if fdLimited {
+				return stopKnownMembersFDFree(*proof, err)
+			}
 			return waitForKnownMembersExit(id, err, func() (bool, error) {
 				return hasVerifiedLiveKnownMemberLinux(*proof)
 			})

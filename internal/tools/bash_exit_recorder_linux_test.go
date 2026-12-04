@@ -90,8 +90,8 @@ func TestReadBashExitCodeRejectsUntrustedEvidence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got, known := readBashExitCode(dir, record); known != (kind == "valid") || (known && got != code) {
-				t.Fatalf("readBashExitCode = (%d, %t) for %s", got, known, kind)
+			if got, known, err := readBashExitCode(dir, record); err != nil || known != (kind == "valid") || (known && got != code) {
+				t.Fatalf("readBashExitCode = (%d, %t, %v) for %s", got, known, err, kind)
 			}
 		})
 	}
@@ -204,6 +204,7 @@ func TestLinuxPostExitCleanupUsesKnownChildWhenLeaderIdentityChanges(t *testing.
 		Leader:       ProcessIdentityInfo{PID: cmd.Process.Pid, PGID: info.PGID, StartToken: "1"},
 		KnownMembers: map[int]string{child: info.StartToken},
 		UID:          info.UID, HasUID: info.HasUID, SID: info.SID,
+		ExitRecorded: true,
 	}
 	// The actual leader has a different token. Only the known child may be stopped.
 	if err := stopAdoptedProcessGroupAfterExitTrack(&proof); err != nil && !errors.Is(err, os.ErrProcessDone) {
@@ -212,26 +213,20 @@ func TestLinuxPostExitCleanupUsesKnownChildWhenLeaderIdentityChanges(t *testing.
 	if inspectProcess(child).Alive || !inspectProcess(cmd.Process.Pid).Alive {
 		t.Fatal("expected the verified child to be stopped and the mismatched leader to survive")
 	}
+	if err := stopAdoptedProcessGroupAfterExitTrack(&proof); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("verified empty cleanup still failed: %v", err)
+	}
 }
 
-func TestLinuxRecoveryPrefersRecordedExitOverExpiredDeadline(t *testing.T) {
-	jobsDir := t.TempDir()
-	pid, pgid, start := spawnLiveSleepGroup(t, "exec sleep 30")
+func writeSignedExit(t *testing.T, jobsDir string, job *PersistedJob, code int) {
+	t.Helper()
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := PersistedJob{
-		ID: "bg-1", Started: time.Now().Add(-time.Minute), Deadline: time.Now().Add(-time.Second),
-		Status: JobRunning, PID: pid, PGID: pgid, ProcessStarted: start,
-		JobToken: "deadline-test", ExitRecordKey: publicKey,
-	}
-	if err := savePersistedJob(jobsDir, job); err != nil {
-		t.Fatal(err)
-	}
-	code := 3
+	job.ExitRecordKey = publicKey
 	payload, err := json.Marshal(bashExitRecord{
-		Identity: ProcessIdentityInfo{PID: pid, PGID: pgid, StartToken: start},
+		Identity: ProcessIdentityInfo{PID: job.PID, PGID: job.PGID, StartToken: job.ProcessStarted},
 		JobToken: job.JobToken, ExitCode: &code,
 	})
 	if err != nil {
@@ -241,9 +236,23 @@ func TestLinuxRecoveryPrefersRecordedExitOverExpiredDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A live leader stands in for a recorder that has written the result
-	// and has yet to exit. Restart occurs after the job deadline.
 	if err := os.WriteFile(filepath.Join(jobsDir, bashExitRecordName(job.ID, job.Started)), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLinuxRecoveryPrefersRecordedExitOverExpiredDeadline(t *testing.T) {
+	jobsDir := t.TempDir()
+	pid, pgid, start := spawnLiveSleepGroup(t, "exec sleep 30")
+	job := PersistedJob{
+		ID: "bg-1", Started: time.Now().Add(-time.Minute), Deadline: time.Now().Add(-time.Second),
+		Status: JobRunning, PID: pid, PGID: pgid, ProcessStarted: start, JobToken: "deadline-test",
+	}
+	// A live leader stands in for a recorder that has written the result and
+	// has yet to exit. Restart occurs after the job deadline.
+	code := 3
+	writeSignedExit(t, jobsDir, &job, code)
+	if err := savePersistedJob(jobsDir, job); err != nil {
 		t.Fatal(err)
 	}
 	e := &Executor{Root: t.TempDir(), JobsDir: jobsDir}
@@ -251,5 +260,103 @@ func TestLinuxRecoveryPrefersRecordedExitOverExpiredDeadline(t *testing.T) {
 	recovered, err := e.RecoverSessionJobs("expired-deadline", nil, nil, nil)
 	if err != nil || len(recovered) != 1 || recovered[0].Status != JobDone || recovered[0].ExitCode == nil || *recovered[0].ExitCode != code {
 		t.Fatalf("recovered = %+v, err = %v, want recorded exit 3", recovered, err)
+	}
+}
+
+func TestLinuxCloseJobsPreservesPublishedExit(t *testing.T) {
+	jobsDir := t.TempDir()
+	pid, pgid, start := spawnLiveSleepGroup(t, "exec sleep 30")
+	rec := PersistedJob{
+		ID: "bg-1", Started: time.Now(), Unlimited: true,
+		Status: JobRunning, PID: pid, PGID: pgid, ProcessStarted: start, JobToken: "close-test",
+	}
+	writeSignedExit(t, jobsDir, &rec, 3)
+	if err := savePersistedJob(jobsDir, rec); err != nil {
+		t.Fatal(err)
+	}
+	e := &Executor{Root: t.TempDir(), JobsDir: jobsDir}
+	recovered, err := e.RecoverSessionJobs("close-test", nil, nil, nil)
+	if err != nil || len(recovered) != 1 || recovered[0].Status != JobRunning {
+		t.Fatalf("expected a live adopted job, got %+v, err = %v", recovered, err)
+	}
+	if err := e.CloseJobs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	records, err := loadPersistedJobs(jobsDir)
+	if err != nil || len(records) != 1 || records[0].ExitCode == nil || *records[0].ExitCode != 3 {
+		t.Fatalf("closed job lost published exit 3: %+v, err = %v", records, err)
+	}
+}
+
+func TestLinuxRecorderSetupFailureDoesNotRunBash(t *testing.T) {
+	jobsDir := t.TempDir()
+	if err := os.Chmod(jobsDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ex := &Executor{Root: root, JobsDir: jobsDir}
+	job, err := ex.BashBackground(t.Context(), BashArgs{Command: "touch ran", Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-job.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("job did not report recorder setup failure")
+	}
+	res, ok := job.Result()
+	if !ok || res.Err == nil || !strings.Contains(res.Err.Error(), "prepare Linux job exit recorder") {
+		t.Fatalf("result = %+v, ok = %t, want recorder setup error", res, ok)
+	}
+	if _, err := os.Stat(filepath.Join(root, "ran")); !os.IsNotExist(err) {
+		t.Fatalf("Bash should never have launched, marker stat = %v", err)
+	}
+}
+
+func TestLinuxCompletionReadRetriesDescriptorExhaustion(t *testing.T) {
+	jobsDir := t.TempDir()
+	rec := PersistedJob{
+		ID: "bg-1", Started: time.Now(), PID: 111, PGID: 111, ProcessStarted: "boot:1000", JobToken: "retry-test",
+	}
+	writeSignedExit(t, jobsDir, &rec, 3)
+	job := &Job{
+		ID: rec.ID, Started: rec.Started, jobsDir: jobsDir, PID: rec.PID, PGID: rec.PGID,
+		ProcessStarted: rec.ProcessStarted, JobToken: rec.JobToken, exitRecordKey: rec.ExitRecordKey,
+		done: make(chan struct{}),
+	}
+	var limit unix.Rlimit
+	if err := unix.Getrlimit(unix.RLIMIT_NOFILE, &limit); err != nil {
+		t.Fatal(err)
+	}
+	if newLimit := (unix.Rlimit{Cur: min(256, limit.Cur), Max: limit.Max}); newLimit.Cur < limit.Cur {
+		if err := unix.Setrlimit(unix.RLIMIT_NOFILE, &newLimit); err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Setrlimit(unix.RLIMIT_NOFILE, &limit)
+	}
+	release := exhaustFDsUntilEMFILE(t)
+	defer release()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		code, known, err := job.waitRecordedBashExit(ctx, nil)
+		if !known || code != 3 || err != nil {
+			err = fmt.Errorf("completion read = (%d, %t, %v), want known exit 3", code, known, err)
+		}
+		result <- err
+	}()
+	for job.Snapshot().WaitError == "" {
+		select {
+		case err := <-result:
+			t.Fatalf("completion settled before descriptor pressure was relieved: %v", err)
+		case <-ctx.Done():
+			t.Fatal("did not observe retryable completion read error")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	release()
+	if err := <-result; err != nil {
+		t.Fatal(err)
 	}
 }

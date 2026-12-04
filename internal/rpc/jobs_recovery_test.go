@@ -57,7 +57,7 @@ func TestRPCCrashRecoveryHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	deadJob, err := exec.BashBackground(context.Background(), tools.BashArgs{
-		Command:    "printf 'RPC-DEAD\\n'; sleep 0.25; exit 2",
+		Command:    "printf 'RPC-DEAD\\n'; sleep 0.25; kill -KILL \"$$\"",
 		Background: true,
 	})
 	if err != nil {

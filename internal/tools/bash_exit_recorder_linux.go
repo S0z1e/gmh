@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -61,28 +62,28 @@ func bashOutputPipeTargets(reader *os.File) []string {
 // The recorder becomes the job's session leader and remains Bash's parent
 // when the harness dies. Only it inherits the write descriptor. The existing
 // process-group cancellation and post-exit cleanup still cover the command.
-func prepareBashExitRecorder(cmd *exec.Cmd, job *Job) *bashExitRecorder {
-	if job.jobsDir == "" || cmd.Err != nil {
-		return nil
+func prepareBashExitRecorder(cmd *exec.Cmd, job *Job) (*bashExitRecorder, error) {
+	if !job.persistedOnDisk || cmd.Err != nil {
+		return nil, nil
 	}
 	if _, err := os.Stat("/proc/self/exe"); err != nil {
-		return nil
+		return nil, err
 	}
 	f, err := openBashExitRecord(job.jobsDir, job.ID, job.Started, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		_ = f.Close()
-		return nil
+		return nil, err
 	}
 	launchR, launchW, err := os.Pipe()
 	if err != nil {
 		_ = f.Close()
 		_ = readyR.Close()
 		_ = readyW.Close()
-		return nil
+		return nil, err
 	}
 	recorder := &bashExitRecorder{ready: readyR, launch: launchW, childFiles: []*os.File{f, readyW, launchR}, env: cmd.Env}
 	fd := strconv.Itoa(3 + len(cmd.ExtraFiles))
@@ -90,7 +91,7 @@ func prepareBashExitRecorder(cmd *exec.Cmd, job *Job) *bashExitRecorder {
 	cmd.Args = append([]string{cmd.Path, bashExitRecorderArg, fd, cmd.Path}, cmd.Args...)
 	cmd.Path = "/proc/self/exe"
 	cmd.Env = []string{jobTokenEnvVar + "=" + job.JobToken}
-	return recorder
+	return recorder, nil
 }
 
 func init() {
@@ -171,32 +172,41 @@ func runBashExitRecorder(args []string) int {
 	return code
 }
 
-func readBashExitCode(jobsDir string, rec PersistedJob) (int, bool) {
+func readBashExitCode(jobsDir string, rec PersistedJob) (int, bool, error) {
 	id := ProcessIdentityInfo{PID: rec.PID, PGID: rec.PGID, StartToken: rec.ProcessStarted}
 	if jobsDir == "" || rec.JobToken == "" || !id.Valid() || len(rec.ExitRecordKey) != ed25519.PublicKeySize {
-		return -1, false
+		return -1, false, nil
 	}
 	const maxExitRecordBytes = 1024
 	f, err := openBashExitRecord(jobsDir, rec.ID, rec.Started, unix.O_RDONLY|unix.O_NONBLOCK)
 	if err != nil {
-		return -1, false
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return -1, false, nil
+		}
+		return -1, false, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return -1, false
+	if err != nil {
+		return -1, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		return -1, false, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxExitRecordBytes+1))
 	var signed signedBashExitRecord
-	if err != nil || len(data) > maxExitRecordBytes || json.Unmarshal(data, &signed) != nil ||
+	if err != nil {
+		return -1, false, err
+	}
+	if len(data) > maxExitRecordBytes || json.Unmarshal(data, &signed) != nil ||
 		!ed25519.Verify(ed25519.PublicKey(rec.ExitRecordKey), signed.Record, signed.Signature) {
-		return -1, false
+		return -1, false, nil
 	}
 	var result bashExitRecord
 	if json.Unmarshal(signed.Record, &result) != nil ||
 		result.Identity != id || result.JobToken != rec.JobToken || result.ExitCode == nil ||
 		*result.ExitCode < 0 || *result.ExitCode > 255 {
-		return -1, false
+		return -1, false, nil
 	}
-	return *result.ExitCode, true
+	return *result.ExitCode, true, nil
 }

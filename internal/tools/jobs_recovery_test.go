@@ -30,6 +30,7 @@ type crashHelperMeta struct {
 	PID            int    `json:"pid"`
 	PGID           int    `json:"pgid"`
 	ProcessStarted string `json:"process_started"`
+	JobToken       string `json:"job_token"`
 }
 
 // TestCrashRecoveryHelperProcess is invoked in a subprocess to start real
@@ -100,6 +101,7 @@ func TestCrashRecoveryHelperProcess(t *testing.T) {
 		PID:            snap.Identity.PID,
 		PGID:           snap.Identity.PGID,
 		ProcessStarted: snap.Identity.StartToken,
+		JobToken:       job.JobToken,
 	}
 	enc, _ := json.Marshal(meta)
 	fmt.Println(string(enc))
@@ -138,14 +140,15 @@ func spawnCrashHelper(t *testing.T, env map[string]string) (*exec.Cmd, crashHelp
 		t.Fatalf("decode crash helper metadata: %v", err)
 	}
 	t.Cleanup(func() {
-		if meta.PID > 0 {
-			if p, err := os.FindProcess(meta.PID); err == nil {
-				_ = p.Kill()
-			}
-		}
 		if cmd.Process != nil && cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+		}
+		if id := (ProcessIdentityInfo{PID: meta.PID, PGID: meta.PGID, StartToken: meta.ProcessStarted}); id.Valid() {
+			proof := processGroupProof{Leader: id, JobToken: meta.JobToken}
+			if err := stopVerifiedProcessGroupWithProof(proof); errors.Is(err, os.ErrProcessDone) {
+				_ = stopAdoptedProcessGroupAfterExit(proof)
+			}
 		}
 	})
 	return cmd, meta
