@@ -158,6 +158,10 @@ func safeJobRecordName(id string, started time.Time) string {
 	return fmt.Sprintf("%s-%016x.json", prefix, uint64(started.UnixNano()))
 }
 
+func bashExitRecordName(id string, started time.Time) string {
+	return "." + safeJobRecordName(id, started) + ".exit"
+}
+
 func capPersistedString(s string, maxBytes int) string {
 	if maxBytes <= 0 {
 		return ""
@@ -294,6 +298,9 @@ func removePersistedJob(jobsDir, id string, started time.Time, syncIfAbsent bool
 		return err
 	}
 	defer root.Close()
+	if err := root.Remove(bashExitRecordName(id, started)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := root.Remove(safeJobRecordName(id, started)); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -474,6 +481,9 @@ func prunePersistedJobs(jobsDir string, records []PersistedJob) {
 			finishedAt = rec.Started
 		}
 		if finishedAt.After(cutoff) {
+			continue
+		}
+		if err := root.Remove(bashExitRecordName(rec.ID, rec.Started)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err := root.Remove(safeJobRecordName(rec.ID, rec.Started)); err == nil {
@@ -947,6 +957,43 @@ func (e *Executor) finishRecoveredJobUnknown(sessionID string, rec PersistedJob,
 	return job
 }
 
+func recordedBashExitError(code int) error {
+	if code == 0 {
+		return nil
+	}
+	return fmt.Errorf("exit status %d", code)
+}
+
+func (j *Job) recordedBashExit() (int, bool) {
+	return readBashExitCode(j.jobsDir, PersistedJob{
+		ID: j.ID, Started: j.Started, JobToken: j.JobToken,
+		PID: j.PID, PGID: j.PGID, ProcessStarted: j.ProcessStarted,
+	})
+}
+
+func (e *Executor) finishRecoveredJobExit(sessionID, jobsDir string, rec PersistedJob, delivered, adoptedNotice bool, note string, code int, known, timedOut bool) *Job {
+	resErr := errAdoptedProcessExited
+	if known {
+		resErr = recordedBashExitError(code)
+	} else if timedOut {
+		resErr = &timeoutError{timeout: max(0, rec.Deadline.Sub(rec.Started))}
+	}
+	job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, delivered, adoptedNotice, note, JobResult{})
+	job.sessionID = sessionID
+	summary, preview := formatAdoptedSummaryPreview(rec.OutputFile, rec.Cwd, fmt.Sprintf("(background job exited; %s)", note), note)
+	if timedOut && !known {
+		summary, preview = job.prepareAdoptedDowntimeTimeoutSummary(rec.PID, rec.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
+	}
+	job.finishAdoptedRecoveryWithAudit(JobResult{
+		Output:          summary,
+		Err:             resErr,
+		ExitCode:        code,
+		ExitCodeUnknown: !known && !timedOut,
+		Preview:         preview,
+	}, job.audit, code, resErr)
+	return job
+}
+
 func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d DeliveryStatus, jobsDir string) (*Job, *adoptionMonitor) {
 	if !validRecoveredOutputPath(rec.OutputFile, rec.OutputID, e.OutputID, e.OutputDir) {
 		rec.OutputFile = ""
@@ -1144,6 +1191,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 			return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 		}
 
+		code, exitKnown := readBashExitCode(jobsDir, rec)
 		if (!info.Alive || info.Zombie || !id.Matches(info)) && id.Valid() && rec.GroupProof != nil && !rec.GroupProof.VerifiedAt.IsZero() {
 			proof := groupProofFromPersisted(rec, id, rec.OutputFile)
 			liveMember := rec.GroupProof.CleanupPending
@@ -1172,33 +1220,17 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 				}
 				gerr := stopGroupAfterExitTrackFn(&proof)
 				if errors.Is(gerr, ErrProcessIdentityMismatch) {
+					if exitKnown {
+						note := fmt.Sprintf("refused to signal PID %d: %v; %s", id.PID, gerr, pipeCaptureEndedNote(rec.OutputFile))
+						return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, true, false), nil
+					}
 					reason := fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr)
 					return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 				}
 				if gerr == nil || errors.Is(gerr, os.ErrProcessDone) {
-					resErr := error(errAdoptedProcessExited)
-					isTimedOut := expiredDuringDowntime
-					if isTimedOut {
-						resErr = &timeoutError{timeout: max(0, rec.Deadline.Sub(rec.Started))}
-					}
 					note := fmt.Sprintf("completed pending post-exit group cleanup for PID %d (pgid %d) after harness restart; %s",
 						id.PID, id.PGID, pipeCaptureEndedNote(rec.OutputFile))
-					summary, preview := formatAdoptedSummaryPreview(rec.OutputFile, rec.Cwd, fmt.Sprintf("(adopted background job exited; %s)", note), note)
-					job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, note, JobResult{})
-					job.sessionID = sessionID
-					job.Adopted = true
-					job.expiredOnAdoption = expiredDuringDowntime
-					if isTimedOut {
-						summary, preview = job.prepareAdoptedDowntimeTimeoutSummary(id.PID, id.PGID, rec.Deadline, rec.OutputFile, rec.Cwd)
-					}
-					job.finishAdoptedRecoveryWithAudit(JobResult{
-						Output:          summary,
-						Err:             resErr,
-						ExitCode:        -1,
-						ExitCodeUnknown: !isTimedOut,
-						Preview:         preview,
-					}, job.audit, -1, resErr)
-					return job, nil
+					return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, exitKnown, expiredDuringDowntime), nil
 				}
 				var note string
 				if expiredDuringDowntime {
@@ -1217,6 +1249,10 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 				job.groupProof = cloneGroupProof(proof)
 				return e.attachAdoptedStopControls(sessionID, job, jobsDir)
 			}
+		}
+		if exitKnown {
+			note := fmt.Sprintf("process PID %d exited while the harness was down; %s", id.PID, pipeCaptureEndedNote(rec.OutputFile))
+			return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, true, false), nil
 		}
 
 		var reason string
@@ -1762,8 +1798,15 @@ func (e *Executor) monitorAdoptedJob(m adoptionMonitor, audit func(AuditEntry)) 
 		stopDeadlineFn()
 	}
 
+	var recordedExit bool
+	if errors.Is(err, errAdoptedProcessExited) || isTimedOut {
+		if code, ok := job.recordedBashExit(); ok {
+			exitCode, exitKnown, recordedExit = code, true, true
+			err = recordedBashExitError(code)
+		}
+	}
 	cleanupBackoff := 100 * time.Millisecond
-	for job.cleanupAdoptedGroupAfterExit() {
+	for job.cleanupAdoptedGroupAfterExit(recordedExit) {
 		if job.Status() != JobRunning || !isTimedOut || errors.Is(context.Cause(ctx), ErrExecutorClosed) {
 			return
 		}
@@ -1786,7 +1829,7 @@ func (e *Executor) monitorAdoptedJob(m adoptionMonitor, audit func(AuditEntry)) 
 	job.mu.Unlock()
 	var summary string
 	var preview *BashOutputPreview
-	if isTimedOut && expiredOnAdoption {
+	if isTimedOut && expiredOnAdoption && !recordedExit {
 		summary, preview = job.prepareAdoptedDowntimeTimeoutSummary(snap.Identity.PID, snap.Identity.PGID, snap.Deadline, job.OutputFile, job.Cwd)
 	} else {
 		summary, preview = formatAdoptedSummaryPreview(job.OutputFile, job.Cwd, fmt.Sprintf("(adopted background job exited; %s)", note), note)
@@ -1800,7 +1843,7 @@ func (e *Executor) monitorAdoptedJob(m adoptionMonitor, audit func(AuditEntry)) 
 	}, audit, exitCode, err)
 }
 
-func (j *Job) cleanupAdoptedGroupAfterExit() bool {
+func (j *Job) cleanupAdoptedGroupAfterExit(recordedExit bool) bool {
 	j.proofFDMu.Lock()
 	locked := true
 	defer func() {
@@ -1821,6 +1864,12 @@ func (j *Job) cleanupAdoptedGroupAfterExit() bool {
 	gerr := j.runStopGroupAfterExit(&proof)
 	j.mergeLearnedGroupMembers(proof)
 	if errors.Is(gerr, ErrProcessIdentityMismatch) {
+		if recordedExit {
+			j.mu.Lock()
+			j.RecoveryNote = fmt.Sprintf("refused to signal PID %d: %v; %s", proof.Leader.PID, gerr, pipeCaptureEndedNote(outFile))
+			j.mu.Unlock()
+			return false
+		}
 		locked = false
 		j.proofFDMu.Unlock()
 		summary, preview, _, _ := summarizeOutputFile(outFile, cwd)

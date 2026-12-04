@@ -779,7 +779,7 @@ type startedBashProcess struct {
 	info              processInfo
 }
 
-func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, extraEnv ...string) (*startedBashProcess, error) {
+func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, job *Job) (*startedBashProcess, error) {
 	var runCtx context.Context
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -807,11 +807,13 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	env := bashEnvironment(e.BashEnv)
-	if len(extraEnv) > 0 {
-		env = append(append([]string(nil), env...), extraEnv...)
+	cmd.Env = bashEnvironment(e.BashEnv)
+	if job != nil {
+		cmd.Env = append(cmd.Env, jobTokenEnvVar+"="+job.JobToken)
+		if recorder := prepareBashExitRecorder(cmd, job); recorder != nil {
+			defer recorder.Close()
+		}
 	}
-	cmd.Env = env
 	// Own process group, killed as a whole on timeout/abort (see
 	// Cancel below). Without this, only the direct bash child died
 	// and grandchildren lingered as orphans.
@@ -907,7 +909,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 // bounded drain captures buffered output without waiting indefinitely for inherited
 // handles; only background:true with a live shell retains captured output.
 func (e *Executor) runBashCmd(ctx context.Context, command string, timeout, drainTimeout time.Duration, output *bashOutputFile, dir string, preview *BashOutputPreview) (string, int, error) {
-	proc, err := e.startBashProcess(ctx, command, timeout, output, dir)
+	proc, err := e.startBashProcess(ctx, command, timeout, output, dir, nil)
 	if err != nil {
 		return "", -1, err
 	}
@@ -1206,7 +1208,7 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		job.mu.Unlock()
 		cancel()
 	}
-	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, jobTokenEnvVar+"="+jobToken)
+	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, job)
 	job.mu.Lock()
 	job.starting = false
 	if startErr == nil {
@@ -1686,7 +1688,10 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 		resErr := cause
 		var exitCode int
 		var exitUnknown bool
-		if isTimeout {
+		if code, known := j.recordedBashExit(); known {
+			exitCode = code
+			resErr = recordedBashExitError(code)
+		} else if isTimeout {
 			resErr = &timeoutError{timeout: max(0, deadline.Sub(started))}
 			exitCode = -1
 			j.mu.Lock()
@@ -1706,7 +1711,7 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 			ExitCode:        exitCode,
 			ExitCodeUnknown: exitUnknown,
 			Preview:         preview,
-		}, auditFn, -1, resErr)
+		}, auditFn, exitCode, resErr)
 		return nil
 	}
 	j.persist()
