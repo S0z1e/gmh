@@ -33,7 +33,7 @@ func main() {
 		api            = flag.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)")
 		provider       = flag.String("provider", "", "provider from the config file (default config defaultProvider)")
 		config         = flag.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)")
-		maxSteps       = flag.Int("max-steps", 0, "max agent steps (0 = unlimited)")
+		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
 		viewSessionID  = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
 		resume         = flag.String("resume", "", "resume session id")
 		steal          = flag.Bool("steal", false, "with --resume, take a busy session from a proven stalled or dead owner (asks before signalling a live process)")
@@ -93,7 +93,7 @@ func main() {
 			fatal(err)
 		}
 		if uiMode == "tui" {
-			if err := execTUI(*root, *mode, *model, *api, *provider, *config, *maxSteps, *resume, *steal, *sessionID, *ctxLimit, *deny, *bashTO, *bgThresh, *bgMaxLifetime, *sandbox, images, files, *workspaceTrust, *rebindSession); err != nil {
+			if err := execTUI(*root, *mode, *model, *api, *provider, *config, maxSteps.TUIFlagValue(), *resume, *steal, *sessionID, *ctxLimit, *deny, *bashTO, *bgThresh, *bgMaxLifetime, *sandbox, images, files, *workspaceTrust, *rebindSession); err != nil {
 				fmt.Fprintf(os.Stderr, "harness: TUI unavailable (%v); continuing in plain mode.\n", err)
 			} else {
 				return // Windows waits for the child rather than replacing this process.
@@ -126,7 +126,7 @@ func main() {
 		API:                          *api,
 		Provider:                     *provider,
 		ConfigPath:                   *config,
-		MaxSteps:                     *maxSteps,
+		MaxSteps:                     maxSteps.Param(),
 		ContextLimit:                 *ctxLimit,
 		Resume:                       *resume,
 		Steal:                        *steal,
@@ -196,7 +196,7 @@ func main() {
 	a.SetOnEvent(newCLIEventRenderer(os.Stdout, *printMode == ""))
 
 	ctx := context.Background()
-	fmt.Printf("harness v1  api=%s  model=%s  root=%s  mode=%s  session=%s\n", a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, a.Store.ID)
+	fmt.Println(startupBanner(a))
 
 	if *printMode != "" {
 		runner.Handle(ctx, *printMode)
@@ -429,7 +429,6 @@ func tuiArgs(sibling, root, mode, model, api, provider, config string, maxSteps 
 		"-api", api,
 		"-provider", provider,
 		"-config", config,
-		"-max-steps", strconv.Itoa(maxSteps),
 		"-resume", resume,
 		"-steal=" + strconv.FormatBool(steal),
 		"-session", sessionID,
@@ -439,6 +438,9 @@ func tuiArgs(sibling, root, mode, model, api, provider, config string, maxSteps 
 		"-bg-threshold", strconv.Itoa(bgThresh),
 		"-bg-max-lifetime", strconv.Itoa(bgMaxLifetime),
 		"-sandbox=" + strconv.FormatBool(sandbox),
+	}
+	if maxSteps >= 0 {
+		args = append(args, "-max-steps", strconv.Itoa(maxSteps))
 	}
 	for _, img := range images {
 		args = append(args, "-image", img)
@@ -456,6 +458,12 @@ func (s *stringList) String() string { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+func startupBanner(a *app.App) string {
+	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
+	return fmt.Sprintf("harness v1  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
+		a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
 }
 
 func fatal(err error) {

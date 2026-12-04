@@ -143,6 +143,12 @@ per file. Unknown fields are rejected, so a typo fails fast. A
 the `providers` map. The `mode` field accepts `ask-for-approval`,
 `approve-for-me`, `full-access`, and the legacy values `suggest` and
 `auto`. The `-mode` flag takes precedence. Other top-level knobs include
+`maxSteps` (per-turn agent step limit: omitting it or setting it to `null`
+in a trusted project file inherits the global `maxSteps` value, including
+global `0` for unlimited, and falls back to the default `50` when neither
+file sets it; `0` disables the cap for unlimited steps; negative values are
+rejected; `-max-steps` overrides both files, with omitted flag inheriting
+config or `50` and `-max-steps 0` opting into unlimited steps),
 `bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by

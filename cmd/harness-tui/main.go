@@ -28,7 +28,7 @@ func main() {
 		api            = flag.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)")
 		provider       = flag.String("provider", "", "provider from the config file (default config defaultProvider)")
 		config         = flag.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)")
-		maxSteps       = flag.Int("max-steps", 0, "max agent steps (0 = unlimited)")
+		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
 		resume         = flag.String("resume", "", "resume session id")
 		steal          = flag.Bool("steal", false, "with --resume, take a busy session after confirmation")
 		rebindSession  = flag.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace")
@@ -66,7 +66,7 @@ func main() {
 		API:                          *api,
 		Provider:                     *provider,
 		ConfigPath:                   *config,
-		MaxSteps:                     *maxSteps,
+		MaxSteps:                     maxSteps.Param(),
 		ContextLimit:                 *ctxLimit,
 		Resume:                       *resume,
 		Steal:                        *steal,
@@ -97,19 +97,7 @@ func main() {
 	// it stays at the top of the scrollback instead of sitting in the
 	// live region after every turn. The help line lives in the input
 	// placeholder now, not in the header.
-	info := fmt.Sprintf("▪ harness · %s · %s\nroot %s · session %s · mode %s", a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Store.ID, a.Cfg.Mode)
-	if !a.WorkspaceTrusted {
-		info += "\nWorkspace untrusted: project config and plugins disabled (--workspace-trust trust)."
-	}
-	if a.ResumedMessage != "" {
-		info += "\n" + a.ResumedMessage
-	}
-	if notice := a.OrphanedNotice(); notice != "" {
-		info += "\n" + notice
-	}
-	if a.CostCapNotice != "" {
-		info += "\nnotice: " + a.CostCapNotice
-	}
+	info := startupInfo(a)
 	lines := make(chan string, 16)
 	// Theme: HARNESS_TUI_THEME picks default, terminal (no painted
 	// background) or catppuccin-mocha; anything else is the default.
@@ -221,6 +209,25 @@ func confirmStartupSteal(id string) bool {
 	default:
 		return false
 	}
+}
+
+func startupInfo(a *app.App) string {
+	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
+	info := fmt.Sprintf("▪ harness · %s · %s\nroot %s · session %s · mode %s · max steps %s",
+		a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Store.ID, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited))
+	if !a.WorkspaceTrusted {
+		info += "\nWorkspace untrusted: project config and plugins disabled (--workspace-trust trust)."
+	}
+	if a.ResumedMessage != "" {
+		info += "\n" + a.ResumedMessage
+	}
+	if notice := a.OrphanedNotice(); notice != "" {
+		info += "\n" + notice
+	}
+	if a.CostCapNotice != "" {
+		info += "\nnotice: " + a.CostCapNotice
+	}
+	return info
 }
 
 func fatal(err error) {

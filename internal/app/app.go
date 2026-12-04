@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -36,10 +37,12 @@ type Params struct {
 	Mode           string // approval mode, separate from the active tool set
 	Model          string
 	API            string // chat, responses or anthropic
-	MaxSteps       int
-	ContextLimit   int
-	Resume         string
-	RebindSession  bool // direct startup consent, only valid with Resume
+	// MaxSteps bounds model steps per turn: 0 = unset (use config maxSteps
+	// or agent.DefaultMaxSteps), >0 = positive cap, <0 = unlimited.
+	MaxSteps      int
+	ContextLimit  int
+	Resume        string
+	RebindSession bool // direct startup consent, only valid with Resume
 	// Steal takes over a busy writer before opening Resume. It is a direct
 	// user choice (CLI --steal or an answered TUI/REPL prompt) and is refused
 	// when the owner's process identity cannot be proven.
@@ -94,6 +97,80 @@ func BackgroundMaxLifetimeSecondsFromFlag(flagVal int) int {
 		return flagVal
 	}
 	return 0
+}
+
+// MaxStepsFlag implements flag.Value for -max-steps without advertising a
+// rejected sentinel default in -h output.
+type MaxStepsFlag struct {
+	value int
+	set   bool
+}
+
+// RegisterMaxStepsFlag registers -max-steps on fs using the shared help text and
+// validation rules for omitted, zero, and negative step settings.
+func RegisterMaxStepsFlag(fs *flag.FlagSet) *MaxStepsFlag {
+	f := &MaxStepsFlag{}
+	fs.Var(f, "max-steps", "max agent steps per turn (omit to use config maxSteps or default 50; 0 = unlimited)")
+	return f
+}
+
+func (f *MaxStepsFlag) String() string {
+	if f == nil || !f.set {
+		return ""
+	}
+	return strconv.Itoa(f.value)
+}
+
+func (f *MaxStepsFlag) Set(s string) error {
+	v, err := strconv.ParseInt(s, 0, strconv.IntSize)
+	if err != nil {
+		return err
+	}
+	if v < 0 {
+		return fmt.Errorf("must be >= 0 (0 = unlimited)")
+	}
+	f.value = int(v)
+	f.set = true
+	return nil
+}
+
+// Param converts the flag state into Params.MaxSteps: 0 when omitted, -1 when 0
+// (unlimited), or the positive step limit.
+func (f *MaxStepsFlag) Param() int {
+	if f == nil || !f.set {
+		return 0
+	}
+	if f.value == 0 {
+		return -1
+	}
+	return f.value
+}
+
+// TUIFlagValue returns the explicit -max-steps integer for tuiArgs, or -1 when
+// the flag was omitted so harness-tui preserves omission.
+func (f *MaxStepsFlag) TUIFlagValue() int {
+	if f == nil || !f.set {
+		return -1
+	}
+	return f.value
+}
+
+func resolveMaxSteps(param int, cfgVal *int) int {
+	if param > 0 {
+		return param
+	}
+	if param < 0 {
+		return -1
+	}
+	if cfgVal != nil {
+		if *cfgVal == 0 {
+			return -1
+		}
+		if *cfgVal > 0 {
+			return *cfgVal
+		}
+	}
+	return agent.DefaultMaxSteps
 }
 
 func resolveSecondsSetting(flagVal int, flagZeroDisables bool, envName string, cfgVal *int, defaultVal, disableVal time.Duration) time.Duration {
@@ -498,7 +575,7 @@ func Setup(p Params) (*App, error) {
 		System:              system,
 		TraceRequests:       true,
 		Mode:                mode,
-		MaxSteps:            p.MaxSteps,
+		MaxSteps:            resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
 		Session:             store,
 		Verification:        cfg.Verification,
 		TurnBudget:          cfg.TurnBudget,
@@ -563,6 +640,22 @@ func Setup(p Params) (*App, error) {
 	a.noteDisabledCostCap()
 	setupComplete = true
 	return a, nil
+}
+
+// EffectiveMaxSteps returns the active per-turn step limit and whether a cap is active.
+func (a *App) EffectiveMaxSteps() (int, bool) {
+	if a == nil || a.Cfg == nil {
+		return agent.DefaultMaxSteps, true
+	}
+	return a.Cfg.EffectiveMaxSteps()
+}
+
+// FormatMaxSteps formats an effective step limit for startup banners ("50" or "unlimited").
+func FormatMaxSteps(limit int, limited bool) string {
+	if !limited {
+		return "unlimited"
+	}
+	return strconv.Itoa(limit)
 }
 
 // SetOnEvent registers the event sink for both agent turns and asynchronous
