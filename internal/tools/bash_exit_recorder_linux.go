@@ -30,7 +30,7 @@ type signedBashExitRecord struct {
 	Signature []byte          `json:"signature"`
 }
 
-func openBashExitRecord(jobsDir, id string, started time.Time, flags int) (*os.File, error) {
+func openBashExitRecord(jobsDir, id string, started time.Time, create bool) (*os.File, error) {
 	dirFD, err := unix.Open(jobsDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -44,11 +44,27 @@ func openBashExitRecord(jobsDir, id string, started time.Time, flags int) (*os.F
 		return nil, os.ErrPermission
 	}
 	name := bashExitRecordName(id, started)
+	flags := unix.O_PATH
+	if create {
+		flags = unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL
+	}
 	fd, err := unix.Openat(dirFD, name, flags|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
 	}
-	return os.NewFile(uintptr(fd), name), nil
+	if create {
+		return os.NewFile(uintptr(fd), name), nil
+	}
+	// Pin the inode without opening it for I/O. Special files can fail at open
+	// or block, even though their contents could never be a valid exit record.
+	defer unix.Close(fd)
+	if err := unix.Fstat(fd, &info); err != nil {
+		return nil, err
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFREG || info.Mode&0777 != 0600 {
+		return nil, os.ErrPermission
+	}
+	return os.Open("/proc/self/fd/" + strconv.Itoa(fd))
 }
 
 func bashOutputPipeTargets(reader *os.File) []string {
@@ -69,7 +85,7 @@ func prepareBashExitRecorder(cmd *exec.Cmd, job *Job) (*bashExitRecorder, error)
 	if _, err := os.Stat("/proc/self/exe"); err != nil {
 		return nil, err
 	}
-	f, err := openBashExitRecord(job.jobsDir, job.ID, job.Started, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL)
+	f, err := openBashExitRecord(job.jobsDir, job.ID, job.Started, true)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +194,7 @@ func readBashExitCode(jobsDir string, rec PersistedJob) (int, bool, error) {
 		return -1, false, nil
 	}
 	const maxExitRecordBytes = 1024
-	f, err := openBashExitRecord(jobsDir, rec.ID, rec.Started, unix.O_RDONLY|unix.O_NONBLOCK)
+	f, err := openBashExitRecord(jobsDir, rec.ID, rec.Started, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 			return -1, false, nil
@@ -186,13 +202,6 @@ func readBashExitCode(jobsDir string, rec PersistedJob) (int, bool, error) {
 		return -1, false, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return -1, false, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
-		return -1, false, nil
-	}
 	data, err := io.ReadAll(io.LimitReader(f, maxExitRecordBytes+1))
 	var signed signedBashExitRecord
 	if err != nil {

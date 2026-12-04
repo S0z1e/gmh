@@ -33,9 +33,18 @@ func TestReadBashExitCodeRejectsUntrustedEvidence(t *testing.T) {
 		Identity: ProcessIdentityInfo{PID: job.PID, PGID: job.PGID, StartToken: job.ProcessStarted},
 		JobToken: job.JobToken, ExitCode: &code,
 	}
-	for _, kind := range []string{"valid", "missing", "legacy", "wrong_job", "reused_pid", "missing_code", "out_of_range", "forged", "partial", "symlink", "fifo"} {
+	for _, kind := range []string{"valid", "missing", "legacy", "wrong_job", "reused_pid", "missing_code", "out_of_range", "forged", "partial", "symlink", "fifo", "socket"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
+			if kind == "socket" {
+				// sockaddr_un limits the pathname to 108 bytes.
+				var err error
+				dir, err = os.MkdirTemp("/tmp", "gmh-exit-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			}
 			path := filepath.Join(dir, bashExitRecordName(job.ID, job.Started))
 			record, witness := job, valid
 			switch kind {
@@ -72,6 +81,15 @@ func TestReadBashExitCodeRejectsUntrustedEvidence(t *testing.T) {
 			case "missing":
 			case "fifo":
 				if err := unix.Mkfifo(path, 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "socket":
+				fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fd)
+				if err := unix.Bind(fd, &unix.SockaddrUnix{Name: path}); err != nil {
 					t.Fatal(err)
 				}
 			case "symlink":
