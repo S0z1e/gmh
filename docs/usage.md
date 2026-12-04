@@ -368,9 +368,11 @@
   steps per turn) across CLI, TUI, and RPC. Set `maxSteps` in config
   (global or trusted project) or pass `-max-steps N` at startup to override
   it:
-  - Omitted (`maxSteps` unset in config, `-max-steps` omitted on CLI/TUI/RPC,
-    or `0` in Go `app.Params` / `agent.Config`): resolves through config and
-    defaults to `50` steps.
+  - Omitted (`maxSteps` omitted or `null` in config, `-max-steps` omitted on
+    CLI/TUI/RPC, or `0` in Go `app.Params` / `agent.Config`): a trusted project
+    file that omits `maxSteps` or sets `null` inherits the global config value
+    (including global `0` for unlimited), falling back to `50` steps when
+    neither file sets it.
   - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).

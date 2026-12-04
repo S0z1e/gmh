@@ -1,7 +1,9 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -14,17 +16,49 @@ import (
 	"minimalharness/internal/agent"
 )
 
-func TestMaxStepsFromFlag(t *testing.T) {
-	if got, err := MaxStepsFromFlag(-1, false); err != nil || got != 0 {
-		t.Fatalf("unset = (%d, %v), want (0, nil)", got, err)
+func TestMaxStepsFlag(t *testing.T) {
+	newFS := func() (*flag.FlagSet, *MaxStepsFlag, *bytes.Buffer) {
+		fs := flag.NewFlagSet("harness", flag.ContinueOnError)
+		var buf bytes.Buffer
+		fs.SetOutput(&buf)
+		f := RegisterMaxStepsFlag(fs)
+		return fs, f, &buf
 	}
-	if got, err := MaxStepsFromFlag(0, true); err != nil || got != -1 {
-		t.Fatalf("zero = (%d, %v), want (-1, nil)", got, err)
+
+	fs, f, buf := newFS()
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
 	}
-	if got, err := MaxStepsFromFlag(12, true); err != nil || got != 12 {
-		t.Fatalf("positive = (%d, %v), want (12, nil)", got, err)
+	if f.Param() != 0 || f.TUIFlagValue() != -1 {
+		t.Fatalf("unset = (%d, %d), want (0, -1)", f.Param(), f.TUIFlagValue())
 	}
-	if _, err := MaxStepsFromFlag(-1, true); err == nil || !strings.Contains(err.Error(), ">= 0") {
+	fs.PrintDefaults()
+	help := buf.String()
+	if strings.Contains(help, "-1") {
+		t.Fatalf("help output should not advertise -1: %s", help)
+	}
+	if !strings.Contains(help, "omit to use config maxSteps or default 50") {
+		t.Fatalf("help output missing policy summary: %s", help)
+	}
+
+	fs, f, _ = newFS()
+	if err := fs.Parse([]string{"-max-steps", "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Param() != -1 || f.TUIFlagValue() != 0 {
+		t.Fatalf("zero = (%d, %d), want (-1, 0)", f.Param(), f.TUIFlagValue())
+	}
+
+	fs, f, _ = newFS()
+	if err := fs.Parse([]string{"-max-steps", "12"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Param() != 12 || f.TUIFlagValue() != 12 {
+		t.Fatalf("positive = (%d, %d), want (12, 12)", f.Param(), f.TUIFlagValue())
+	}
+
+	fs, _, _ = newFS()
+	if err := fs.Parse([]string{"-max-steps", "-1"}); err == nil || !strings.Contains(err.Error(), ">= 0") {
 		t.Fatalf("negative explicit err = %v, want >= 0 error", err)
 	}
 }

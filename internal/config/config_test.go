@@ -577,6 +577,15 @@ func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
 	if pos.MaxSteps == nil || *pos.MaxSteps != 0 {
 		t.Fatalf("merging nil overwrote MaxSteps = %v, want 0", pos.MaxSteps)
 	}
+	nullPath := write(t, dir, "null.json", `{"maxSteps": null}`)
+	nullCfg, err := LoadExplicit(nullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Merge(pos, nullCfg)
+	if pos.MaxSteps == nil || *pos.MaxSteps != 0 {
+		t.Fatalf("merging null overwrote global MaxSteps = %v, want 0", pos.MaxSteps)
+	}
 
 	negPath := write(t, dir, "neg.json", `{"maxSteps": -1}`)
 	if _, err := LoadExplicit(negPath); err == nil || !strings.Contains(err.Error(), "maxSteps must be >= 0") {

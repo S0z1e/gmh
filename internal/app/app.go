@@ -6,6 +6,7 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,20 +99,60 @@ func BackgroundMaxLifetimeSecondsFromFlag(flagVal int) int {
 	return 0
 }
 
-// MaxStepsFromFlag converts the CLI -max-steps flag into Params.MaxSteps:
-// unset -> 0 (use config maxSteps or agent.DefaultMaxSteps), 0 -> -1 (unlimited),
-// >0 -> cap. Negative explicit values are rejected.
-func MaxStepsFromFlag(flagVal int, set bool) (int, error) {
-	if !set {
-		return 0, nil
+// MaxStepsFlag implements flag.Value for -max-steps without advertising a
+// rejected sentinel default in -h output.
+type MaxStepsFlag struct {
+	value int
+	set   bool
+}
+
+// RegisterMaxStepsFlag registers -max-steps on fs using the shared help text and
+// validation rules for omitted, zero, and negative step settings.
+func RegisterMaxStepsFlag(fs *flag.FlagSet) *MaxStepsFlag {
+	f := &MaxStepsFlag{}
+	fs.Var(f, "max-steps", "max agent steps per turn (omit to use config maxSteps or default 50; 0 = unlimited)")
+	return f
+}
+
+func (f *MaxStepsFlag) String() string {
+	if f == nil || !f.set {
+		return ""
 	}
-	if flagVal < 0 {
-		return 0, fmt.Errorf("-max-steps must be >= 0 (0 = unlimited)")
+	return strconv.Itoa(f.value)
+}
+
+func (f *MaxStepsFlag) Set(s string) error {
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return err
 	}
-	if flagVal == 0 {
-		return -1, nil
+	if v < 0 {
+		return fmt.Errorf("must be >= 0 (0 = unlimited)")
 	}
-	return flagVal, nil
+	f.value = v
+	f.set = true
+	return nil
+}
+
+// Param converts the flag state into Params.MaxSteps: 0 when omitted, -1 when 0
+// (unlimited), or the positive step limit.
+func (f *MaxStepsFlag) Param() int {
+	if f == nil || !f.set {
+		return 0
+	}
+	if f.value == 0 {
+		return -1
+	}
+	return f.value
+}
+
+// TUIFlagValue returns the explicit -max-steps integer for tuiArgs, or -1 when
+// the flag was omitted so harness-tui preserves omission.
+func (f *MaxStepsFlag) TUIFlagValue() int {
+	if f == nil || !f.set {
+		return -1
+	}
+	return f.value
 }
 
 func resolveMaxSteps(param int, cfgVal *int) int {

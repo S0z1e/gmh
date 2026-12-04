@@ -28,7 +28,7 @@ func main() {
 		api            = flag.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)")
 		provider       = flag.String("provider", "", "provider from the config file (default config defaultProvider)")
 		config         = flag.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)")
-		maxSteps       = flag.Int("max-steps", -1, "max agent steps per turn (-1 = config or 50 default, 0 = unlimited)")
+		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
 		resume         = flag.String("resume", "", "resume session id")
 		steal          = flag.Bool("steal", false, "with --resume, take a busy session after confirmation")
 		rebindSession  = flag.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace")
@@ -45,16 +45,6 @@ func main() {
 	flag.Var(&images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
 	flag.Var(&files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
 	flag.Parse()
-	maxStepsSet := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "max-steps" {
-			maxStepsSet = true
-		}
-	})
-	resolvedMaxSteps, err := app.MaxStepsFromFlag(*maxSteps, maxStepsSet)
-	if err != nil {
-		fatal(err)
-	}
 
 	// The TUI needs a real terminal. When stdout is piped, say so
 	// plainly instead of failing inside Bubble Tea's TTY open.
@@ -76,7 +66,7 @@ func main() {
 		API:                          *api,
 		Provider:                     *provider,
 		ConfigPath:                   *config,
-		MaxSteps:                     resolvedMaxSteps,
+		MaxSteps:                     maxSteps.Param(),
 		ContextLimit:                 *ctxLimit,
 		Resume:                       *resume,
 		Steal:                        *steal,

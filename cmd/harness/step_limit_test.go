@@ -141,7 +141,7 @@ func TestCLIStepLimitFlagsSurfacingAndPrintExecution(t *testing.T) {
 		srv, _ := startCLIFreshStepServer(t, 1)
 		root, cfgPath := writeCLITestConfig(t, srv.URL)
 		out, err := runCLIStepLimitHelper(t, []string{"-p", "nope", "-max-steps", "-1", "-root", root, "-config", cfgPath})
-		if err == nil || !strings.Contains(out, "-max-steps must be >= 0") {
+		if err == nil || !strings.Contains(out, "-max-steps") || !strings.Contains(out, ">= 0") {
 			t.Fatalf("expected negative -max-steps rejection, err=%v out=%s", err, out)
 		}
 	})
