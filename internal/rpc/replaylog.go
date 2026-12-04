@@ -24,8 +24,9 @@ type replayLog struct {
 	path       string
 	file       *os.File
 	bytes      int64
-	health     string // ok, capped, or failed
-	failWrites int    // tests: the next N appends fail before touching the file
+	health     string               // ok, capped, or failed
+	failWrites int                  // tests: the next N appends fail before touching the file
+	syncFile   func(*os.File) error // tests: model which bytes reach storage
 	// rotated is set after an atomic rename. The open handle still refers to
 	// the previous inode, so the next append must reopen the published path.
 	rotated bool
@@ -360,23 +361,24 @@ func (l *replayLog) writeLineLocked(line []byte, syncWrite bool) error {
 	if _, err := l.file.Seek(l.bytes, io.SeekStart); err != nil {
 		return err
 	}
-	if already, err := l.tailMatchesLocked(line); err != nil {
+	already, err := l.tailMatchesLocked(line)
+	if err != nil {
 		return err
-	} else if already {
-		if !syncWrite {
-			return nil
+	}
+	if !already {
+		if _, err := l.file.Write(line); err != nil {
+			return err
 		}
-		return l.file.Sync()
-	}
-	if _, err := l.file.Write(line); err != nil {
-		return err
-	}
-	l.bytes += int64(len(line))
-	if l.health == "" {
-		l.health = replayHealthOK
+		l.bytes += int64(len(line))
+		if l.health == "" {
+			l.health = replayHealthOK
+		}
 	}
 	if !syncWrite {
 		return nil
+	}
+	if l.syncFile != nil {
+		return l.syncFile(l.file)
 	}
 	return l.file.Sync()
 }

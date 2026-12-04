@@ -58,7 +58,10 @@ and does not cancel the turn.
    `next_after_sequence` while `has_more` is `true`. If a response returns the
    `"cannot fit"` error, read `data.next_after_sequence` (which equals the
    oversized event's `data.sequence`) and pass it as `after_sequence` to skip
-   that entry and continue. Replayed `approval_request`, `continuation_request`,
+   that entry and continue. When `stream_tail_may_be_missing` is true, treat
+   streamed text and thinking from unfinished turns as potentially partial.
+   Call `history` with `{"session":"<id>"}` and use the committed assistant
+   message for display when it exists. Replayed `approval_request`, `continuation_request`,
    and `question_request` events from earlier connections are historical only
    (`pending_approvals` is `[]`); if work stopped on a detached dialog, send a
    new `prompt` after resuming or stealing the session.
@@ -93,10 +96,33 @@ error whose `data` includes `sequence` and `next_after_sequence` so the
 client can advance past it. One output frame is limited to 8 MiB, and an
 input frame over 4 MiB is an error.
 
-Replay is durable for the life of the session file's directory
+Replay is persisted alongside the session transcript
 (`~/.minimal-harness/sessions/rpc-replay/<session>.jsonl`), keyed by
-`connection_id`, `session`, and `sequence`. It survives a process restart.
-The in-memory window, and the durable log when it is read back, keeps
+`connection_id`, `session`, and `sequence`.
+
+A harness process restart on the same running host can recover complete
+records already written to the file, including writes still in the OS cache.
+After a host crash or power loss, the file content durability boundary is
+the last successful sync on that log, assuming the filesystem and storage
+honor sync and the replay file and its directory entries survive. A sync
+covers the retained records written before it. Critical lifecycle events and
+replay boundary, omission, and cap markers request a sync when appended.
+Ordinary `text_delta` and `thinking_delta` appends leave syncing to a later
+write. Replay has no flush interval or delta-count or delta-byte threshold,
+so clients should allow for loss of the entire unsynced tail. Storage failure
+can also make previously synced data unreadable. Stdout reports frame delivery.
+
+Every file-backed replay page sets `stream_tail_may_be_missing: true`, even
+when the file contains all emitted deltas. The reader cannot tell which
+appends are absent after a crash. `has_more: false` means paging reached the
+end of the available snapshot. `truncated` reports known retention or
+omission gaps. Compare the last observed delta sequence for the same session
+and connection against the file-backed `latest_sequence`. If the observed
+sequence is higher, that delta is outside the available snapshot. The
+transcript can supply committed assistant text where available. Recovery of
+the original delta stream and any uncommitted text or thinking is best effort.
+
+The in-memory window and the replay window read back from the file each keep
 2,048 events or 16 MiB. The file itself stays within 64 MiB by dropping the
 oldest connections first (a `replay_rotated` marker names the connection and the
 sequence evicted through, so only that connection reports the gap). The latest
@@ -213,7 +239,9 @@ echoed in the response):
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
   returns buffered events after that sequence in order, with `connection_id`,
   `session`, `oldest_sequence`, `latest_sequence`, `output_open`, `replay_log`,
-  `skipped_sequences`, and `pending_approvals`. Omit `connection_id` to use the
+  `skipped_sequences`, and `pending_approvals`. File-backed pages also include
+  `stream_tail_may_be_missing: true`; pages from the live in-memory window
+  omit this field. Omit `connection_id` to use the
   live connection. Set `connection_id` (and `resume_session` when the process
   was restarted onto another session) to read that connection's durable log,
   including after stdout has failed and after a process restart; an unknown

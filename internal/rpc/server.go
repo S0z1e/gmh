@@ -894,18 +894,19 @@ type replayEvent struct {
 }
 
 type replayPage struct {
-	ConnectionID      string            `json:"connection_id"`
-	Session           string            `json:"session,omitempty"`
-	LatestSequence    uint64            `json:"latest_sequence"`
-	OldestSequence    uint64            `json:"oldest_sequence"`
-	NextAfterSequence uint64            `json:"next_after_sequence"`
-	Truncated         bool              `json:"truncated"`
-	HasMore           bool              `json:"has_more"`
-	OutputOpen        bool              `json:"output_open"`
-	ReplayLog         string            `json:"replay_log,omitempty"`
-	SkippedSequences  []uint64          `json:"skipped_sequences,omitempty"`
-	Events            []json.RawMessage `json:"events"`
-	PendingApprovals  []string          `json:"pending_approvals"`
+	ConnectionID           string            `json:"connection_id"`
+	Session                string            `json:"session,omitempty"`
+	LatestSequence         uint64            `json:"latest_sequence"`
+	OldestSequence         uint64            `json:"oldest_sequence"`
+	NextAfterSequence      uint64            `json:"next_after_sequence"`
+	Truncated              bool              `json:"truncated"`
+	HasMore                bool              `json:"has_more"`
+	OutputOpen             bool              `json:"output_open"`
+	ReplayLog              string            `json:"replay_log,omitempty"`
+	StreamTailMayBeMissing bool              `json:"stream_tail_may_be_missing,omitempty"`
+	SkippedSequences       []uint64          `json:"skipped_sequences,omitempty"`
+	Events                 []json.RawMessage `json:"events"`
+	PendingApprovals       []string          `json:"pending_approvals"`
 }
 
 func (s *Server) handleReplay(req Request) {
@@ -984,9 +985,10 @@ func (s *Server) handleReplay(req Request) {
 	page := replayPage{
 		ConnectionID: connectionID, Session: sessionID, LatestSequence: liveSequence,
 		NextAfterSequence: math.MaxUint64, Truncated: req.AfterSequence < evicted || capCovers(req.AfterSequence, capAt),
-		OutputOpen: outputOpen,
-		ReplayLog:  replayLog,
-		Events:     []json.RawMessage{}, PendingApprovals: pendingApprovals,
+		OutputOpen:             outputOpen,
+		ReplayLog:              replayLog,
+		StreamTailMayBeMissing: durable,
+		Events:                 []json.RawMessage{}, PendingApprovals: pendingApprovals,
 	}
 	if durable {
 		var latest uint64

@@ -197,6 +197,138 @@ func TestDurableReplaySurvivesProcessRestart(t *testing.T) {
 	}
 }
 
+func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
+	writer, writerOut := usageRegressionServer(t, false)
+	writer.connectionID = "stream"
+	sessionID := writer.app.Store.ID
+	log, err := openReplayLog(sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = log.close() })
+	writer.replayLog = log
+	writer.replayLogID = sessionID
+
+	// Model a storage device that keeps exactly the bytes covered by the
+	// last requested sync. Writes remain visible on the live host until we
+	// inject the loss below, without relying on timing or OS cache eviction.
+	var syncedBytes int64
+	var syncs int
+	log.syncFile = func(file *os.File) error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		syncedBytes = info.Size()
+		syncs++
+		return nil
+	}
+
+	type page struct {
+		ConnectionID           string  `json:"connection_id"`
+		Session                string  `json:"session"`
+		Events                 []Event `json:"events"`
+		LatestSequence         uint64  `json:"latest_sequence"`
+		NextAfterSequence      uint64  `json:"next_after_sequence"`
+		HasMore                bool    `json:"has_more"`
+		Truncated              bool    `json:"truncated"`
+		StreamTailMayBeMissing bool    `json:"stream_tail_may_be_missing"`
+	}
+	readPage := func(s *Server, out *bytes.Buffer, after uint64) page {
+		t.Helper()
+		out.Reset()
+		s.handleQuery(Request{ID: "page", Type: "replay", ConnectionID: writer.connectionID, ResumeSession: sessionID, AfterSequence: after})
+		if out.Len() > maxOutputFrameBytes {
+			t.Fatalf("replay frame is %d bytes", out.Len())
+		}
+		var resp struct {
+			Type  string `json:"type"`
+			Error string `json:"error"`
+			Data  page   `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Type != "response" {
+			t.Fatalf("replay after %d: type=%q error=%q decode=%v", after, resp.Type, resp.Error, err)
+		}
+		if resp.Data.Truncated || resp.Data.ConnectionID != writer.connectionID || resp.Data.Session != sessionID {
+			t.Fatalf("unexpected replay metadata: connection=%q session=%q truncated=%t", resp.Data.ConnectionID, resp.Data.Session, resp.Data.Truncated)
+		}
+		return resp.Data
+	}
+	checkEvents := func(p page, after uint64, types ...string) {
+		t.Helper()
+		if len(p.Events) != len(types) {
+			t.Fatalf("after %d: got %d events, want %d", after, len(p.Events), len(types))
+		}
+		for i, event := range p.Events {
+			if event.Sequence <= after || event.Type != types[i] {
+				t.Fatalf("got event %q at %d after %d, want %q", event.Type, event.Sequence, after, types[i])
+			}
+			after = event.Sequence
+		}
+		if p.NextAfterSequence < after {
+			t.Fatalf("next cursor %d is behind sequence %d", p.NextAfterSequence, after)
+		}
+	}
+
+	large := strings.Repeat("x", 3<<20)
+	writer.writeEvent(Event{Type: "turn_started"})
+	writer.writeEvent(Event{Type: "text_delta", Text: large})
+	writer.writeEvent(Event{Type: "thinking_delta", Text: large})
+	writer.writeEvent(Event{Type: "text_delta", Text: large})
+	writer.writeEvent(Event{Type: "tool_start"})
+	writer.writeEvent(Event{Type: "tool_end"})
+	syncedThrough := writer.sequence
+	writer.writeEvent(Event{Type: "text_delta", Text: "cached text"})
+
+	first := readPage(writer, writerOut, 0)
+	checkEvents(first, 0, "turn_started", "text_delta", "thinking_delta")
+	if !first.HasMore || first.StreamTailMayBeMissing {
+		t.Fatalf("first live page: more=%t tail warning=%t", first.HasMore, first.StreamTailMayBeMissing)
+	}
+	writer.writeEvent(Event{Type: "thinking_delta", Text: "cached thinking"})
+	seenThrough := writer.sequence
+	last := readPage(writer, writerOut, first.NextAfterSequence)
+	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end", "text_delta", "thinking_delta")
+	if last.HasMore || last.StreamTailMayBeMissing || last.LatestSequence != seenThrough {
+		t.Fatalf("last live page: more=%t tail warning=%t latest=%d", last.HasMore, last.StreamTailMayBeMissing, last.LatestSequence)
+	}
+	if syncs != 3 || syncedBytes == 0 || syncedBytes >= log.bytes {
+		t.Fatalf("storage model: syncs=%d synced=%d appended=%d", syncs, syncedBytes, log.bytes)
+	}
+	if err := log.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	home := os.Getenv("HOME")
+	reader, readerOut := usageRegressionServer(t, false)
+	t.Setenv("HOME", home)
+	reader.connectionID = "reconnected"
+	cached := readPage(reader, readerOut, syncedThrough)
+	checkEvents(cached, syncedThrough, "text_delta", "thinking_delta")
+	if cached.HasMore || !cached.StreamTailMayBeMissing || cached.LatestSequence != seenThrough {
+		t.Fatalf("process restart: more=%t tail warning=%t latest=%d", cached.HasMore, cached.StreamTailMayBeMissing, cached.LatestSequence)
+	}
+
+	if err := os.Truncate(log.path, syncedBytes); err != nil {
+		t.Fatal(err)
+	}
+	first = readPage(reader, readerOut, 0)
+	checkEvents(first, 0, "turn_started", "text_delta", "thinking_delta")
+	if !first.HasMore || !first.StreamTailMayBeMissing || first.LatestSequence != syncedThrough {
+		t.Fatalf("first crash recovery page: more=%t tail warning=%t latest=%d", first.HasMore, first.StreamTailMayBeMissing, first.LatestSequence)
+	}
+	last = readPage(reader, readerOut, first.NextAfterSequence)
+	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end")
+	if last.HasMore || !last.StreamTailMayBeMissing || last.NextAfterSequence != syncedThrough {
+		t.Fatalf("last crash recovery page: more=%t tail warning=%t next=%d", last.HasMore, last.StreamTailMayBeMissing, last.NextAfterSequence)
+	}
+	ahead := readPage(reader, readerOut, seenThrough)
+	checkEvents(ahead, seenThrough)
+	if ahead.HasMore || !ahead.StreamTailMayBeMissing || ahead.LatestSequence >= seenThrough || ahead.NextAfterSequence != seenThrough {
+		t.Fatalf("cursor ahead of recovered tail: more=%t tail warning=%t latest=%d next=%d", ahead.HasMore, ahead.StreamTailMayBeMissing, ahead.LatestSequence, ahead.NextAfterSequence)
+	}
+}
+
 func TestReplayAfterOutputFailureStaysReadable(t *testing.T) {
 	s, _ := usageRegressionServer(t, false)
 	s.connectionID = "conn-fail"
