@@ -201,19 +201,22 @@ func (c *Config) invalidArgs(msgs []llm.Message, tc llm.ToolCall, err error) []l
 
 // checkRepeatedCall runs the doom-loop guard for one requested
 // call. It returns the arguments to execute (possibly the user's
-// edited version) and whether the call may run. A denied call must
-// end the turn: the caller reports it with
-// TerminalRepeatedToolCallDenied.
-func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON string) (string, bool, error) {
+// edited version), whether the call may run, the outcome source when
+// not allowed, and any prompt error. A denied call must end the turn:
+// the caller reports it with TerminalRepeatedToolCallDenied.
+func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON string) (string, bool, string, error) {
 	guard := c.DoomLoop()
 	detected, det := guard.Check(toolName, argsJSON)
 	if !detected {
-		return argsJSON, true, nil
+		return argsJSON, true, "", nil
 	}
 	// Headless (no one to ask, or approvals denied without asking):
 	// deny. A headless run must never assume the user would continue.
-	if c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt || ctx.Err() != nil {
-		return argsJSON, false, ctx.Err()
+	if ctx.Err() != nil {
+		return argsJSON, false, tools.AuditSourceCancelled, ctx.Err()
+	}
+	if c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt {
+		return argsJSON, false, tools.AuditSourcePolicy, nil
 	}
 	dec, err := c.ConfirmContinuation(ContinuationRequest{
 		Context:  ctx,
@@ -221,7 +224,16 @@ func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON strin
 		Threshold: det.Threshold, InputPreview: det.InputPreview,
 	})
 	if err != nil {
-		return argsJSON, false, err
+		switch {
+		case errors.Is(err, ErrApprovalTimedOut):
+			return argsJSON, false, tools.AuditSourceTimeout, err
+		case errors.Is(err, ErrApprovalDetached):
+			return argsJSON, false, tools.AuditSourceDetached, err
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return argsJSON, false, tools.AuditSourceCancelled, err
+		default:
+			return argsJSON, false, tools.AuditSourceUser, err
+		}
 	}
 	key := det.InputKey
 	useArgs := argsJSON
@@ -232,12 +244,12 @@ func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON strin
 	switch dec.Outcome {
 	case ContinuationSession:
 		guard.AllowSession(key)
-		return useArgs, true, nil
+		return useArgs, true, "", nil
 	case ContinuationOnce:
 		guard.AllowOnce(key)
-		return useArgs, true, nil
+		return useArgs, true, "", nil
 	default:
-		return argsJSON, false, nil
+		return argsJSON, false, tools.AuditSourceUser, nil
 	}
 }
 
@@ -1391,7 +1403,19 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				recordLastError(&c.progress.lastErrors, "tool not offered: "+tc.Function.Name)
 				obs := fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name)
 				if c.Session != nil {
-					_ = c.Session.Audit(tools.AuditEntry{ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(), Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500), Decision: "denied", ExitCode: -1, Error: "tool not offered in this turn"})
+					_ = c.Session.Audit(tools.AuditEntry{
+						ToolCallID:    tc.ID,
+						InvocationID:  inv.ID,
+						TS:            time.Now(),
+						Kind:          tools.AuditKindDenied,
+						Tool:          tc.Function.Name,
+						Args:          truncate(tc.Function.Arguments, 500),
+						Decision:      tools.AuditDispositionDenied,
+						Disposition:   tools.AuditDispositionDenied,
+						OutcomeSource: tools.AuditSourcePolicy,
+						ExitCode:      -1,
+						Error:         "tool not offered in this turn",
+					})
 				}
 				startTool(argsJSON)
 				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: fmt.Errorf("tool %s not offered in this turn", tc.Function.Name)})
@@ -1416,7 +1440,19 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 					recordLastError(&c.progress.lastErrors, "plugin denied tool call")
 					obs := "Denied by plugin " + deny + ". Do not retry this tool call; explain and propose an alternative."
 					if c.Session != nil {
-						_ = c.Session.Audit(tools.AuditEntry{ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(), Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500), Decision: "denied", ExitCode: -1, Error: deny})
+						_ = c.Session.Audit(tools.AuditEntry{
+							ToolCallID:    tc.ID,
+							InvocationID:  inv.ID,
+							TS:            time.Now(),
+							Kind:          tools.AuditKindDenied,
+							Tool:          tc.Function.Name,
+							Args:          truncate(tc.Function.Arguments, 500),
+							Decision:      tools.AuditDispositionDenied,
+							Disposition:   tools.AuditDispositionDenied,
+							OutcomeSource: tools.AuditSourcePlugin,
+							ExitCode:      -1,
+							Error:         deny,
+						})
 					}
 					startTool(argsJSON)
 					c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: fmt.Errorf("denied by plugin %s", deny)})
@@ -1450,7 +1486,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			// deny), before any approval prompt — the user must
 			// not be asked twice about the same call. A denied
 			// call ends the turn with the structured reason.
-			useArgs, allowed, contErr := c.checkRepeatedCall(ctx, tc.Function.Name, argsJSON)
+			useArgs, allowed, contSource, contErr := c.checkRepeatedCall(ctx, tc.Function.Name, argsJSON)
 			if errors.Is(contErr, ErrApprovalDetached) {
 				c.rejectBudgetTools(assistant.ToolCalls[i:], contErr)
 				c.LastTerminalReason = TerminalAbort
@@ -1475,14 +1511,26 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				obs := RepeatedToolCallMessage(tc.Function.Name, threshold)
 				toolErr := ErrRepeatedToolCallDenied
 				auditEntry := tools.AuditEntry{
-					ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(),
-					Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500),
-					Decision: "denied", ExitCode: -1, Error: "repeated tool call denied",
+					ToolCallID:    tc.ID,
+					InvocationID:  inv.ID,
+					TS:            time.Now(),
+					Kind:          tools.AuditKindContinuation,
+					Tool:          tc.Function.Name,
+					Args:          truncate(tc.Function.Arguments, 500),
+					Decision:      tools.AuditDispositionDenied,
+					Disposition:   tools.AuditDispositionDenied,
+					OutcomeSource: contSource,
+					Approver:      contSource,
+					ExitCode:      -1,
+					Error:         "repeated tool call denied",
 				}
 				if timedOut {
 					obs = ContinuationTimedOutMessage(tc.Function.Name, threshold)
 					toolErr = contErr
-					auditEntry.Approver = "timeout"
+					auditEntry.Decision = tools.AuditDispositionTimedOut
+					auditEntry.Disposition = tools.AuditDispositionTimedOut
+					auditEntry.OutcomeSource = tools.AuditSourceTimeout
+					auditEntry.Approver = tools.AuditSourceTimeout
 					auditEntry.Reason = "continuation prompt timed out"
 					auditEntry.Error = contErr.Error()
 				}
@@ -1600,7 +1648,19 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				failures := decision.Failures
 				obs := RepeatedFailureDeniedMessage(tc.Function.Name, failures)
 				if c.Session != nil {
-					_ = c.Session.Audit(tools.AuditEntry{ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(), Kind: "denied", Tool: tc.Function.Name, Args: truncate(tc.Function.Arguments, 500), Decision: "denied", ExitCode: -1, Error: "repeated tool failure denied"})
+					_ = c.Session.Audit(tools.AuditEntry{
+						ToolCallID:    tc.ID,
+						InvocationID:  inv.ID,
+						TS:            time.Now(),
+						Kind:          tools.AuditKindDenied,
+						Tool:          tc.Function.Name,
+						Args:          truncate(tc.Function.Arguments, 500),
+						Decision:      tools.AuditDispositionDenied,
+						Disposition:   tools.AuditDispositionDenied,
+						OutcomeSource: tools.AuditSourceProgressGuard,
+						ExitCode:      -1,
+						Error:         "repeated tool failure denied",
+					})
 				}
 				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: ErrRepeatedToolFailureDenied})
 				msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
@@ -1615,21 +1675,44 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
 			if c.ApprovalRequired(mode, req) {
 				ok, approver, approvalNote, err := c.approve(ctx, mode, req, reviewIntent, &total)
-				// Audit every decision (approved, denied, or errored)
+				timedOut := errors.Is(err, ErrApprovalTimedOut)
+				// Audit every decision (approved, denied, timed out, or errored)
 				// to the session sidecar, for later review.
 				if c.Session != nil {
-					entry := tools.AuditEntry{ToolCallID: tc.ID, InvocationID: inv.ID, TS: time.Now(), Kind: "approval", Tool: req.ToolName, Args: truncate(req.Arguments, 500), ExitCode: -1, Approver: approver, Reason: approvalNote}
-					if err != nil {
+					entry := tools.AuditEntry{
+						ToolCallID:   tc.ID,
+						InvocationID: inv.ID,
+						TS:           time.Now(),
+						Kind:         tools.AuditKindApproval,
+						Tool:         req.ToolName,
+						Args:         truncate(req.Arguments, 500),
+						ExitCode:     -1,
+						Approver:     approver,
+						Reason:       approvalNote,
+					}
+					switch {
+					case timedOut:
+						entry.Decision = tools.AuditDispositionTimedOut
+						entry.Disposition = tools.AuditDispositionTimedOut
+						entry.OutcomeSource = tools.AuditSourceTimeout
 						entry.Error = err.Error()
-					} else if ok {
-						entry.Decision = "approved"
-					} else {
-						entry.Decision = "denied"
+					case err != nil:
+						entry.Disposition = tools.AuditDispositionErrored
+						entry.OutcomeSource = approvalErrorSource(approver, err)
+						entry.Error = err.Error()
+					case ok:
+						entry.Decision = tools.AuditDispositionApproved
+						entry.Disposition = tools.AuditDispositionApproved
+						entry.OutcomeSource = approver
+					default:
+						entry.Decision = tools.AuditDispositionDenied
+						entry.Disposition = tools.AuditDispositionDenied
+						entry.OutcomeSource = approver
 					}
 					_ = c.Session.Audit(entry)
 				}
-				if err != nil {
-					if approver == "reviewer" || c.budgetError() != nil {
+				if err != nil && !timedOut {
+					if approver == tools.AuditSourceReviewer || c.budgetError() != nil {
 						c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
 					}
 					if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
@@ -1648,7 +1731,11 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 						obs = approvalNote + " Do not retry this tool call; explain and propose an alternative."
 					}
 					recordLastError(&c.progress.lastErrors, obs)
-					c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: fmt.Errorf("tool call denied by %s", approver)})
+					toolErr := fmt.Errorf("tool call denied by %s", approver)
+					if timedOut {
+						toolErr = err
+					}
+					c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
 					msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
 					if c.Session != nil {
 						c.persist(msgs[len(msgs)-1])

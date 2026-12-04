@@ -15,8 +15,8 @@ import (
 const reviewTimeout = 45 * time.Second
 
 // ErrApprovalTimedOut signals that an interactive approval prompt timed out
-// waiting for the user. approve() turns it into a single-call denial instead
-// of terminating the entire turn.
+// waiting for the user. On ordinary approvals, the loop blocks only that
+// invocation instead of terminating the entire turn.
 var ErrApprovalTimedOut = errors.New("approval timed out")
 
 // ErrApprovalDetached signals that the RPC client disconnected while an
@@ -40,33 +40,33 @@ type approvalIntent struct {
 func (c *Config) approve(ctx context.Context, mode string, req ApprovalRequest, intent approvalIntent, total *llm.Usage) (ok bool, approver, note string, err error) {
 	ev := Event{ToolName: req.ToolName, ToolArgs: req.Arguments, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID}
 	if c.DenyInsteadOfPrompt {
-		return false, "policy", "The configured approval policy denied this tool call.", ctx.Err()
+		return false, tools.AuditSourcePolicy, "The configured approval policy denied this tool call.", ctx.Err()
 	}
 	if mode != approvalmode.ApproveForMe {
 		if c.Headless {
-			return false, "policy", "Manual approval is unavailable in print mode.", ctx.Err()
+			return false, tools.AuditSourcePolicy, "Manual approval is unavailable in print mode.", ctx.Err()
 		}
 		ev.Kind, ev.Text = EventApproval, req.Prompt()
 		c.emit(ev)
 		ok, err = c.ask(ctx, req)
 		if errors.Is(err, ErrApprovalTimedOut) {
-			return false, "timeout", "Approval request timed out before a response arrived.", nil
+			return false, tools.AuditSourceTimeout, "Approval request timed out before a response arrived.", err
 		}
 		if errors.Is(err, ErrApprovalDetached) {
 			return false, "", "", err
 		}
-		return ok, "user", "", err
+		return ok, tools.AuditSourceUser, "", err
 	}
 
 	ok, note, err = c.reviewApproval(ctx, req, intent, total)
 	if err == nil {
-		ev.Kind, ev.Text, ev.Decision = EventApprovalReview, note, "denied"
+		ev.Kind, ev.Text, ev.Decision = EventApprovalReview, note, tools.AuditDispositionDenied
 		if ok {
-			ev.Decision = "approved"
+			ev.Decision = tools.AuditDispositionApproved
 		}
 		c.emit(ev)
 	}
-	return ok, "reviewer", note, err
+	return ok, tools.AuditSourceReviewer, note, err
 }
 
 func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent approvalIntent, total *llm.Usage) (bool, string, error) {
@@ -125,6 +125,19 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 		}
 	}
 	return false, "Automatic review returned an invalid decision.", nil
+}
+
+func approvalErrorSource(approver string, err error) string {
+	switch {
+	case errors.Is(err, ErrApprovalDetached):
+		return tools.AuditSourceDetached
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return tools.AuditSourceCancelled
+	case approver != "":
+		return approver
+	default:
+		return "error"
+	}
 }
 
 func (c *Config) bindBashReview(args string) (string, *tools.BashDirectory, error) {

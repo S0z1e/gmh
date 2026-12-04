@@ -360,7 +360,14 @@ Events (stdout):
   3600s) unless `maxDurationSeconds` is also `0`. Detach, including the
   shutdown that follows a detach, reports
   `approval cancelled: rpc client detached`, not `approval timed out`. A
-  pending continuation or question uses the same detach error. Manual
+  pending continuation or question uses the same detach error. An ordinary
+  `approval_request` timeout blocks only that invocation (allowing the turn to
+  continue) and writes an audit record with `kind: "approval"`,
+  `decision: "timed_out"`, `disposition: "timed_out"`,
+  `outcome_source: "timeout"`, `approver: "timeout"`, `reason`, `error`,
+  `tool_call_id`, and `invocation_id` (distinct from explicit user denial,
+  which records `decision: "denied"`, `disposition: "denied"`,
+  `outcome_source: "user"`, `approver: "user"`). Manual
   requests can come from `ask-for-approval`/`suggest` and from the
   protected operations still gated in legacy `auto`. Deny-without-prompt
   suppresses them.
@@ -368,7 +375,7 @@ Events (stdout):
   `decision` (`approved` or `denied`), and a display `text`.
   The server emits it when automatic review finishes. The GUI sends no
   reply for this event.
-- `continuation_request` `{"id":"cont-<connection_id>-1","tool":"read","prompt":"<canonical args>","repeat_count":5,"threshold":5}` — the doom-loop guard: the same tool call (tool name + canonical arguments) was requested `threshold` (default five) consecutive times. A different file, command or error breaks the streak, and a tool result that differs from the previous one for the same call does too (the call is making progress). The agent blocks until the GUI answers with `continuation_response`, the client detaches (`abort`), or the RPC approval timeout elapses (`continuation_timed_out`).
+- `continuation_request` `{"id":"cont-<connection_id>-1","tool":"read","prompt":"<canonical args>","repeat_count":5,"threshold":5}` — the doom-loop guard: the same tool call (tool name + canonical arguments) was requested `threshold` (default five) consecutive times. A different file, command or error breaks the streak, and a tool result that differs from the previous one for the same call does too (the call is making progress). The agent blocks until the GUI answers with `continuation_response`, the client detaches (`abort`), or the RPC approval timeout elapses (`continuation_timed_out`). A continuation timeout audits `kind: "continuation"`, `decision: "timed_out"`, `disposition: "timed_out"`, `outcome_source: "timeout"`, `approver: "timeout"`, `reason`, `error`, `tool_call_id`, and `invocation_id`; an explicit user denial audits `kind: "continuation"`, `decision: "denied"`, `disposition: "denied"`, `outcome_source: "user"`, `approver: "user"`.
 - `question_request` `{"id":"quest-<connection_id>-1","questions":[{"question":"Which database?","header":"DB","options":[{"label":"Postgres","description":"..."}],"multi_select":false}]}` — the model's `ask_user` tool: up to 4 questions, 2–4 options each. The agent blocks until the GUI answers with `question_response`. The answers reach the model as a tool observation; in a headless run there is nobody to ask, so the model gets an observation telling it to proceed with its best judgement and state its assumptions. The TUI does not ask either (same headless observation).
 - `stop_blocked` `{"text":"go test failed"}` — a plugin `stop` hook vetoed the turn end (see `docs/plugins.md`). The turn continues; the GUI should show the reason as a notice, not as a failure. After 8 consecutive vetoes the turn is allowed to end anyway.
 - `step_retry` `{"text":"LLM call failed (attempt 1/4): LLM API 403 Forbidden: ...; retrying in 2s"}` — a transient LLM failure is being retried; the turn continues. The GUI should show it as a notice, not as a failure.
