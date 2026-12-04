@@ -151,7 +151,9 @@
   cap backed by a usage journal can be enforced, `/compact` fails before sending
   a request. Strict metering returns `budget_unavailable` before dispatch for
   any unpriced positive dollar cap. Budget output shows the effective token
-  limits and labels unpriced dollar caps `unenforced`.
+  limits and labels unpriced dollar caps `unenforced`. When compaction relies
+  on a token cap because pricing is unavailable, the consecutive-attempt bound
+  counts missing or malformed token reports.
   It does not apply the turn's wall-clock deadline, tool-call cap, or
   concurrent-job cap. Negative, malformed, or overflowing provider usage is
   the same kind of gap as usage that was never reported. Non-strict mode counts

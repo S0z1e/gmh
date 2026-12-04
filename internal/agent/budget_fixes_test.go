@@ -941,6 +941,71 @@ func TestManualCompactionUsagePolicy(t *testing.T) {
 	}
 }
 
+func TestManualCompactionCountsPersistedTokenGapsWhenRatesAreUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		tokensMissing bool
+	}{
+		{name: "complete tokens without prices"},
+		{name: "missing tokens and prices", tokensMissing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("USERPROFILE", t.TempDir())
+			c := budgetConfig(t, &turnbudget.Policy{MaxSessionCostUSD: capUSD(5)})
+			store, err := session.Open("compact-resumed", session.OpenOptions{Workspace: c.Exec.Root})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			for i := range turnbudget.MaxConsecutiveUnmetered {
+				id := fmt.Sprintf("ATTEMPT%d", i)
+				trace := llm.RequestTrace{ID: id, Outcome: "complete"}
+				if !tc.tokensMissing {
+					trace.Usage = &llm.Usage{PromptTokens: 10, TotalTokens: 10}
+					trace.TokensComplete = true
+				}
+				if err := store.RecordUsage(session.UsageAttempt{ID: id, Request: trace}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.Close(); err != nil {
+				t.Fatal(err)
+			}
+			resumed, err := session.Open("compact-resumed", session.OpenOptions{Workspace: c.Exec.Root, Existing: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resumed.Close()
+			c.Session = resumed
+			calls := 0
+			c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+				calls++
+				var tokens *int
+				if !tc.tokensMissing {
+					tokens = newInt(1)
+				}
+				return budgetResponse(budgetSSE("summary", nil, tokens, true)), nil
+			})
+			_, _, err = c.Compact(t.Context(), []llm.Message{{Role: "user", Content: "work"}})
+			if tc.tokensMissing {
+				var unavailable *turnbudget.Unavailable
+				if !errors.As(err, &unavailable) || unavailable.Resource != "tokens" {
+					t.Errorf("want unavailable for tokens, got %v", err)
+				}
+			} else if err != nil {
+				t.Errorf("complete token reports should allow compaction: %v", err)
+			}
+			state := c.LastTurnBudget
+			if calls != 1 || state == nil || state.SessionCostCap != turnbudget.CostCapUnenforced || state.SessionCostComplete {
+				t.Errorf("calls = %d, budget = %+v", calls, state)
+			} else if !tc.tokensMissing && (state.ConsecutiveUnmetered != 0 || state.UnmeteredAttempts != 0 || state.SessionReportedTokens != 21) {
+				t.Errorf("complete token usage should count toward the session cap without a metering gap: %+v", state)
+			}
+		})
+	}
+}
+
 func TestBaselineWarningReachesThePrintPath(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USERPROFILE", t.TempDir())

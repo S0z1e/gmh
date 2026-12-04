@@ -460,10 +460,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Message, llm.Usage, error) {
 	c.stepID = ""
 	c.persistErr, c.persistErrEmitted = nil, false
-	c.LastTurnBudget = nil
-	ratesReady := c.budgetRatesReady()
-	policy := manualCompactionPolicy(c.TurnBudget, ratesReady)
-	budgetCtx, cancel, err := c.startBudgetWithPolicy(ctx, policy, ratesReady)
+	budgetCtx, cancel, err := c.startRequestBudget(ctx, true)
 	defer cancel()
 	defer func() {
 		if c.resources != nil && c.resources.tracker != nil {
@@ -473,10 +470,6 @@ func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Mess
 		c.resources = nil
 	}()
 	if err != nil {
-		if limits, resolveErr := policy.Resolve(); resolveErr == nil {
-			state := turnbudget.Label(limits, ratesReady)
-			c.LastTurnBudget = &state
-		}
 		return nil, llm.Usage{}, err
 	}
 	state := c.resources.tracker.State()

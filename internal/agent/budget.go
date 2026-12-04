@@ -24,34 +24,49 @@ type turnResources struct {
 	recorded, emitted bool
 	warned            bool
 	settled           bool
+	countPriceGaps    bool
 	text              string
 }
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
+	return c.startRequestBudget(parent, false)
+}
+
+func (c *Config) startRequestBudget(parent context.Context, manualCompaction bool) (context.Context, context.CancelFunc, error) {
 	c.LastTurnBudget = nil
-	return c.startBudgetWithPolicy(parent, c.TurnBudget, c.budgetRatesReady())
-}
-
-func (c *Config) budgetRatesReady() bool {
-	return c.UsageRates.BudgetReady() && (c.Client == nil || c.Client.Mode() != "anthropic" || c.UsageRates.CacheWriteConfigured)
-}
-
-func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudget.Policy, ratesReady bool) (context.Context, context.CancelFunc, error) {
 	api := ""
 	if c.Client != nil {
 		api = c.Client.Mode()
 	}
 	c.resources = &turnResources{parent: parent, rates: c.UsageRates, api: api}
+	ratesReady := c.UsageRates.BudgetReady() && (api != "anthropic" || c.UsageRates.CacheWriteConfigured)
+	policy := c.TurnBudget
+	if manualCompaction {
+		policy = manualCompactionPolicy(policy, ratesReady)
+	}
 	b, err := turnbudget.New(policy, time.Now(), ratesReady)
 	if err != nil {
 		c.resources.failure = err
+		if manualCompaction {
+			if limits, resolveErr := policy.Resolve(); resolveErr == nil {
+				state := turnbudget.Label(limits, ratesReady)
+				c.LastTurnBudget = &state
+			}
+		}
 		return parent, func() {}, err
 	}
-	limits := b.State().Limits
+	state := b.State()
+	if manualCompaction {
+		c.LastTurnBudget = &state
+	}
+	limits := state.Limits
+	// An unpriced manual compaction relies on tokens alone. Keep recording
+	// pricing coverage while requiring only token evidence for its gap bound.
+	c.resources.countPriceGaps = (limits.CostUSD > 0 || limits.SessionCostUSD > 0) && (!manualCompaction || ratesReady)
 	if c.Session != nil {
 		totals, err := c.Session.UsageTotals()
 		if err == nil && !limits.StrictMetering {
-			b.SeedConsecutiveUnmetered(totals.TrailingUnmeteredAttempts(limits.CostUSD > 0 || limits.SessionCostUSD > 0))
+			b.SeedConsecutiveUnmetered(totals.TrailingUnmeteredAttempts(c.resources.countPriceGaps))
 		}
 		if err != nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
 			unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: err.Error()}
@@ -117,7 +132,6 @@ func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudge
 	}
 	c.warnUnenforcedCostCap(b.State())
 	c.resources.tracker = b
-	c.LastTurnBudget = nil
 	if deadline, ok := b.Deadline(); ok {
 		ctx, cancel := context.WithDeadline(parent, deadline)
 		return ctx, cancel, nil
@@ -216,9 +230,8 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 	} else if !tokensComplete {
 		measured.TokensPartial = true
 	}
-	// No active dollar cap means a missing price is not a metering gap.
-	// A malformed token count stays malformed; skipping the price must not hide it.
-	if measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) && r.tracker.State().Limits.CostUSD == 0 && r.tracker.State().Limits.SessionCostUSD == 0 {
+	// Skipping a missing price still lets the tracker count token gaps.
+	if !r.countPriceGaps && measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) {
 		measured.CostNotMetered = true
 	}
 	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {
