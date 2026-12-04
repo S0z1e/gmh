@@ -97,6 +97,32 @@ func parseLinuxProcStat(stat []byte, uid uint32, hasUID bool) linuxProcMeta {
 	}
 }
 
+// Linux makes a non-dumpable process's proc entries root-owned. Read its
+// effective UID from status so its group members can still be verified.
+func linuxProcEffectiveUID(dirFD int, path string) (uint32, bool) {
+	fd, err := unix.Openat(dirFD, path, unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, false
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return 0, false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if rest, ok := strings.CutPrefix(line, "Uid:"); ok {
+			fields := strings.Fields(rest)
+			if len(fields) >= 2 {
+				uid, err := strconv.ParseUint(fields[1], 10, 32)
+				return uint32(uid), err == nil
+			}
+			break
+		}
+	}
+	return 0, false
+}
+
 func inspectLinuxProcMeta(pid int) (linuxProcMeta, error) {
 	if pid <= 0 {
 		return linuxProcMeta{}, nil
@@ -115,6 +141,11 @@ func inspectLinuxProcMeta(pid int) (linuxProcMeta, error) {
 		if st, ok := dirInfo.Sys().(*syscall.Stat_t); ok {
 			uid = st.Uid
 			hasUID = true
+		}
+	}
+	if hasUID && uid == 0 && os.Geteuid() != 0 {
+		if effectiveUID, ok := linuxProcEffectiveUID(unix.AT_FDCWD, procDir+"/status"); ok {
+			uid = effectiveUID
 		}
 	}
 	return parseLinuxProcStat(stat, uid, hasUID), nil
@@ -151,6 +182,11 @@ func openAndInspectLinuxProcHandle(pid int) (int, linuxProcMeta, error) {
 	} else if os.IsNotExist(serr) || errors.Is(serr, unix.ENOENT) || errors.Is(serr, unix.ESRCH) {
 		_ = unix.Close(procFD)
 		return -1, linuxProcMeta{}, nil
+	}
+	if hasUID && uid == 0 && os.Geteuid() != 0 {
+		if effectiveUID, ok := linuxProcEffectiveUID(procFD, "status"); ok {
+			uid = effectiveUID
+		}
 	}
 
 	var statFD int
@@ -1008,6 +1044,17 @@ func stopAdoptedProcessGroupAfterExitTrack(proof *processGroupProof) error {
 		return leaderErr
 	}
 	if leaderErr == nil && info.Alive && !id.Matches(info) {
+		if proof.ExitRecorded {
+			// The signed completion establishes that the leader is gone. Check
+			// independently verified descendants without signalling the reused PID.
+			_, fdLimited, err := signalVerifiedKnownMembersLinux(*proof, id)
+			if fdLimited {
+				return stopKnownMembersFDFree(*proof, err)
+			}
+			return waitForKnownMembersExit(id, err, func() (bool, error) {
+				return hasVerifiedLiveKnownMemberLinux(*proof)
+			})
+		}
 		return fmt.Errorf("refusing to signal pid %d: %w", id.PID, ErrProcessIdentityMismatch)
 	}
 	var bootSec int64

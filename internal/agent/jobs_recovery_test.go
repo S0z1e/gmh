@@ -218,7 +218,7 @@ func TestRecoverSessionDoesNotReplaySideEffectingCommand(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			root := t.TempDir()
 			sideEffectLog := filepath.Join(root, "side_effect.log")
-			cmdText := fmt.Sprintf("printf 'executed\\n' >> %q; printf 'MARKER\\n'; sleep 0.2; exit 4", sideEffectLog)
+			cmdText := fmt.Sprintf("printf 'executed\\n' >> %q; printf 'MARKER\\n'; sleep 0.2; kill -KILL \"$$\"", sideEffectLog)
 
 			extra := []string{}
 			if skipResult {

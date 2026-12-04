@@ -30,6 +30,7 @@ type crashHelperMeta struct {
 	PID            int    `json:"pid"`
 	PGID           int    `json:"pgid"`
 	ProcessStarted string `json:"process_started"`
+	JobToken       string `json:"job_token"`
 }
 
 // TestCrashRecoveryHelperProcess is invoked in a subprocess to start real
@@ -52,6 +53,15 @@ func TestCrashRecoveryHelperProcess(t *testing.T) {
 		OutputDir: outDir,
 		OutputID:  outputID,
 		JobsDir:   jobsDir,
+	}
+	if bwrap := os.Getenv("GMH_HELPER_BWRAP"); bwrap != "" {
+		e.Sandbox, e.BwrapPath = true, bwrap
+	}
+	if os.Getenv("GMH_HELPER_BEFORE_PUBLISH") == "1" {
+		e.beforeJobPublish = func() {
+			fmt.Println("{}")
+			select {}
+		}
 	}
 	var (
 		job *Job
@@ -91,6 +101,7 @@ func TestCrashRecoveryHelperProcess(t *testing.T) {
 		PID:            snap.Identity.PID,
 		PGID:           snap.Identity.PGID,
 		ProcessStarted: snap.Identity.StartToken,
+		JobToken:       job.JobToken,
 	}
 	enc, _ := json.Marshal(meta)
 	fmt.Println(string(enc))
@@ -129,14 +140,15 @@ func spawnCrashHelper(t *testing.T, env map[string]string) (*exec.Cmd, crashHelp
 		t.Fatalf("decode crash helper metadata: %v", err)
 	}
 	t.Cleanup(func() {
-		if meta.PID > 0 {
-			if p, err := os.FindProcess(meta.PID); err == nil {
-				_ = p.Kill()
-			}
-		}
 		if cmd.Process != nil && cmd.ProcessState == nil {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
+		}
+		if id := (ProcessIdentityInfo{PID: meta.PID, PGID: meta.PGID, StartToken: meta.ProcessStarted}); id.Valid() {
+			proof := processGroupProof{Leader: id, JobToken: meta.JobToken}
+			if err := stopVerifiedProcessGroupWithProof(proof); errors.Is(err, os.ErrProcessDone) {
+				_ = stopAdoptedProcessGroupAfterExit(proof)
+			}
 		}
 	})
 	return cmd, meta
@@ -265,9 +277,9 @@ func TestCrashRecoveryAdoptsLiveProcess(t *testing.T) {
 	if !strings.Contains(res.Output, "pipe closed") {
 		t.Fatalf("adopted completion output missing pipe closure notice: %q", res.Output)
 	}
-	if runtime.GOOS == "darwin" {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		if res.ExitCodeUnknown || res.ExitCode != 7 {
-			t.Fatalf("darwin adopted job result = %+v, want exit 7", res)
+			t.Fatalf("%s adopted job result = %+v, want exit 7", runtime.GOOS, res)
 		}
 	}
 	marker, err := os.ReadFile(doneFile)
@@ -347,7 +359,7 @@ func TestCrashRecoveryDeadProcessBecomesUnknown(t *testing.T) {
 		"GMH_HELPER_JOBSDIR":   jobsDir,
 		"GMH_HELPER_OUTID":     outID,
 		"GMH_HELPER_WAIT_TEXT": "DEAD-PARTIAL",
-		"GMH_HELPER_CMD":       "printf 'DEAD-PARTIAL\\n'; sleep 0.25; exit 3",
+		"GMH_HELPER_CMD":       "printf 'DEAD-PARTIAL\\n'; sleep 0.25; kill -KILL \"$$\"",
 	})
 	if err := helperCmd.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -374,7 +386,7 @@ func TestCrashRecoveryDeadProcessBecomesUnknown(t *testing.T) {
 	recovered, err := recoveredExec.RecoverSessionJobs(outID, []checkpoint.Job{{
 		ID:             meta.JobID,
 		Started:        startedAt,
-		Command:        "printf 'DEAD-PARTIAL\\n'; sleep 0.25; exit 3",
+		Command:        "printf 'DEAD-PARTIAL\\n'; sleep 0.25; kill -KILL \"$$\"",
 		Cwd:            root,
 		OutputFile:     meta.OutputFile,
 		OutputID:       outID,
@@ -1424,7 +1436,7 @@ func TestCrashRecoveryPostExitCleanupFailureRetryFinalizesJob(t *testing.T) {
 	// Exercise the REAL cleanup path: call cleanupAdoptedGroupAfterExit directly
 	// (as monitorAdoptedJob does on post-exit). It must record StopError, set
 	// monitorFailed = true under proofFDMu, and return true.
-	if !job.cleanupAdoptedGroupAfterExit() {
+	if !job.cleanupAdoptedGroupAfterExit(false) {
 		t.Fatal("cleanupAdoptedGroupAfterExit returned false on failure, want true")
 	}
 	if job.Status() != JobRunning {
@@ -1865,7 +1877,7 @@ func TestCrashRecoveryCloseJobsStopFailureRemainsRunningAndRetryable(t *testing.
 	}
 }
 
-func TestCrashRecoveryWaitErrorAuditPreservesUnavailableExit(t *testing.T) {
+func TestCrashRecoveryWaitErrorAudit(t *testing.T) {
 	root := t.TempDir()
 	sessionBase := t.TempDir()
 	outID := "sess-wait-err-audit"
@@ -1943,8 +1955,12 @@ func TestCrashRecoveryWaitErrorAuditPreservesUnavailableExit(t *testing.T) {
 	if !ok {
 		t.Fatal("expected job result")
 	}
-	if res.ExitCode != -1 || !res.ExitCodeUnknown || !errors.Is(res.Err, errAdoptedProcessExited) {
-		t.Fatalf("Result = %+v, want ExitCode=-1 ExitCodeUnknown=true Err=errAdoptedProcessExited", res)
+	wantCode, wantErr := -1, errAdoptedProcessExited
+	if runtime.GOOS == "linux" {
+		wantCode, wantErr = 17, recordedBashExitError(17)
+	}
+	if res.ExitCode != wantCode || res.ExitCodeUnknown != (wantCode == -1) || res.Err == nil || res.Err.Error() != wantErr.Error() {
+		t.Fatalf("Result = %+v, want exit %d and error %q", res, wantCode, wantErr)
 	}
 
 	auditMu.Lock()
@@ -1952,8 +1968,8 @@ func TestCrashRecoveryWaitErrorAuditPreservesUnavailableExit(t *testing.T) {
 	if len(auditEntries) != 1 {
 		t.Fatalf("audit entries = %+v, want 1 entry", auditEntries)
 	}
-	if auditEntries[0].ExitCode != -1 || auditEntries[0].Error != errAdoptedProcessExited.Error() {
-		t.Fatalf("audit entry = %+v, want ExitCode=-1 and Error=%q", auditEntries[0], errAdoptedProcessExited.Error())
+	if auditEntries[0].ExitCode != wantCode || auditEntries[0].Error != wantErr.Error() {
+		t.Fatalf("audit entry = %+v, want exit %d and error %q", auditEntries[0], wantCode, wantErr)
 	}
 }
 
