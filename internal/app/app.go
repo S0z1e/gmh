@@ -122,14 +122,14 @@ func (f *MaxStepsFlag) String() string {
 }
 
 func (f *MaxStepsFlag) Set(s string) error {
-	v, err := strconv.Atoi(s)
+	v, err := strconv.ParseInt(s, 0, strconv.IntSize)
 	if err != nil {
 		return err
 	}
 	if v < 0 {
 		return fmt.Errorf("must be >= 0 (0 = unlimited)")
 	}
-	f.value = v
+	f.value = int(v)
 	f.set = true
 	return nil
 }

@@ -57,6 +57,22 @@ func TestMaxStepsFlag(t *testing.T) {
 		t.Fatalf("positive = (%d, %d), want (12, 12)", f.Param(), f.TUIFlagValue())
 	}
 
+	fs, f, _ = newFS()
+	if err := fs.Parse([]string{"-max-steps", "0x10"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Param() != 16 || f.TUIFlagValue() != 16 {
+		t.Fatalf("hex = (%d, %d), want (16, 16)", f.Param(), f.TUIFlagValue())
+	}
+
+	fs, f, _ = newFS()
+	if err := fs.Parse([]string{"-max-steps", "050"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.Param() != 40 || f.TUIFlagValue() != 40 {
+		t.Fatalf("octal = (%d, %d), want (40, 40)", f.Param(), f.TUIFlagValue())
+	}
+
 	fs, _, _ = newFS()
 	if err := fs.Parse([]string{"-max-steps", "-1"}); err == nil || !strings.Contains(err.Error(), ">= 0") {
 		t.Fatalf("negative explicit err = %v, want >= 0 error", err)
