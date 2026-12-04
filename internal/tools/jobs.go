@@ -60,6 +60,7 @@ type Job struct {
 	PGID           int
 	ProcessStarted string
 	JobToken       string
+	exitRecordKey  []byte
 	groupProof     processGroupProof
 	proofFDMu      sync.Mutex
 	Adopted        bool
@@ -281,6 +282,7 @@ func (j *Job) snapshotForPersist() (PersistedJob, string, bool) {
 		PGID:            j.PGID,
 		ProcessStarted:  j.ProcessStarted,
 		JobToken:        j.JobToken,
+		ExitRecordKey:   j.exitRecordKey,
 		GroupProof:      persistedProof,
 		Status:          status,
 		ExitCode:        exitCode,
@@ -777,9 +779,10 @@ type startedBashProcess struct {
 	pgid              int
 	startToken        string
 	info              processInfo
+	exitRecorder      *bashExitRecorder
 }
 
-func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, extraEnv ...string) (*startedBashProcess, error) {
+func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, job *Job, recordExit bool) (*startedBashProcess, error) {
 	var runCtx context.Context
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -807,11 +810,21 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	env := bashEnvironment(e.BashEnv)
-	if len(extraEnv) > 0 {
-		env = append(append([]string(nil), env...), extraEnv...)
+	cmd.Env = bashEnvironment(e.BashEnv)
+	var recorder *bashExitRecorder
+	if job != nil {
+		cmd.Env = append(cmd.Env, jobTokenEnvVar+"="+job.JobToken)
+		if recordExit {
+			var err error
+			recorder, err = prepareBashExitRecorder(cmd, job)
+			if err != nil {
+				cleanupScript()
+				cancel()
+				output.Close()
+				return nil, fmt.Errorf("prepare Linux job exit recorder: %w", err)
+			}
+		}
 	}
-	cmd.Env = env
 	// Own process group, killed as a whole on timeout/abort (see
 	// Cancel below). Without this, only the direct bash child died
 	// and grandchildren lingered as orphans.
@@ -845,6 +858,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	}}
 	reader, writer, err := os.Pipe()
 	if err != nil {
+		recorder.close()
 		cancel()
 		output.Close()
 		return nil, fmt.Errorf("create bash output pipe: %w", err)
@@ -859,8 +873,10 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if err == nil {
 		err = cmd.Start()
 	}
+	recorder.closeChildFiles()
 	cleanupScript()
 	if err != nil {
+		recorder.close()
 		_ = reader.Close()
 		_ = writer.Close()
 		cancel()
@@ -900,6 +916,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 		pgid:              pgid,
 		startToken:        startToken,
 		info:              info,
+		exitRecorder:      recorder,
 	}, nil
 }
 
@@ -907,7 +924,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 // bounded drain captures buffered output without waiting indefinitely for inherited
 // handles; only background:true with a live shell retains captured output.
 func (e *Executor) runBashCmd(ctx context.Context, command string, timeout, drainTimeout time.Duration, output *bashOutputFile, dir string, preview *BashOutputPreview) (string, int, error) {
-	proc, err := e.startBashProcess(ctx, command, timeout, output, dir)
+	proc, err := e.startBashProcess(ctx, command, timeout, output, dir, nil, false)
 	if err != nil {
 		return "", -1, err
 	}
@@ -1206,7 +1223,12 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		job.mu.Unlock()
 		cancel()
 	}
-	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, jobTokenEnvVar+"="+jobToken)
+	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, job, !foreground || !e.Sandbox)
+	var recorderErr error
+	if startErr == nil {
+		job.exitRecordKey, recorderErr = proc.exitRecorder.readKey()
+		defer proc.exitRecorder.close()
+	}
 	job.mu.Lock()
 	job.starting = false
 	if startErr == nil {
@@ -1225,6 +1247,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 				OutputFile:   job.OutputFile,
 				KnownMembers: map[int]string{id.PID: id.StartToken},
 				VerifiedAt:   time.Now(),
+			}
+			if proc.exitRecorder != nil {
+				job.groupProof.LeaderPipeTargets = bashOutputPipeTargets(proc.reader)
 			}
 		}
 	}
@@ -1269,6 +1294,19 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		cancel()
 	}
 	job.persist()
+	if startErr == nil && proc.exitRecorder != nil && recorderErr == nil && !abortObserved && commandCtx.Err() == nil {
+		job.mu.Lock()
+		durable := job.persistedOnDisk && !job.persistDirty && job.ProcessStarted != "" && job.PGID > 0
+		job.mu.Unlock()
+		if durable {
+			recorderErr = proc.exitRecorder.release()
+		} else {
+			recorderErr = errors.New("could not persist Linux job identity before launching bash")
+		}
+	}
+	if startErr == nil {
+		proc.exitRecorder.close()
+	}
 	transferred = true
 	go func() {
 		defer cancel()
@@ -1282,6 +1320,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 			err = startErr
 		} else {
 			out, code, err = e.waitStartedBashCmd(commandCtx, proc, timeout, bashOutputDrainTimeout, output, dir, preview)
+			if recorderErr != nil && !IsTimeout(err) && !errors.Is(err, context.Canceled) {
+				code, err = -1, recorderErr
+			}
 		}
 		if audit != nil {
 			entry := AuditEntry{InvocationID: job.InvocationID, ToolCallID: job.ToolCallID, TS: time.Now(), Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: code}
@@ -1567,6 +1608,18 @@ func (j *Job) prepareAdoptedDowntimeTimeoutSummary(pid, pgid int, deadline time.
 	return summary, preview
 }
 
+func (j *Job) stopPendingAdoptedGroup(proof *processGroupProof) error {
+	j.persist()
+	_, known, err := j.recordedBashExit()
+	if err != nil {
+		return fmt.Errorf("read Linux job exit record: %w", err)
+	}
+	proof.ExitRecorded = known
+	err = j.runStopGroupAfterExit(proof)
+	j.mergeLearnedGroupMembers(*proof)
+	return err
+}
+
 func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 	j.proofFDMu.Lock()
 	j.mu.Lock()
@@ -1613,23 +1666,13 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 		j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, err), summary, preview)
 		return err
 	}
+	var groupErr error
 	if errors.Is(err, os.ErrProcessDone) {
 		j.mu.Lock()
 		proof = j.preparePendingPostExitCleanupLocked()
 		j.mu.Unlock()
-		j.persist()
-		gerr := j.runStopGroupAfterExit(&proof)
-		j.mergeLearnedGroupMembers(proof)
+		groupErr = j.stopPendingAdoptedGroup(&proof)
 		j.proofFDMu.Unlock()
-		if errors.Is(gerr, ErrProcessIdentityMismatch) {
-			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
-			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
-			return gerr
-		}
-		if gerr != nil && !errors.Is(gerr, os.ErrProcessDone) {
-			j.recordStopError(gerr)
-			return gerr
-		}
 	} else if err != nil {
 		if isProcessAccessError(err) && hasIndependentGroupProof(proof) {
 			// Leader PID denied access (for instance, a protected process reused
@@ -1664,29 +1707,35 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 			j.proofFDMu.Unlock()
 			return nil
 		}
-		j.persist()
-		gerr := j.runStopGroupAfterExit(&proof)
-		j.mergeLearnedGroupMembers(proof)
+		groupErr = j.stopPendingAdoptedGroup(&proof)
 		j.proofFDMu.Unlock()
-		if errors.Is(gerr, ErrProcessIdentityMismatch) {
-			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
-			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
-			return gerr
-		}
-		if gerr != nil && !errors.Is(gerr, os.ErrProcessDone) {
-			j.recordStopError(gerr)
-			return gerr
-		}
 	} else {
 		j.proofFDMu.Unlock()
 	}
+	if errors.Is(groupErr, ErrProcessIdentityMismatch) && !proof.ExitRecorded {
+		summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
+		j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, groupErr), summary, preview)
+		return groupErr
+	}
+	if groupErr != nil && !errors.Is(groupErr, os.ErrProcessDone) {
+		j.recordStopError(groupErr)
+		return groupErr
+	}
 	if mustFinalize {
+		code, known, readErr := j.recordedBashExit()
+		if readErr != nil {
+			j.recordStopError(readErr)
+			return readErr
+		}
 		note := pipeCaptureEndedNote(outFile)
 		summary, preview := formatAdoptedSummaryPreview(outFile, cwd, fmt.Sprintf("(adopted background job stopped; %s)", note), note)
 		resErr := cause
 		var exitCode int
 		var exitUnknown bool
-		if isTimeout {
+		if known {
+			exitCode = code
+			resErr = recordedBashExitError(code)
+		} else if isTimeout {
 			resErr = &timeoutError{timeout: max(0, deadline.Sub(started))}
 			exitCode = -1
 			j.mu.Lock()
@@ -1706,7 +1755,7 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 			ExitCode:        exitCode,
 			ExitCodeUnknown: exitUnknown,
 			Preview:         preview,
-		}, auditFn, -1, resErr)
+		}, auditFn, exitCode, resErr)
 		return nil
 	}
 	j.persist()

@@ -37,9 +37,9 @@ session's results.
 After a harness crash or restart, reopening a session validates each persisted
 job's OS process identity (`PID`, process group, and OS start token): verifiable
 live processes are adopted (with notice that post-crash stdout/stderr pipe
-capture closed on crash while pre-crash output stays readable), while reused PIDs
-and exited leaders with no pending cleanup or surviving verified group are
-marked `unknown` without signalling or automatic command replay. If a job's leader
+capture closed on crash while pre-crash output stays readable). Recovery never
+replays a command. It refuses to signal reused PIDs and marks jobs `unknown`
+when neither a live process nor reliable completion evidence is available. If a job's leader
 exited while pending post-exit cleanup or while verified descendants remain alive
 (including across multiple restarts), recovery revalidates the persisted group
 proof, cleans up remaining verified descendants and finishes the job `done` (with
@@ -53,10 +53,22 @@ on adoption with a recovery note, remaining verified descendants are cleaned up
 when an adopted leader exits across macOS, Linux, and Windows (using process
 groups/`pidfd` and inherited descriptors on Unix, and process-tree snapshots with
 parent ancestry and creation-time handle revalidation on Windows), and wait
-errors keep the job stoppable rather than marking it done. On Linux, post-crash
-adoption detects process exit via `pidfd` or `/proc` polling and therefore
-reports `exit status unavailable` (`ExitCodeUnknown: true`) instead of the
-child's exit code (macOS and Windows recover the numeric exit code). Startup
+errors keep the job stoppable. On Linux, a recorder in the job's process group
+waits for Bash and signs its numeric exit code with the job token and OS process
+identity. Bash starts after the harness has saved the recorder's identity and
+public key in the job record. The recorder keeps the private key out of the
+command's environment and disables unprivileged process inspection. Recovery
+trusts the session's job metadata, like the rest of the persisted session. An
+unsandboxed command that can rewrite the job metadata itself shares that trust
+boundary, so use sandbox mode for untrusted commands.
+
+Recovery verifies the signed result for jobs that finished during downtime or
+after live adoption. The recovered code is saved with the job and delivered
+through the usual completion message. Legacy jobs, signal deaths, and jobs with
+missing or invalid evidence still report that the exit status is unavailable.
+In bubblewrap, foreground commands keep their harness-bound lifetime. Explicit
+background commands keep the recorder as bubblewrap's parent across a crash.
+Startup
 and `/jobs` also surface orphaned running jobs from other unsupervised sessions
 in the same workspace, naming the session to resume. `/jobs stop <id>` (and
 `/jobs kill <id>`) explicitly stops a running or adopted job and refuses

@@ -57,7 +57,7 @@ func TestAppCrashRecoveryHelperProcess(t *testing.T) {
 	}
 	// Third real subprocess: alive during helper kill, then exits ~250ms later while down.
 	deadJob, err := a.Cfg.Exec.BashBackground(context.Background(), tools.BashArgs{
-		Command:    "printf 'APP-UNKNOWN-LOG\\n'; sleep 0.25; exit 2",
+		Command:    "printf 'APP-UNKNOWN-LOG\\n'; sleep 0.25; kill -KILL \"$$\"",
 		Background: true,
 	})
 	if err != nil {

@@ -74,6 +74,7 @@ type processGroupProof struct {
 	verifiedFDs       map[int]verifiedProcFD
 	jobHandle         uintptr
 	ExitObservedAt    time.Time
+	ExitRecorded      bool
 }
 
 func canRetryIncompleteGroupProof(proof processGroupProof) bool {
