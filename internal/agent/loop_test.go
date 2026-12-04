@@ -260,7 +260,9 @@ func TestRunLoadSkillReference(t *testing.T) {
 // continues, and the denial is audited to the session sidecar.
 func TestRunDenyInsteadOfPrompt(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	store, err := session.New("deny-test")
 	if err != nil {
 		t.Fatal(err)
@@ -310,8 +312,9 @@ func TestRunDenyInsteadOfPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"decision":"denied"`) || !strings.Contains(string(data), `"tool":"write"`) {
-		t.Fatalf("audit sidecar = %s", data)
+	entry := decodeSingleAuditEntry(t, data)
+	if entry.Kind != tools.AuditKindApproval || entry.Tool != "write" || entry.Decision != tools.AuditDispositionDenied || entry.Disposition != tools.AuditDispositionDenied || entry.OutcomeSource != tools.AuditSourcePolicy || entry.Approver != tools.AuditSourcePolicy {
+		t.Fatalf("unexpected policy denial audit entry: %+v (raw=%s)", entry, data)
 	}
 }
 
