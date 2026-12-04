@@ -35,11 +35,12 @@ What is enforced:
   `rm -rf /` (or `~`), `mkfs` with a device, `dd` to a device,
   writes into `~/.ssh` / `~/.aws` / `~/.config/gcloud` / `~/.kube` /
   `~/.docker`, and anything touching the Docker socket.
-- Every approval and continuation decision records structured classification
-  fields in `<session>-audit.jsonl` alongside Bash runs and tool-policy
-  denials:
+- Every approval decision and every continuation denial or timeout records
+  structured classification fields in `<session>-audit.jsonl` alongside Bash
+  runs and tool-policy denials (`continue once` and `continue for the session`
+  proceed without writing a continuation audit entry):
   - `kind`: `"approval"` for approval prompts/reviews, `"continuation"` for
-    doom-loop continuation prompts/denials, `"denied"` for policy/plugin/
+    doom-loop continuation denials and timeouts, `"denied"` for policy/plugin/
     progress-guard/denylist refusals, and `"bash"` for command executions.
   - `decision` and `disposition`: `"approved"`, `"denied"`, `"timed_out"`
     (with `disposition: "errored"` and `decision` omitted when an approval fails

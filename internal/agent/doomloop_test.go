@@ -313,7 +313,9 @@ func TestRunDoomLoopDenyInsteadOfPromptEndsImmediately(t *testing.T) {
 }
 
 func TestRunDoomLoopContinuationTimeoutPreservesTimeout(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -411,7 +413,9 @@ func TestRunDoomLoopContinuationDenyAuditClassification(t *testing.T) {
 		{name: "policy denial without prompt", ask: false, wantSource: tools.AuditSourcePolicy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
 			root := t.TempDir()
 			if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
 				t.Fatal(err)

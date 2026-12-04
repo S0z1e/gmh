@@ -260,7 +260,9 @@ func TestRunLoadSkillReference(t *testing.T) {
 // continues, and the denial is audited to the session sidecar.
 func TestRunDenyInsteadOfPrompt(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	store, err := session.New("deny-test")
 	if err != nil {
 		t.Fatal(err)

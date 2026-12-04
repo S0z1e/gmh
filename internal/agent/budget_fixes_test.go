@@ -228,7 +228,9 @@ func TestBudgetAnthropicCostBudgetWithCacheWriteRates(t *testing.T) {
 }
 
 func TestApprovalTimeoutDeniesSingleCallWithoutKillingTurn(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	c := budgetConfig(t, nil)
 	store, err := session.Open("approval-timeout-audit", session.OpenOptions{Workspace: c.Exec.Root})
 	if err != nil {
