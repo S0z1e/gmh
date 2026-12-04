@@ -53,6 +53,15 @@ func TestCrashRecoveryHelperProcess(t *testing.T) {
 		OutputID:  outputID,
 		JobsDir:   jobsDir,
 	}
+	if bwrap := os.Getenv("GMH_HELPER_BWRAP"); bwrap != "" {
+		e.Sandbox, e.BwrapPath = true, bwrap
+	}
+	if os.Getenv("GMH_HELPER_BEFORE_PUBLISH") == "1" {
+		e.beforeJobPublish = func() {
+			fmt.Println("{}")
+			select {}
+		}
+	}
 	var (
 		job *Job
 		err error

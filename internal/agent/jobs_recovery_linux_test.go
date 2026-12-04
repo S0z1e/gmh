@@ -22,7 +22,7 @@ func TestLinuxCrashRecoveryDeliversExitCodeOnce(t *testing.T) {
 				root := t.TempDir()
 				release := filepath.Join(root, "release")
 				executions := filepath.Join(root, "executions")
-				command := fmt.Sprintf("echo ran >> %q; echo READY; while [ ! -f %q ]; do sleep 0.02; done; exit %d", executions, release, code)
+				command := fmt.Sprintf("echo ran >> %q; echo READY; for ((i=0; i<500; i++)); do [ ! -f %q ] || exit %d; sleep 0.02; done; exit 124", executions, release, code)
 				meta := runAgentCrashHelper(t, root, command, "READY")
 				releaseJob := func() {
 					t.Helper()

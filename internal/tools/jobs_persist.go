@@ -94,6 +94,7 @@ type PersistedJob struct {
 	PGID            int                  `json:"pgid,omitempty"`
 	ProcessStarted  string               `json:"process_started,omitempty"`
 	JobToken        string               `json:"job_token,omitempty"`
+	ExitRecordKey   []byte               `json:"exit_record_key,omitempty"`
 	GroupProof      *PersistedGroupProof `json:"group_proof,omitempty"`
 	Status          JobStatus            `json:"status"`
 	ExitCode        *int                 `json:"exit_code,omitempty"`
@@ -858,6 +859,7 @@ func (e *Executor) newRecoveredJobObject(rec PersistedJob, jobsDir string, statu
 		PGID:            rec.PGID,
 		ProcessStarted:  rec.ProcessStarted,
 		JobToken:        rec.JobToken,
+		exitRecordKey:   rec.ExitRecordKey,
 		Adopted:         status == JobRunning,
 		RecoveryNote:    note,
 		jobsDir:         jobsDir,
@@ -966,7 +968,7 @@ func recordedBashExitError(code int) error {
 
 func (j *Job) recordedBashExit() (int, bool) {
 	return readBashExitCode(j.jobsDir, PersistedJob{
-		ID: j.ID, Started: j.Started, JobToken: j.JobToken,
+		ID: j.ID, Started: j.Started, JobToken: j.JobToken, ExitRecordKey: j.exitRecordKey,
 		PID: j.PID, PGID: j.PGID, ProcessStarted: j.ProcessStarted,
 	})
 }
@@ -1134,7 +1136,8 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 							return e.stopAdoptedGroupAfterExit(*p)
 						}
 					}
-					if gerr := stopGroupAfterExitTrackFn(&groupProof); errors.Is(gerr, ErrProcessIdentityMismatch) {
+					_, exitRecorded := readBashExitCode(jobsDir, rec)
+					if gerr := stopGroupAfterExitTrackFn(&groupProof); errors.Is(gerr, ErrProcessIdentityMismatch) && !exitRecorded {
 						closeVerifiedGroupProof(&proof)
 						reason := fmt.Sprintf("refused to attach to PID %d: %v", id.PID, gerr)
 						return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
@@ -1145,6 +1148,10 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 						break
 					}
 					closeVerifiedGroupProof(&proof)
+					if code, known := readBashExitCode(jobsDir, rec); known {
+						note := fmt.Sprintf("process PID %d exited before deadline cleanup; %s", id.PID, pipeCaptureEndedNote(rec.OutputFile))
+						return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, true, false), nil
+					}
 					timeoutDur := max(0, rec.Deadline.Sub(rec.Started))
 					timeoutErr := &timeoutError{timeout: timeoutDur}
 					job := e.newRecoveredJobObject(rec, jobsDir, JobRunning, false, adoptionNoticed, "", JobResult{})
@@ -1219,11 +1226,7 @@ func (e *Executor) resolveRecoveredJob(sessionID string, rec PersistedJob, d Del
 					}
 				}
 				gerr := stopGroupAfterExitTrackFn(&proof)
-				if errors.Is(gerr, ErrProcessIdentityMismatch) {
-					if exitKnown {
-						note := fmt.Sprintf("refused to signal PID %d: %v; %s", id.PID, gerr, pipeCaptureEndedNote(rec.OutputFile))
-						return e.finishRecoveredJobExit(sessionID, jobsDir, rec, doneDelivered, adoptionNoticed, note, code, true, false), nil
-					}
+				if errors.Is(gerr, ErrProcessIdentityMismatch) && !exitKnown {
 					reason := fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr)
 					return e.finishRecoveredJobUnknown(sessionID, rec, jobsDir, unknownNoticed, adoptionNoticed, reason), nil
 				}
@@ -1863,13 +1866,7 @@ func (j *Job) cleanupAdoptedGroupAfterExit(recordedExit bool) bool {
 	j.persist()
 	gerr := j.runStopGroupAfterExit(&proof)
 	j.mergeLearnedGroupMembers(proof)
-	if errors.Is(gerr, ErrProcessIdentityMismatch) {
-		if recordedExit {
-			j.mu.Lock()
-			j.RecoveryNote = fmt.Sprintf("refused to signal PID %d: %v; %s", proof.Leader.PID, gerr, pipeCaptureEndedNote(outFile))
-			j.mu.Unlock()
-			return false
-		}
+	if errors.Is(gerr, ErrProcessIdentityMismatch) && !recordedExit {
 		locked = false
 		j.proofFDMu.Unlock()
 		summary, preview, _, _ := summarizeOutputFile(outFile, cwd)

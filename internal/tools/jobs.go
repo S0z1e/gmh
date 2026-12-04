@@ -60,6 +60,7 @@ type Job struct {
 	PGID           int
 	ProcessStarted string
 	JobToken       string
+	exitRecordKey  []byte
 	groupProof     processGroupProof
 	proofFDMu      sync.Mutex
 	Adopted        bool
@@ -281,6 +282,7 @@ func (j *Job) snapshotForPersist() (PersistedJob, string, bool) {
 		PGID:            j.PGID,
 		ProcessStarted:  j.ProcessStarted,
 		JobToken:        j.JobToken,
+		ExitRecordKey:   j.exitRecordKey,
 		GroupProof:      persistedProof,
 		Status:          status,
 		ExitCode:        exitCode,
@@ -777,9 +779,10 @@ type startedBashProcess struct {
 	pgid              int
 	startToken        string
 	info              processInfo
+	exitRecorder      *bashExitRecorder
 }
 
-func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, job *Job) (*startedBashProcess, error) {
+func (e *Executor) startBashProcess(ctx context.Context, command string, timeout time.Duration, output *bashOutputFile, dir string, job *Job, recordExit bool) (*startedBashProcess, error) {
 	var runCtx context.Context
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -808,10 +811,11 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 		cmd.Stdin = stdin
 	}
 	cmd.Env = bashEnvironment(e.BashEnv)
+	var recorder *bashExitRecorder
 	if job != nil {
 		cmd.Env = append(cmd.Env, jobTokenEnvVar+"="+job.JobToken)
-		if recorder := prepareBashExitRecorder(cmd, job); recorder != nil {
-			defer recorder.Close()
+		if recordExit {
+			recorder = prepareBashExitRecorder(cmd, job)
 		}
 	}
 	// Own process group, killed as a whole on timeout/abort (see
@@ -847,6 +851,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	}}
 	reader, writer, err := os.Pipe()
 	if err != nil {
+		recorder.close()
 		cancel()
 		output.Close()
 		return nil, fmt.Errorf("create bash output pipe: %w", err)
@@ -861,8 +866,10 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if err == nil {
 		err = cmd.Start()
 	}
+	recorder.closeChildFiles()
 	cleanupScript()
 	if err != nil {
+		recorder.close()
 		_ = reader.Close()
 		_ = writer.Close()
 		cancel()
@@ -902,6 +909,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 		pgid:              pgid,
 		startToken:        startToken,
 		info:              info,
+		exitRecorder:      recorder,
 	}, nil
 }
 
@@ -909,7 +917,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 // bounded drain captures buffered output without waiting indefinitely for inherited
 // handles; only background:true with a live shell retains captured output.
 func (e *Executor) runBashCmd(ctx context.Context, command string, timeout, drainTimeout time.Duration, output *bashOutputFile, dir string, preview *BashOutputPreview) (string, int, error) {
-	proc, err := e.startBashProcess(ctx, command, timeout, output, dir, nil)
+	proc, err := e.startBashProcess(ctx, command, timeout, output, dir, nil, false)
 	if err != nil {
 		return "", -1, err
 	}
@@ -1208,7 +1216,12 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		job.mu.Unlock()
 		cancel()
 	}
-	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, job)
+	proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir, job, !foreground || !e.Sandbox)
+	var recorderErr error
+	if startErr == nil {
+		job.exitRecordKey, recorderErr = proc.exitRecorder.readKey()
+		defer proc.exitRecorder.close()
+	}
 	job.mu.Lock()
 	job.starting = false
 	if startErr == nil {
@@ -1227,6 +1240,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 				OutputFile:   job.OutputFile,
 				KnownMembers: map[int]string{id.PID: id.StartToken},
 				VerifiedAt:   time.Now(),
+			}
+			if proc.exitRecorder != nil {
+				job.groupProof.LeaderPipeTargets = bashOutputPipeTargets(proc.reader)
 			}
 		}
 	}
@@ -1271,6 +1287,19 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		cancel()
 	}
 	job.persist()
+	if startErr == nil && proc.exitRecorder != nil && recorderErr == nil && !abortObserved && commandCtx.Err() == nil {
+		job.mu.Lock()
+		durable := job.persistedOnDisk && !job.persistDirty && job.ProcessStarted != "" && job.PGID > 0
+		job.mu.Unlock()
+		if durable {
+			recorderErr = proc.exitRecorder.release()
+		} else {
+			recorderErr = errors.New("could not persist Linux job identity before launching bash")
+		}
+	}
+	if startErr == nil {
+		proc.exitRecorder.close()
+	}
 	transferred = true
 	go func() {
 		defer cancel()
@@ -1284,6 +1313,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 			err = startErr
 		} else {
 			out, code, err = e.waitStartedBashCmd(commandCtx, proc, timeout, bashOutputDrainTimeout, output, dir, preview)
+			if recorderErr != nil && !IsTimeout(err) && !errors.Is(err, context.Canceled) {
+				code, err = -1, recorderErr
+			}
 		}
 		if audit != nil {
 			entry := AuditEntry{InvocationID: job.InvocationID, ToolCallID: job.ToolCallID, TS: time.Now(), Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: code}
@@ -1624,6 +1656,10 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 		j.mergeLearnedGroupMembers(proof)
 		j.proofFDMu.Unlock()
 		if errors.Is(gerr, ErrProcessIdentityMismatch) {
+			if _, known := j.recordedBashExit(); known {
+				j.recordStopError(gerr)
+				return gerr
+			}
 			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
 			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
 			return gerr
@@ -1671,6 +1707,10 @@ func (j *Job) stopAdoptedProcess(cause error, isTimeout bool) error {
 		j.mergeLearnedGroupMembers(proof)
 		j.proofFDMu.Unlock()
 		if errors.Is(gerr, ErrProcessIdentityMismatch) {
+			if _, known := j.recordedBashExit(); known {
+				j.recordStopError(gerr)
+				return gerr
+			}
 			summary, preview, _, _ := summarizeOutputFile(outFile, cwd)
 			j.markUnknown(fmt.Sprintf("refused to signal PID %d: %v", id.PID, gerr), summary, preview)
 			return gerr

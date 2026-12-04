@@ -7,6 +7,8 @@ import (
 	"os/exec"
 )
 
-func prepareBashExitRecorder(*exec.Cmd, *Job) *os.File { return nil }
+func prepareBashExitRecorder(*exec.Cmd, *Job) *bashExitRecorder { return nil }
 
 func readBashExitCode(string, PersistedJob) (int, bool) { return -1, false }
+
+func bashOutputPipeTargets(*os.File) []string { return nil }
