@@ -29,16 +29,19 @@ type turnResources struct {
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
 	c.LastTurnBudget = nil
-	return c.startBudgetWithPolicy(parent, c.TurnBudget)
+	return c.startBudgetWithPolicy(parent, c.TurnBudget, c.budgetRatesReady())
 }
 
-func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudget.Policy) (context.Context, context.CancelFunc, error) {
+func (c *Config) budgetRatesReady() bool {
+	return c.UsageRates.BudgetReady() && (c.Client == nil || c.Client.Mode() != "anthropic" || c.UsageRates.CacheWriteConfigured)
+}
+
+func (c *Config) startBudgetWithPolicy(parent context.Context, policy *turnbudget.Policy, ratesReady bool) (context.Context, context.CancelFunc, error) {
 	api := ""
 	if c.Client != nil {
 		api = c.Client.Mode()
 	}
 	c.resources = &turnResources{parent: parent, rates: c.UsageRates, api: api}
-	ratesReady := c.UsageRates.BudgetReady() && (api != "anthropic" || c.UsageRates.CacheWriteConfigured)
 	b, err := turnbudget.New(policy, time.Now(), ratesReady)
 	if err != nil {
 		c.resources.failure = err

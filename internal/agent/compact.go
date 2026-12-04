@@ -460,61 +460,67 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Message, llm.Usage, error) {
 	c.stepID = ""
 	c.persistErr, c.persistErrEmitted = nil, false
-	if policy := manualCompactionPolicy(c.TurnBudget); policy != nil {
-		budgetCtx, cancel, err := c.startBudgetWithPolicy(ctx, policy)
-		defer cancel()
-		defer func() {
-			if c.resources != nil && c.resources.tracker != nil {
-				s := c.resources.tracker.State()
-				c.LastTurnBudget = &s
-			}
-			c.resources = nil
-		}()
-		if err != nil {
-			return nil, llm.Usage{}, err
+	c.LastTurnBudget = nil
+	ratesReady := c.budgetRatesReady()
+	policy := manualCompactionPolicy(c.TurnBudget, ratesReady)
+	budgetCtx, cancel, err := c.startBudgetWithPolicy(ctx, policy, ratesReady)
+	defer cancel()
+	defer func() {
+		if c.resources != nil && c.resources.tracker != nil {
+			state := c.resources.tracker.State()
+			c.LastTurnBudget = &state
 		}
-		if err := c.budgetRequest(); err != nil {
-			return nil, llm.Usage{}, err
+		c.resources = nil
+	}()
+	if err != nil {
+		if limits, resolveErr := policy.Resolve(); resolveErr == nil {
+			state := turnbudget.Label(limits, ratesReady)
+			c.LastTurnBudget = &state
 		}
-		ctx = budgetCtx
+		return nil, llm.Usage{}, err
 	}
-	return c.compactMessages(ctx, history, false)
+	state := c.resources.tracker.State()
+	if state.HasUnenforcedCostCap() && state.Limits.Tokens == 0 && (state.Limits.SessionTokens == 0 || c.Session == nil) {
+		resource := "cost_usd"
+		if state.CostCap != turnbudget.CostCapUnenforced {
+			resource = "session_cost_usd"
+		}
+		return nil, llm.Usage{}, &turnbudget.Unavailable{
+			Resource: resource,
+			Reason:   "no configured rates and no enforceable token cap for manual compaction",
+		}
+	}
+	if err := c.budgetRequest(); err != nil {
+		return nil, llm.Usage{}, err
+	}
+	return c.compactMessages(budgetCtx, history, false)
 }
 
-// manualCompactionPolicy is the budget for a manual /compact.
-// It keeps the turn token cap, dollar cap, and strict-metering setting, plus
-// both session caps. A nil policy, or a policy that only sets duration,
-// tool-call, or job fields, still gets the default token caps: those defaults
-// are what a model turn would use. An explicit zero stays disabled, and a
-// policy that sets only a dollar cap or strict metering does not invent the
-// default token caps the user left unset. Duration stays disabled: compaction
-// is one request, not a user turn.
-func manualCompactionPolicy(p *turnbudget.Policy) *turnbudget.Policy {
-	var noDeadline int64
+// manualCompactionPolicy keeps explicit usage limits and disables the deadline.
+// A policy with no usage fields gets both default token caps. For other
+// policies, an omitted token field gets the default only when its matching
+// dollar cap is unpriced and metering is non-strict.
+func manualCompactionPolicy(p *turnbudget.Policy, ratesReady bool) *turnbudget.Policy {
+	var zero int64
 	if p == nil {
-		return &turnbudget.Policy{MaxDurationSeconds: &noDeadline}
+		return &turnbudget.Policy{MaxDurationSeconds: &zero}
 	}
 	policy := &turnbudget.Policy{
-		MaxDurationSeconds: &noDeadline,
+		MaxDurationSeconds: &zero,
 		MaxTokens:          p.MaxTokens,
 		MaxCostUSD:         p.MaxCostUSD,
 		MaxSessionTokens:   p.MaxSessionTokens,
 		MaxSessionCostUSD:  p.MaxSessionCostUSD,
 		StrictMetering:     p.StrictMetering,
 	}
-	// A policy that names no usage field is the same as a nil policy: the
-	// default turn and session token caps still apply. Naming a dollar cap
-	// or strict metering without a token field disables that token cap,
-	// because an omitted field would otherwise resolve to the default.
 	if p.MaxTokens == nil && p.MaxSessionTokens == nil && p.MaxCostUSD == nil && p.MaxSessionCostUSD == nil && p.StrictMetering == nil {
 		return policy
 	}
-	if p.MaxTokens == nil {
-		zero := int64(0)
+	allowFallback := !ratesReady && (p.StrictMetering == nil || !*p.StrictMetering)
+	if p.MaxTokens == nil && !(allowFallback && p.MaxCostUSD != nil && *p.MaxCostUSD > 0) {
 		policy.MaxTokens = &zero
 	}
-	if p.MaxSessionTokens == nil {
-		zero := int64(0)
+	if p.MaxSessionTokens == nil && !(allowFallback && p.MaxSessionCostUSD != nil && *p.MaxSessionCostUSD > 0) {
 		policy.MaxSessionTokens = &zero
 	}
 	return policy

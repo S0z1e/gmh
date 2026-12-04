@@ -777,79 +777,167 @@ func TestOverflowingTurnUsageIsQuarantine(t *testing.T) {
 	}
 }
 
-func TestManualCompactionCapsWhenBudgetOmittedOrCostOnly(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", t.TempDir())
+func TestManualCompactionUsagePolicy(t *testing.T) {
 	history := []llm.Message{{Role: "user", Content: "work"}}
 
-	c := budgetConfig(t, nil)
-	store, err := session.Open("compact-default", session.OpenOptions{Workspace: c.Exec.Root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	c.Session = store
-	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
-		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
-	})
-	if _, _, err := c.Compact(t.Context(), history); err != nil {
-		t.Fatal(err)
-	}
-	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != turnbudget.DefaultMaxTokens || c.LastTurnBudget.Limits.SessionTokens != turnbudget.DefaultMaxSessionTokens || c.LastTurnBudget.Limits.Duration != 0 {
-		t.Fatalf("omitted budget did not keep the default token caps: %+v", c.LastTurnBudget)
-	}
-
-	c = budgetConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(5)})
-	c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
-	store, err = session.Open("compact-cost-only", session.OpenOptions{Workspace: c.Exec.Root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	c.Session = store
-	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
-		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
-	})
-	if _, _, err := c.Compact(t.Context(), history); err != nil {
-		t.Fatal(err)
-	}
-	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 0 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 5 {
-		t.Fatalf("cost-only compact inherited default token caps: %+v", c.LastTurnBudget)
-	}
-
-	c = budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100)})
-	store, err = session.Open("compact-tokens-only", session.OpenOptions{Workspace: c.Exec.Root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	c.Session = store
-	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
-		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
-	})
-	if _, _, err := c.Compact(t.Context(), history); err != nil {
-		t.Fatal(err)
-	}
-	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 100 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 0 {
-		t.Fatalf("token-only compact kept the default session cap: %+v", c.LastTurnBudget)
-	}
-
-	c = budgetConfig(t, &turnbudget.Policy{MaxTokens: capInt(100), MaxCostUSD: capUSD(5)})
-	c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
-	store, err = session.Open("compact-mixed", session.OpenOptions{Workspace: c.Exec.Root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	c.Session = store
-	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
-		return budgetResponse(budgetSSE("summary", nil, newInt(1), true)), nil
-	})
-	if _, _, err := c.Compact(t.Context(), history); err != nil {
-		t.Fatal(err)
-	}
-	if c.LastTurnBudget == nil || c.LastTurnBudget.Limits.Tokens != 100 || c.LastTurnBudget.Limits.SessionTokens != 0 || c.LastTurnBudget.Limits.CostUSD != 5 {
-		t.Fatalf("mixed compact did not keep only the named caps: %+v", c.LastTurnBudget)
+	for _, tc := range []struct {
+		name           string
+		policy         *turnbudget.Policy
+		rates          bool
+		usedTokens     int
+		responseTokens int
+		withoutSession bool
+		wantTokens     int64
+		wantSession    int64
+		wantCost       turnbudget.CostCap
+		wantSessionUSD turnbudget.CostCap
+		wantCalls      int
+		unavailable    string
+		exceeded       string
+	}{
+		{
+			name: "omitted", wantTokens: turnbudget.DefaultMaxTokens,
+			wantSession: turnbudget.DefaultMaxSessionTokens, wantCalls: 1,
+		},
+		{
+			name: "turn cost only with rates", policy: &turnbudget.Policy{MaxCostUSD: capUSD(5)},
+			rates: true, wantCost: turnbudget.CostCapEnforced, wantCalls: 1,
+		},
+		{
+			name: "turn cost only without rates", policy: &turnbudget.Policy{MaxCostUSD: capUSD(5)},
+			wantTokens: turnbudget.DefaultMaxTokens, wantCost: turnbudget.CostCapUnenforced, wantCalls: 1,
+		},
+		{
+			name: "turn fallback exceeded", policy: &turnbudget.Policy{MaxCostUSD: capUSD(5)},
+			responseTokens: int(turnbudget.DefaultMaxTokens) + 1, wantTokens: turnbudget.DefaultMaxTokens,
+			wantCost: turnbudget.CostCapUnenforced, wantCalls: 1, exceeded: "tokens",
+		},
+		{
+			name: "session cost only with rates", policy: &turnbudget.Policy{MaxSessionCostUSD: capUSD(5)},
+			rates: true, wantSessionUSD: turnbudget.CostCapEnforced, wantCalls: 1,
+		},
+		{
+			name: "session cost only without rates", policy: &turnbudget.Policy{MaxSessionCostUSD: capUSD(5)},
+			wantSession: turnbudget.DefaultMaxSessionTokens, wantSessionUSD: turnbudget.CostCapUnenforced, wantCalls: 1,
+		},
+		{
+			name: "session fallback exhausted", policy: &turnbudget.Policy{MaxSessionCostUSD: capUSD(5)},
+			usedTokens: int(turnbudget.DefaultMaxSessionTokens), wantSession: turnbudget.DefaultMaxSessionTokens,
+			wantSessionUSD: turnbudget.CostCapUnenforced, exceeded: "session_tokens",
+		},
+		{
+			name: "session fallback without a journal", policy: &turnbudget.Policy{MaxSessionCostUSD: capUSD(5)},
+			withoutSession: true, wantSession: turnbudget.DefaultMaxSessionTokens,
+			wantSessionUSD: turnbudget.CostCapUnenforced, unavailable: "session_cost_usd",
+		},
+		{
+			name:     "explicit zero turn tokens without rates",
+			policy:   &turnbudget.Policy{MaxTokens: capInt(0), MaxCostUSD: capUSD(5)},
+			wantCost: turnbudget.CostCapUnenforced, unavailable: "cost_usd",
+		},
+		{
+			name:           "explicit zero session tokens without rates",
+			policy:         &turnbudget.Policy{MaxSessionTokens: capInt(0), MaxSessionCostUSD: capUSD(5)},
+			wantSessionUSD: turnbudget.CostCapUnenforced, unavailable: "session_cost_usd",
+		},
+		{
+			name:   "explicit zero with rates",
+			policy: &turnbudget.Policy{MaxTokens: capInt(0), MaxSessionTokens: capInt(0), MaxCostUSD: capUSD(5), MaxSessionCostUSD: capUSD(5)},
+			rates:  true, wantCost: turnbudget.CostCapEnforced, wantSessionUSD: turnbudget.CostCapEnforced, wantCalls: 1,
+		},
+		{
+			name: "only turn token cap", policy: &turnbudget.Policy{MaxTokens: capInt(100)},
+			wantTokens: 100, wantCalls: 1,
+		},
+		{
+			name: "mixed with rates", policy: &turnbudget.Policy{MaxTokens: capInt(100), MaxCostUSD: capUSD(5)},
+			rates: true, wantTokens: 100, wantCost: turnbudget.CostCapEnforced, wantCalls: 1,
+		},
+		{
+			name:       "explicit turn tokens and session fallback",
+			policy:     &turnbudget.Policy{MaxTokens: capInt(100), MaxCostUSD: capUSD(5), MaxSessionCostUSD: capUSD(5)},
+			wantTokens: 100, wantSession: turnbudget.DefaultMaxSessionTokens,
+			wantCost: turnbudget.CostCapUnenforced, wantSessionUSD: turnbudget.CostCapUnenforced, wantCalls: 1,
+		},
+		{
+			name:        "explicit zero with a token cap in the other scope",
+			policy:      &turnbudget.Policy{MaxTokens: capInt(0), MaxCostUSD: capUSD(5), MaxSessionTokens: capInt(100)},
+			wantSession: 100, wantCost: turnbudget.CostCapUnenforced, wantCalls: 1,
+		},
+		{
+			name: "zero dollar cap", policy: &turnbudget.Policy{MaxCostUSD: capUSD(0)},
+			wantCalls: 1,
+		},
+		{
+			name: "strict turn without rates", policy: &turnbudget.Policy{MaxCostUSD: capUSD(5), StrictMetering: capBool(true)},
+			unavailable: "cost_usd", wantCost: turnbudget.CostCapUnenforced,
+		},
+		{
+			name:        "strict session without rates despite turn tokens",
+			policy:      &turnbudget.Policy{MaxTokens: capInt(100), MaxSessionCostUSD: capUSD(5), StrictMetering: capBool(true)},
+			unavailable: "session_cost_usd", wantTokens: 100, wantSessionUSD: turnbudget.CostCapUnenforced,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("USERPROFILE", t.TempDir())
+			c := budgetConfig(t, tc.policy)
+			if tc.rates {
+				c.UsageRates = llm.Rates{InputPerMTok: 1, OutputPerMTok: 1, CachedPerMTok: 1, Configured: true, Complete: true}
+			}
+			if !tc.withoutSession {
+				store, err := session.Open("compact-policy", session.OpenOptions{Workspace: c.Exec.Root})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+				c.Session = store
+			}
+			if tc.usedTokens > 0 {
+				err := c.Session.RecordUsage(session.UsageAttempt{
+					ID: "FIRSTID", Request: llm.RequestTrace{
+						ID: "FIRSTID", Usage: &llm.Usage{PromptTokens: tc.usedTokens, TotalTokens: tc.usedTokens}, TokensComplete: true,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+				calls++
+				return budgetResponse(budgetSSE("summary", nil, newInt(max(tc.responseTokens, 1)), true)), nil
+			})
+			_, _, err := c.Compact(t.Context(), history)
+			switch {
+			case tc.unavailable != "":
+				var unavailable *turnbudget.Unavailable
+				if !errors.As(err, &unavailable) || unavailable.Resource != tc.unavailable {
+					t.Errorf("want unavailable for %s, got %v", tc.unavailable, err)
+				}
+			case tc.exceeded != "":
+				var exceeded *turnbudget.Exceeded
+				if !errors.As(err, &exceeded) || exceeded.Resource != tc.exceeded {
+					t.Errorf("want exceeded for %s, got %v", tc.exceeded, err)
+				}
+			case err != nil:
+				t.Errorf("compact failed: %v", err)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("sent %d provider requests, want %d", calls, tc.wantCalls)
+			}
+			if tc.wantCost == "" {
+				tc.wantCost = turnbudget.CostCapNone
+			}
+			if tc.wantSessionUSD == "" {
+				tc.wantSessionUSD = turnbudget.CostCapNone
+			}
+			state := c.LastTurnBudget
+			if state == nil || state.Limits.Tokens != tc.wantTokens || state.Limits.SessionTokens != tc.wantSession ||
+				state.Limits.Duration != 0 || state.CostCap != tc.wantCost || state.SessionCostCap != tc.wantSessionUSD {
+				t.Errorf("budget = %+v, want turn %d/%s and session %d/%s", state, tc.wantTokens, tc.wantCost, tc.wantSession, tc.wantSessionUSD)
+			}
+		})
 	}
 }
 

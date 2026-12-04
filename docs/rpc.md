@@ -246,6 +246,9 @@ echoed in the response):
   timestamps; two created in the same second get a `-1`, `-2`…
   suffix, so a new session never reopens the old file.
 - `clear` / `compact` → `{"ok":true}` (same as the REPL commands).
+  An unavailable compaction budget returns an error response with
+  `data.reason` set to `"budget_unavailable"`. Query `get_state` for the
+  effective budget limits and dollar-cap status.
 - `rollback` `{"count":N}` → `{"rolled_back":N,"dropped":M,"messages":K,"archive":"..."}`. Drops the last N turns (default 1) from the session — Codex's `thread/rollback`, the GUI's undo. A turn is one user task plus its replies; the pre-rollback transcript is archived first (like compaction), then the session file is rewritten to the kept prefix. Rolling back more turns than exist drops everything; rolling back an empty session is an error. Session usage totals are not rewound.
 - `skill` `{"name":"..."}` → `{"loaded":true,"bytes":N}`.
 - `attach_image` `{"path":"..."}` → `{"attached":true,"path":"...","media_type":"...","bytes":N,"width":W,"height":H}`. Queues the image for the next turn, like `/image` in the REPL (same caps, same model-input check).
