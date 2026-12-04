@@ -27,6 +27,9 @@ import (
 	"minimalharness/internal/verification"
 )
 
+// DefaultMaxSteps bounds agent steps per turn when Config.MaxSteps is 0 (omitted).
+const DefaultMaxSteps = 50
+
 type Config struct {
 	Client         *llm.Client
 	Exec           *tools.Executor
@@ -37,6 +40,8 @@ type Config struct {
 	ContextLimit   int
 	CompactHistory func(context.Context, []llm.Message) (string, llm.Usage, error)
 	OnCompact      func(history []llm.Message, usage llm.Usage, archive string)
+	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
+	// positive values set that cap, and negative values disable the cap (unlimited).
 	MaxSteps       int
 	Session        *session.Store
 	Verification   *verification.Policy
@@ -126,6 +131,18 @@ func (c *Config) DoomLoop() *DoomLoopGuard {
 		c.doomLoop = NewDoomLoopGuard(c.DoomLoopThreshold)
 	}
 	return c.doomLoop
+}
+
+// EffectiveMaxSteps resolves MaxSteps into the active per-turn step limit.
+// Zero (omitted) applies DefaultMaxSteps; negative values disable the cap.
+func (c *Config) EffectiveMaxSteps() (limit int, limited bool) {
+	if c == nil || c.MaxSteps == 0 {
+		return DefaultMaxSteps, true
+	}
+	if c.MaxSteps < 0 {
+		return 0, false
+	}
+	return c.MaxSteps, true
 }
 
 func (c *Config) emit(e Event) {
@@ -900,14 +917,12 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 		c.emit(Event{Kind: EventError, Err: budgetErr, TerminalReason: TerminalError})
 		return "", llm.Usage{}, budgetErr
 	}
-	steps := c.MaxSteps
-	// MaxSteps <= 0 means unlimited (the mainstream default): the turn
-	// runs until the model stops calling tools, an error ends it, or
-	// the task is blocked. The bounds are then auto-compaction at 70%
-	// of the context window, finite turn resource budgets, and the
-	// doom-loop / blocked guards. A
-	// positive MaxSteps opts into a hard cap with the grace summary.
-	hasCap := steps > 0
+	steps, hasCap := c.EffectiveMaxSteps()
+	// MaxSteps == 0 applies DefaultMaxSteps (50), positive values set that cap,
+	// and negative values opt into unlimited steps. Even when unlimited or
+	// overridden, auto-compaction, finite turn/session budgets, and the
+	// doom-loop / blocked guards still apply. When a finite cap hits, the loop
+	// runs one budget-aware, tool-free grace call and settles with max_turns.
 	guidanceState := newGuidanceTurn(c.Exec)
 	reviewIntent := approvalIntent{Task: task}
 	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)

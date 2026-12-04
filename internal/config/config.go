@@ -202,6 +202,7 @@ type File struct {
 	Model   string `json:"model"`
 
 	Mode                         string               `json:"mode"`
+	MaxSteps                     *int                 `json:"maxSteps"`
 	BashTimeoutSeconds           *int                 `json:"bashTimeoutSeconds"`
 	ApprovalTimeoutSeconds       *int                 `json:"approvalTimeoutSeconds"`
 	BashEnv                      []string             `json:"bashEnv"`
@@ -344,6 +345,9 @@ func Merge(dst, src *File) {
 	}
 	if src.Mode != "" {
 		dst.Mode = src.Mode
+	}
+	if src.MaxSteps != nil {
+		dst.MaxSteps = src.MaxSteps
 	}
 	if src.BashTimeoutSeconds != nil {
 		dst.BashTimeoutSeconds = src.BashTimeoutSeconds
@@ -632,6 +636,9 @@ func Validate(f *File) error {
 		if err := approvalmode.Validate(f.Mode); err != nil {
 			return err
 		}
+	}
+	if f.MaxSteps != nil && *f.MaxSteps < 0 {
+		return fmt.Errorf("maxSteps must be >= 0 (0 disables the step cap)")
 	}
 	if f.BashTimeoutSeconds != nil && *f.BashTimeoutSeconds <= 0 {
 		return fmt.Errorf("bashTimeoutSeconds must be > 0")

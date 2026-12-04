@@ -95,6 +95,7 @@ type serverState struct {
 	sessionID                   string
 	model, api, mode, root, fee string
 	contextWindow, maxTokens    int
+	maxSteps                    int
 	ratesConfigured             bool
 	// toolMode is the loop's tool mode ("default" or "plan").
 	toolMode string
@@ -337,11 +338,13 @@ func (s *Server) run() error {
 	if s.app.OrphanedJobsNotice != "" {
 		fmt.Fprintln(os.Stderr, s.app.OrphanedJobsNotice)
 	}
+	readyMaxSteps := s.state.maxSteps
 	s.writeEvent(Event{
 		Type: "ready", Protocol: protocolVersion,
 		Session: s.app.Store.ID, Model: s.app.Cfg.Client.Model, API: s.app.Cfg.Client.API,
 		Mode: s.app.Cfg.ApprovalMode(), Root: s.app.Root,
-		Resumed: s.app.ResumedMessage != "", Messages: len(s.app.History),
+		MaxSteps: &readyMaxSteps,
+		Resumed:  s.app.ResumedMessage != "", Messages: len(s.app.History),
 		ResumedMessage: s.app.ResumedMessage, RecoveredJobs: s.app.RecoveredJobs,
 		RecoveryNotices: s.app.RecoveryNotices,
 		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
@@ -799,6 +802,7 @@ func (s *Server) handleQuery(req Request) {
 			// config/default), so the GUI can meter context against
 			// the limit the compact trigger uses.
 			"context_window": st.contextWindow, "max_tokens": st.maxTokens,
+			"max_steps":  st.maxSteps,
 			"replay_log": s.replayHealthLocked(),
 		}
 		if st.meteringAvailable {
@@ -2590,6 +2594,11 @@ func (s *Server) refreshState() {
 	s.state.mode, s.state.root = s.app.Cfg.ApprovalMode(), s.app.Root
 	s.state.workspaceTrusted = s.app.WorkspaceTrusted
 	s.state.contextWindow, s.state.maxTokens = s.app.ContextLimit, s.app.Cfg.Client.MaxTokens
+	stepsLimit, stepsLimited := s.app.EffectiveMaxSteps()
+	if !stepsLimited {
+		stepsLimit = 0
+	}
+	s.state.maxSteps = stepsLimit
 	s.state.ratesConfigured = s.app.Rates.Configured
 	s.state.fee = s.app.Cfg.Client.ProviderName() + " price unverified"
 	s.mu.Unlock()

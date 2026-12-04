@@ -12,7 +12,7 @@ harness --rpc -root /path/to/project -mode suggest
 ```
 
 The first line on stdout is a `ready` event:
-`{"type":"ready","protocol":1,"session":"<id>","model":"...","api":"chat","mode":"suggest","root":"...","resumed":false,"messages":0,"replay_log":"ok"}` (when resumed with recovered background jobs, `ready`, `resume_session`, and `steal_session` may also include `resumed_message` and `recovered_jobs`; when other unsupervised sessions in the same workspace have live background jobs, `ready` and `jobs` also include `orphaned_jobs` and `orphaned_jobs_notice`). `replay_log` is `ok`, `capped`, or `failed`.
+`{"type":"ready","protocol":1,"session":"<id>","model":"...","api":"chat","mode":"suggest","root":"...","max_steps":50,"resumed":false,"messages":0,"replay_log":"ok"}` (`max_steps` is the effective per-turn step limit: `50` by default, positive override `N`, or `0` when unlimited; when resumed with recovered background jobs, `ready`, `resume_session`, and `steal_session` may also include `resumed_message` and `recovered_jobs`; when other unsupervised sessions in the same workspace have live background jobs, `ready` and `jobs` also include `orphaned_jobs` and `orphaned_jobs_notice`). `replay_log` is `ok`, `capped`, or `failed`.
 
 All responses and events carry a strictly increasing `sequence` for the
 connection. Events carry `connection_id` and, when applicable, `session`,
@@ -206,7 +206,9 @@ echoed in the response):
   `current_run_usage_complete`, `context_window` and `max_tokens` (the
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
-  compact trigger uses), and `replay_log` (`ok`, `capped`, or `failed`).
+  compact trigger uses), `max_steps` (the effective per-turn step limit:
+  `50` by default, positive override `N`, or `0` when unlimited), and
+  `replay_log` (`ok`, `capped`, or `failed`).
 - `list_connections` `{"session":"<id>","after_connection":"<conn_id>"}` → `{"session":"<id>","replay_log":"ok"|"capped"|"failed","has_more":false,"next_after_connection":"...","connections":[{"connection_id":"<id>","current":bool,"oldest_sequence":N,"latest_sequence":N,"truncated":bool}]}`. Lists connection IDs recorded in the session's durable replay log (in log order) plus the active connection (`current: true`), without taking the session writer lock. Omit `session` for the current session; an unknown session id is an error. Results page automatically to fit the 8 MiB frame limit: when `has_more` is `true`, pass `next_after_connection` as `after_connection` on the next request.
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
   returns buffered events after that sequence in order, with `connection_id`,
