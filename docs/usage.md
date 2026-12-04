@@ -139,15 +139,21 @@
   A new incomplete attempt after acceptance blocks strict mode again. Exhaustion stops
   with `budget_exceeded`. Both save an `incomplete` task outcome with the budget
   snapshot and send no extra grace call.
-  Manual `/compact` uses the same turn token cap, dollar cap, and strict-metering
-  setting as a model turn, plus the session caps, only when `turnBudget` is
-  omitted or sets none of those usage fields (duration, tool-call, and job
-  fields do not count). That omitted case is the default 2,000,000 turn and
-  10,000,000 session token caps. A policy that sets any usage field
-  (`maxTokens`, `maxSessionTokens`, `maxCostUSD`, `maxSessionCostUSD`, or
-  `strictMetering`) replaces the usage policy as a whole: each usage field it
-  omits is disabled, the same as an explicit zero, including a policy that sets
-  only `maxTokens` and therefore does not keep the default session token cap.
+  Manual `/compact` uses default caps of 2,000,000 turn tokens and 10,000,000
+  session tokens when `turnBudget` configures no usage fields. When it configures
+  any of `maxTokens`, `maxSessionTokens`, `maxCostUSD`, `maxSessionCostUSD`, or
+  `strictMetering`, omitted caps are normally disabled. In non-strict mode,
+  if a positive dollar cap lacks usable pricing and its token cap was omitted,
+  `/compact` applies the default token limit for that scope. For example, an
+  unpriced `maxSessionCostUSD` alone activates the 10,000,000 session token cap.
+  Explicit token limits are used as configured, with zero disabling that cap.
+  If a dollar cap is unpriced and neither a turn token cap nor a session token
+  cap backed by a usage journal can be enforced, `/compact` fails before sending
+  a request. Strict metering returns `budget_unavailable` before dispatch for
+  any unpriced positive dollar cap. Budget output shows the effective token
+  limits and labels unpriced dollar caps `unenforced`. When compaction relies
+  on a token cap because pricing is unavailable, the consecutive-attempt bound
+  counts missing or malformed token reports.
   It does not apply the turn's wall-clock deadline, tool-call cap, or
   concurrent-job cap. Negative, malformed, or overflowing provider usage is
   the same kind of gap as usage that was never reported. Non-strict mode counts

@@ -10,6 +10,7 @@ import (
 
 	"minimalharness/internal/app"
 	"minimalharness/internal/config"
+	"minimalharness/internal/llm"
 	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
 )
@@ -71,6 +72,44 @@ func TestSettledMissingRatesDoesNotLookLikeAnEnforcedCap(t *testing.T) {
 		t.Fatalf("get_state hid the unenforced cap: %v", state)
 	}
 	d.quit(t)
+}
+
+func TestManualCompactionBudgetStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		strict     bool
+		wantTokens float64
+	}{
+		{name: "fallback", wantTokens: float64(turnbudget.DefaultMaxTokens)},
+		{name: "strict", strict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "summary"}})
+			a.History = []llm.Message{{Role: "user", Content: "work"}}
+			a.Cfg.TurnBudget = &turnbudget.Policy{MaxCostUSD: f64(1), StrictMetering: &tc.strict}
+			a.Cfg.UsageRates = llm.Rates{}
+			d := startDriver(t, a, runner)
+			d.waitFor("ready", 5*time.Second)
+			d.send(map[string]any{"id": "compact", "type": "compact"})
+			if tc.strict {
+				resp := d.waitFor("error", 5*time.Second)
+				data, _ := resp["data"].(map[string]any)
+				if resp["id"] != "compact" || data["reason"] != "budget_unavailable" {
+					t.Fatalf("compact response = %v", resp)
+				}
+			} else {
+				d.waitFor("compacted", 5*time.Second)
+				d.waitFor("response", 5*time.Second)
+			}
+			state := d.query(t, "state", "get_state", nil)
+			budget, _ := state["budget"].(map[string]any)
+			limits, _ := budget["limits"].(map[string]any)
+			if budget["cost_cap"] != "unenforced" || limits["tokens"] != tc.wantTokens {
+				t.Fatalf("compaction budget = %v, want unenforced with token limit %v", budget, tc.wantTokens)
+			}
+			d.quit(t)
+		})
+	}
 }
 
 func TestGetStateNoCostCapIsNotEnforced(t *testing.T) {
