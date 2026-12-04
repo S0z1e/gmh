@@ -36,10 +36,12 @@ type Params struct {
 	Mode           string // approval mode, separate from the active tool set
 	Model          string
 	API            string // chat, responses or anthropic
-	MaxSteps       int
-	ContextLimit   int
-	Resume         string
-	RebindSession  bool // direct startup consent, only valid with Resume
+	// MaxSteps bounds model steps per turn: 0 = unset (use config maxSteps
+	// or agent.DefaultMaxSteps), >0 = positive cap, <0 = unlimited.
+	MaxSteps      int
+	ContextLimit  int
+	Resume        string
+	RebindSession bool // direct startup consent, only valid with Resume
 	// Steal takes over a busy writer before opening Resume. It is a direct
 	// user choice (CLI --steal or an answered TUI/REPL prompt) and is refused
 	// when the owner's process identity cannot be proven.
@@ -94,6 +96,40 @@ func BackgroundMaxLifetimeSecondsFromFlag(flagVal int) int {
 		return flagVal
 	}
 	return 0
+}
+
+// MaxStepsFromFlag converts the CLI -max-steps flag into Params.MaxSteps:
+// unset -> 0 (use config maxSteps or agent.DefaultMaxSteps), 0 -> -1 (unlimited),
+// >0 -> cap. Negative explicit values are rejected.
+func MaxStepsFromFlag(flagVal int, set bool) (int, error) {
+	if !set {
+		return 0, nil
+	}
+	if flagVal < 0 {
+		return 0, fmt.Errorf("-max-steps must be >= 0 (0 = unlimited)")
+	}
+	if flagVal == 0 {
+		return -1, nil
+	}
+	return flagVal, nil
+}
+
+func resolveMaxSteps(param int, cfgVal *int) int {
+	if param > 0 {
+		return param
+	}
+	if param < 0 {
+		return -1
+	}
+	if cfgVal != nil {
+		if *cfgVal == 0 {
+			return -1
+		}
+		if *cfgVal > 0 {
+			return *cfgVal
+		}
+	}
+	return agent.DefaultMaxSteps
 }
 
 func resolveSecondsSetting(flagVal int, flagZeroDisables bool, envName string, cfgVal *int, defaultVal, disableVal time.Duration) time.Duration {
@@ -498,7 +534,7 @@ func Setup(p Params) (*App, error) {
 		System:              system,
 		TraceRequests:       true,
 		Mode:                mode,
-		MaxSteps:            p.MaxSteps,
+		MaxSteps:            resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
 		Session:             store,
 		Verification:        cfg.Verification,
 		TurnBudget:          cfg.TurnBudget,
@@ -563,6 +599,22 @@ func Setup(p Params) (*App, error) {
 	a.noteDisabledCostCap()
 	setupComplete = true
 	return a, nil
+}
+
+// EffectiveMaxSteps returns the active per-turn step limit and whether a cap is active.
+func (a *App) EffectiveMaxSteps() (int, bool) {
+	if a == nil || a.Cfg == nil {
+		return agent.DefaultMaxSteps, true
+	}
+	return a.Cfg.EffectiveMaxSteps()
+}
+
+// FormatMaxSteps formats an effective step limit for startup banners ("50" or "unlimited").
+func FormatMaxSteps(limit int, limited bool) string {
+	if !limited {
+		return "unlimited"
+	}
+	return strconv.Itoa(limit)
 }
 
 // SetOnEvent registers the event sink for both agent turns and asynchronous

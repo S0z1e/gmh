@@ -539,3 +539,47 @@ func TestModelTimeoutFields(t *testing.T) {
 		}
 	}
 }
+
+func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	unsetPath := write(t, dir, "unset.json", `{}`)
+	unset, err := LoadExplicit(unsetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unset.MaxSteps != nil {
+		t.Fatalf("unset MaxSteps = %v, want nil", *unset.MaxSteps)
+	}
+
+	posPath := write(t, dir, "pos.json", `{"maxSteps": 25}`)
+	pos, err := LoadExplicit(posPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pos.MaxSteps == nil || *pos.MaxSteps != 25 {
+		t.Fatalf("pos MaxSteps = %v, want 25", pos.MaxSteps)
+	}
+
+	zeroPath := write(t, dir, "zero.json", `{"maxSteps": 0}`)
+	zero, err := LoadExplicit(zeroPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if zero.MaxSteps == nil || *zero.MaxSteps != 0 {
+		t.Fatalf("zero MaxSteps = %v, want 0 (explicit unlimited)", zero.MaxSteps)
+	}
+
+	Merge(pos, zero)
+	if pos.MaxSteps == nil || *pos.MaxSteps != 0 {
+		t.Fatalf("merged MaxSteps = %v, want 0", pos.MaxSteps)
+	}
+	Merge(pos, unset)
+	if pos.MaxSteps == nil || *pos.MaxSteps != 0 {
+		t.Fatalf("merging nil overwrote MaxSteps = %v, want 0", pos.MaxSteps)
+	}
+
+	negPath := write(t, dir, "neg.json", `{"maxSteps": -1}`)
+	if _, err := LoadExplicit(negPath); err == nil || !strings.Contains(err.Error(), "maxSteps must be >= 0") {
+		t.Fatalf("negative maxSteps err = %v, want maxSteps must be >= 0", err)
+	}
+}

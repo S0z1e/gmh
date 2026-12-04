@@ -364,20 +364,37 @@
   each task as a persisted snapshot. Historical snapshots remain unchanged;
   the newest snapshot describes current state, including when no plugin adds
   content. Explicit `context` hooks can still rewrite the request transiently.
-- Step budget: steps are unlimited by default (like Claude Code,
-  Codex, Gemini, Qwen, OpenCode and Pi): a turn runs until the model
-  stops calling tools, an error ends it, or the task is blocked
-  (three failed attempts without proven progress). The bounds are auto-compaction
-  at 70% of the window plus the doom-loop guard (5 consecutive
-  identical calls; in `-p` print mode, the first trip warns and resets the
-  streak so the model has one chance to change approach or summarize before
-  a second trip ends the turn with `repeated_tool_call_denied`, whereas
-  `--deny-instead-of-prompt` outside `-p` ends the turn on the first trip)
-  and the stop-hook veto cap (8). Pass
-  `-max-steps N` to opt into a hard cap; when a cap hits, the model
-  gets one final tool-less call (60s) to summarise what was done,
-  then the turn ends `max_turns` — the same shape as OpenCode's
-  final step. A turn that ends `blocked` gets the same treatment:
+- Step budget: each turn defaults to `agent.DefaultMaxSteps` (`50` model
+  steps per turn) across CLI, TUI, and RPC. Set `maxSteps` in config
+  (global or trusted project) or pass `-max-steps N` at startup to override
+  it:
+  - Omitted (`maxSteps` unset in config, `-max-steps` omitted on CLI/TUI/RPC,
+    or `0` in Go `app.Params` / `agent.Config`): resolves through config and
+    defaults to `50` steps.
+  - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
+  - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
+    the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
+    Turn and session resource budgets (`turnBudget`), auto-compaction at 70%
+    of the window, the doom-loop guard (5 consecutive identical calls; in `-p`
+    print mode, the first trip warns and resets the streak so the model has
+    one chance to change approach or summarize before a second trip ends the
+    turn with `repeated_tool_call_denied`, whereas `--deny-instead-of-prompt`
+    outside `-p` ends the turn on the first trip), the blocked-task guard
+    (three failed attempts without proven progress), the stop-hook veto cap
+    (8), and background job lifetimes (`DefaultBackgroundMaxLifetime`) still
+    apply.
+  - Negative (`-max-steps < 0` or `"maxSteps": < 0` in config): rejected at
+    startup or config validation.
+  The effective limit is surfaced in the CLI banner (`max-steps=50` or
+  `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
+  RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).
+  When a cap hits, pending background jobs are drained up to the drain
+  bound, and if the turn budget still permits a request, the model gets one
+  final tool-less call (60s) to summarise what was done and what remains, then
+  settles with `max_turns` (`outcome: "incomplete"`). If the turn budget is
+  already exhausted or is exceeded during that call, the turn skips or
+  overrides it and settles with `budget_exceeded` / `budget_unavailable`.
+  A turn that ends `blocked` gets the same grace treatment:
   one tool-less call (60s) whose prompt names the blocked reason
   and the last errors, so the settled text is a short summary of
   what was verified, what failed and what is left — a blocked turn

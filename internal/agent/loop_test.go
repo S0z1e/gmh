@@ -749,17 +749,12 @@ func TestRunWebfetch(t *testing.T) {
 	}
 }
 
-// MaxSteps 0 means unlimited (the mainstream default): a turn that
-// needs more than the old 50-step default must run to completion
-// instead of dying at the cap. The fake model reads two files in
-// alternation for 60 steps, then answers — alternating arguments keep
-// the doom-loop guard (5 consecutive identical calls) out of the way.
-func TestRunUnlimitedStepsPastOldDefault(t *testing.T) {
+// Negative MaxSteps explicitly disables the step cap (unlimited): a turn
+// that needs more than DefaultMaxSteps (50) runs to completion instead of
+// stopping at the cap. Fresh tool arguments per step avoid the doom-loop guard.
+func TestRunUnlimitedStepsPastDefault(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("aaa\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "b.txt"), []byte("bbb\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var calls int32
@@ -768,12 +763,7 @@ func TestRunUnlimitedStepsPastOldDefault(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		n := atomic.AddInt32(&calls, 1)
 		if n <= 60 {
-			name := "a.txt"
-			if n%2 == 0 {
-				name = "b.txt"
-			}
-			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_%d\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"\"}}]}}]}\n\n", n)
-			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"%s\\\"}\"}}]}}]}\n\n", name)
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_%d\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"offset\\\":%d}\"}}]}}]}\n\n", n, n)
 			fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
@@ -790,7 +780,7 @@ func TestRunUnlimitedStepsPastOldDefault(t *testing.T) {
 		Tools:    ToolDefs(),
 		System:   "test system",
 		Mode:     "auto",
-		MaxSteps: 0,
+		MaxSteps: -1,
 		OnEvent: func(e Event) {
 			if e.Kind == EventStepUsage {
 				atomic.AddInt32(&usageEvents, 1)
