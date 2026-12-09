@@ -25,6 +25,15 @@ func publishReplayFile(tmpName, path string) error {
 	return os.Rename(tmpName, path)
 }
 
+func syncReplayDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
 func checkReplayLinks(f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {

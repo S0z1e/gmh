@@ -28,18 +28,14 @@ type replayLog struct {
 	bytes      int64
 	failWrites int                  // tests: the next N appends fail before touching the file
 	syncFile   func(*os.File) error // file.Sync in production
-	// The timer syncs its own descriptor. It need not wait for the sidecar
-	// lock or a rotation scan. Retiring that descriptor takes syncMu.
+	// Healthy timed syncs need not wait for the sidecar or a rotation scan.
+	// Both the batch and changes to the descriptor it covers take syncMu.
 	syncMu     sync.Mutex
-	syncTimer  *time.Timer
+	batch      *replaySyncBatch
 	syncFailed atomic.Bool
-	// rotated is set after an atomic rename. The open handle still refers to
-	// the previous inode, so the next append must reopen the published path.
-	rotated bool
 }
 
 const (
-	replaySyncInterval = time.Second
 	replayHealthOK     = "ok"
 	replayHealthCapped = "capped"
 	replayHealthFailed = "failed"
@@ -285,31 +281,29 @@ func (l *replayLog) appendLine(data []byte, syncWrite, rotate bool, keep ...stri
 	}
 	l.bytes = info.Size()
 	limit := replayLogByteCap
-	if rotate && (l.rotated || l.bytes+int64(len(line))+256 > limit) {
-		if l.rotated {
-			if err := l.reopenPublishedLocked(); err != nil {
-				return err
-			}
-			info, err = l.file.Stat()
-			if err != nil {
-				return err
-			}
-			l.bytes = info.Size()
-			if l.bytes+int64(len(line)) <= limit {
-				return l.writeLineLocked(line, syncWrite)
-			}
-		}
+	if rotate && l.bytes+int64(len(line))+256 > limit {
 		keepID := ""
 		if len(keep) > 0 {
 			keepID = keep[0]
 		}
-		if err := l.rotateLocked(int64(len(line)), keepID); err != nil {
-			return err
-		}
-		if l.rotated {
-			if err := l.reopenPublishedLocked(); err != nil {
+		// Settle a failed batch before retiring its generation. In particular,
+		// repeated rotations cannot accumulate unconfirmed batches in memory.
+		if l.syncFailed.Load() {
+			l.syncMu.Lock()
+			err := l.flushLocked()
+			l.syncMu.Unlock()
+			if err != nil {
 				return err
 			}
+			if err := l.ensureCurrentLocked(); err != nil {
+				return err
+			}
+		}
+		if err := l.rotateLocked(l.file, int64(len(line)), keepID); err != nil {
+			return err
+		}
+		if err := l.reopenPublishedLocked(); err != nil {
+			return err
 		}
 		info, err = l.file.Stat()
 		if err != nil {
@@ -370,57 +364,19 @@ func (l *replayLog) writeLineLocked(line []byte, syncWrite bool) error {
 	// an earlier sync to finish between its append and its timer being armed.
 	l.syncMu.Lock()
 	defer l.syncMu.Unlock()
-	if !already {
+	if already && syncWrite {
+		// A reopened writer may be retrying a marker after a writeback
+		// failure. Redirty its bytes before acknowledging the duplicate.
+		if _, err := l.file.WriteAt(line, l.bytes-int64(len(line))); err != nil {
+			return err
+		}
+	} else if !already {
 		if _, err := l.file.Write(line); err != nil {
 			return err
 		}
 		l.bytes += int64(len(line))
 	}
-	return l.syncAfterWriteLocked(syncWrite)
-}
-
-func (l *replayLog) syncAfterWriteLocked(immediate bool) error {
-	f := l.file
-	var err error
-	if immediate {
-		if err = l.flushLocked(f); err == nil {
-			return nil
-		}
-	}
-	// Only the first unsynced append arms the timer. Further deltas share
-	// its deadline, even if they arrive continuously.
-	if l.syncTimer == nil {
-		var timer *time.Timer
-		timer = time.AfterFunc(replaySyncInterval, func() {
-			l.syncMu.Lock()
-			defer l.syncMu.Unlock()
-			// Stop can race a callback already waiting for this lock.
-			if l.syncTimer == timer && l.flushLocked(f) != nil {
-				timer.Reset(replaySyncInterval)
-			}
-		})
-		l.syncTimer = timer
-	}
-	return err
-}
-
-func (l *replayLog) flushLocked(f *os.File) error {
-	if err := l.syncFile(f); err != nil {
-		if !l.syncFailed.Swap(true) {
-			fmt.Fprintf(os.Stderr, "harness rpc replay log sync failed: %v\n", err)
-		}
-		return err
-	}
-	l.finishSyncLocked()
-	return nil
-}
-
-func (l *replayLog) finishSyncLocked() {
-	if l.syncTimer != nil {
-		l.syncTimer.Stop()
-		l.syncTimer = nil
-	}
-	l.syncFailed.Store(false)
+	return l.syncAfterWriteLocked(line, already, syncWrite)
 }
 
 func (l *replayLog) tailMatchesLocked(line []byte) (bool, error) {
@@ -436,13 +392,21 @@ func (l *replayLog) tailMatchesLocked(line []byte) (bool, error) {
 
 func (l *replayLog) reopenPublishedLocked() error {
 	sessionID := strings.TrimSuffix(filepath.Base(l.path), ".jsonl")
+	l.syncMu.Lock()
+	defer l.syncMu.Unlock()
+	if l.batch != nil && l.batch.rewrite {
+		// An earlier rotation may have read pages after a writeback error.
+		// Account for the old batch before adopting another generation.
+		if err := l.flushLocked(); err != nil {
+			return err
+		}
+	}
 	old := l.file
 	next, err := openReplayFile(sessionID, os.O_RDWR)
 	if err != nil {
 		return err
 	}
 	l.file = next
-	l.rotated = false
 	l.bytes = 0
 	if info, err := next.Stat(); err == nil {
 		l.bytes = info.Size()
@@ -450,9 +414,7 @@ func (l *replayLog) reopenPublishedLocked() error {
 	if old != nil && old != next {
 		// Rotation synced the retained prefix before publishing the new inode.
 		// The next append starts a fresh deadline on its own descriptor.
-		l.syncMu.Lock()
 		l.finishSyncLocked()
-		l.syncMu.Unlock()
 		_ = old.Close()
 	}
 	return nil
@@ -469,11 +431,11 @@ type replayHead struct {
 	Type           string `json:"type"`
 }
 
-func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
-	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
+func (l *replayLog) rotateLocked(source io.ReadSeeker, incoming int64, keepConnection string) error {
+	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	reader := bufio.NewReaderSize(l.file, 64*1024)
+	reader := bufio.NewReaderSize(source, 64*1024)
 	type connSpan struct {
 		id    string
 		order int
@@ -543,7 +505,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		dropped[span.id] = true
 		remaining -= span.bytes
 	}
-	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
+	if _, err := source.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(l.path), ".replay-rotate-*")
@@ -589,7 +551,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		}
 		return net
 	}
-	reader = bufio.NewReaderSize(l.file, 64*1024)
+	reader = bufio.NewReaderSize(source, 64*1024)
 	for {
 		line, _, isTorn, tooLong, err := readReplayLine(reader)
 		if isTorn {
@@ -724,12 +686,10 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 			keptBytes += int64(len(marker)) + 1
 		}
 	}
-	var written int64
 	for _, line := range kept {
 		if _, err := tmp.Write(append(line.data, '\n')); err != nil {
 			return err
 		}
-		written += int64(len(line.data)) + 1
 	}
 	if err := l.syncFile(tmp); err != nil {
 		return err
@@ -746,12 +706,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := syncReplayDirectory(filepath.Dir(l.path)); err != nil {
-		return err
-	}
-	l.rotated = true
-	l.bytes = written
-	return nil
+	return syncReplayDirectory(filepath.Dir(l.path))
 }
 
 func replayRotatedMarker(conn string, through uint64) ([]byte, error) {
@@ -768,37 +723,9 @@ func replayRotatedLineBytes(conn string, through uint64) int64 {
 	return int64(len(marker)) + 1
 }
 
-func syncReplayDirectory(path string) error {
-	dir, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
-}
-
 var errReplayLogFull = errors.New("rpc replay log is full")
 
 var errReplayLogUnknown = errors.New("unknown connection_id")
-
-func (l *replayLog) close() error {
-	if l == nil || l.file == nil {
-		return nil
-	}
-	l.syncMu.Lock()
-	defer l.syncMu.Unlock()
-	var syncErr error
-	if l.syncTimer != nil {
-		syncErr = l.flushLocked(l.file)
-		if syncErr != nil {
-			l.syncTimer.Stop()
-			l.syncTimer = nil
-		}
-	}
-	err := l.file.Close()
-	l.file = nil
-	return errors.Join(syncErr, err)
-}
 
 type replayConnectionSummary struct {
 	ConnectionID   string `json:"connection_id"`
@@ -861,7 +788,11 @@ func readReplaySnapshot(sessionID string) ([]byte, bool, error) {
 }
 
 func scanReplaySnapshot(snapshot []byte, visit func(line []byte, head replayHead)) error {
-	reader := bufio.NewReaderSize(bytes.NewReader(snapshot), 64*1024)
+	return scanReplayReader(bytes.NewReader(snapshot), visit)
+}
+
+func scanReplayReader(source io.Reader, visit func(line []byte, head replayHead)) error {
+	reader := bufio.NewReaderSize(source, 64*1024)
 	for {
 		line, _, torn, tooLong, err := readReplayLine(reader)
 		if torn {

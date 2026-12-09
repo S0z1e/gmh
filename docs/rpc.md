@@ -115,7 +115,15 @@ sync covers the batch immediately. Rotation syncs the retained prefix before
 publishing the replacement, and orderly close flushes any pending batch.
 Allow for OS scheduling and the time it takes the device to complete the sync.
 After a timed sync fails, the live writer reports `replay_log` as `failed`
-and retries every second until a sync succeeds or the writer closes.
+and retries every second. For an interrupted or temporarily unavailable sync,
+the retry can sync the same file. A writeback error such as `EIO` may leave
+the device missing bytes even after another sync succeeds. In that case
+the writer rewrites and syncs the retained records in a replacement file.
+The replacement records a gap for each unconfirmed sequence it cannot find.
+An active-session rename returns an error if the pending batch cannot be
+flushed. The original writer keeps retrying and the rename can be retried.
+If a session switch releases the writer during a failure, recovery queues
+omission markers for the unconfirmed events in that session.
 During a storage failure the tail can be older, and previously synced data
 can also become unreadable. Stdout reports frame delivery.
 
@@ -130,8 +138,8 @@ transcript can supply committed assistant text where available. Recovery of
 the original delta stream and any uncommitted text or thinking is best effort.
 
 In `BenchmarkReplayStream/paced`, a turn of 2,048 deltas fed at 250/s used
-a median of 10 file syncs and processed 239 deltas/s with the one-second timer.
-Critical-only syncing used two syncs and processed 249 deltas/s. These are
+a median of 10 file syncs and processed 249.9 deltas/s with the one-second timer.
+Critical-only syncing used two syncs and processed 249.7 deltas/s. These are
 three interleaved runs per version on a shared Apple M5 Pro running macOS,
 using real file syncs and counting the start and end events in each turn.
 

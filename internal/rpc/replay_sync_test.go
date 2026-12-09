@@ -1,13 +1,15 @@
 package rpc
 
 import (
+	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -108,7 +110,7 @@ func TestReplayStreamSyncAcrossRotation(t *testing.T) {
 			}
 		}
 		s.writeEvent(Event{Type: "thinking_delta", Text: "pending"})
-		device.setError(errors.New("device offline"))
+		device.setError(syscall.EAGAIN)
 		advanceReplayClock(replaySyncInterval)
 		checkHealth := func(want string) {
 			t.Helper()
@@ -134,7 +136,7 @@ func TestReplayStreamSyncAcrossRotation(t *testing.T) {
 		advanceReplayClock(replaySyncInterval)
 		checkHealth(replayHealthOK)
 		synced, _ = device.snapshot()
-		if synced.Size() != log.bytes {
+		if !os.SameFile(synced, current) || synced.Size() != log.bytes {
 			t.Fatalf("idle retry synced %d of %d bytes", synced.Size(), log.bytes)
 		}
 
@@ -156,6 +158,250 @@ func TestReplayStreamSyncAcrossRotation(t *testing.T) {
 		if err != nil || !known || evicted != 0 || capped != 0 || len(skipped) != 0 || len(events) != wantEvents ||
 			events[0].sequence != 1 || events[len(events)-1].sequence != lastSequence {
 			t.Fatalf("recovered stream: events=%d evicted=%d capped=%d skipped=%v known=%t error=%v", len(events), evicted, capped, skipped, known, err)
+		}
+	})
+}
+
+func TestActiveRenameKeepsReplaySyncRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, out := usageRegressionServer(t, false)
+		id := s.app.Store.ID
+		log, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = s.replayLog.close() }()
+		s.replayLog, s.replayLogID, s.connectionID = log, id, "stream"
+		var device replaySyncDevice
+		log.syncFile = device.syncFile
+		s.writeEvent(Event{Type: "turn_started"})
+		s.writeEvent(Event{Type: "text_delta", Text: "quiet before rename"})
+		device.setError(syscall.EAGAIN)
+		advanceReplayClock(time.Second)
+
+		rename := func() Response {
+			t.Helper()
+			out.Reset()
+			s.doControl(Request{ID: "rename", Type: "rename_session", Name: id, New: "renamed"})
+			var resp Response
+			if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+		if resp := rename(); resp.Type != "error" || !strings.Contains(resp.Error, "replay") {
+			t.Fatalf("rename during failed sync: %+v", resp)
+		}
+		if s.app.Store.ID != id || s.replayLog != log || s.replayLogHealth() != replayHealthFailed {
+			t.Fatalf("failed rename changed writer: session=%q health=%q", s.app.Store.ID, s.replayLogHealth())
+		}
+		device.setError(nil)
+		advanceReplayClock(time.Second)
+		if synced, n := device.snapshot(); n != 2 || synced.Size() != log.bytes || s.replayLogHealth() != replayHealthOK {
+			t.Fatalf("idle recovery after refused rename: syncs=%d durable=%v health=%q", n, synced, s.replayLogHealth())
+		}
+		if resp := rename(); resp.Type != "response" || s.app.Store.ID != "renamed" {
+			t.Fatalf("rename after sync: session=%q response=%+v", s.app.Store.ID, resp)
+		}
+		events, _, _, _, _, err := loadReplayLog("renamed", s.connectionID)
+		if err != nil || len(events) != 2 || !bytes.Contains(events[1].data, []byte("quiet before rename")) {
+			t.Fatalf("renamed replay: events=%d err=%v", len(events), err)
+		}
+	})
+}
+
+func TestReplayWritebackErrorNeedsFreshDurableEvidence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, out := usageRegressionServer(t, false)
+		id := s.app.Store.ID
+		log, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.close()
+		s.replayLog, s.replayLogID, s.connectionID = log, id, "stream"
+		original, err := log.file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var device replaySyncDevice
+		var loseWriteback, reported, refuseRepair atomic.Bool
+		log.syncFile = func(f *os.File) error {
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if loseWriteback.Load() && os.SameFile(info, original) {
+				if !reported.Swap(true) {
+					return &os.PathError{Op: "sync", Path: f.Name(), Err: syscall.EIO}
+				}
+				// The kernel has marked the dirty pages clean. Another sync
+				// succeeds without advancing the device's durable prefix.
+				return nil
+			}
+			if refuseRepair.Load() {
+				return syscall.ENOSPC
+			}
+			return device.syncFile(f)
+		}
+		s.writeEvent(Event{Type: "turn_started"})
+		s.writeEvent(Event{Type: "text_delta", Text: "original text"})
+		beforeLost := log.bytes
+		s.writeEvent(Event{Type: "thinking_delta", Text: "lost tail"})
+		loseWriteback.Store(true)
+		advanceReplayClock(time.Second)
+		if s.replayLogHealth() != replayHealthFailed {
+			t.Fatal("writeback failure was not reported")
+		}
+		// Discard the last dirty page and corrupt the preceding JSON payload
+		// while keeping its connection and sequence identifiable.
+		if err := log.file.Truncate(beforeLost); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(log.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		offset := bytes.Index(raw, []byte("original text"))
+		if offset < 0 {
+			t.Fatal("missing retained delta")
+		}
+		if _, err := log.file.WriteAt([]byte("damaged bytes"), int64(offset)); err != nil {
+			t.Fatal(err)
+		}
+		// A separate writer can append to the published file during the
+		// outage. The repair must preserve its record, too.
+		other, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other.syncFile = log.syncFile
+		if err := other.appendPreserving([]byte(`{"type":"turn_started","connection_id":"other","sequence":1}`), true); err != nil {
+			t.Fatal(err)
+		}
+		if err := other.close(); err != nil {
+			t.Fatal(err)
+		}
+		refuseRepair.Store(true)
+		advanceReplayClock(time.Second)
+		if synced, n := device.snapshot(); n != 1 || synced.Size() >= beforeLost || s.replayLogHealth() != replayHealthFailed {
+			t.Fatalf("failed repair advanced durability: syncs=%d durable=%v health=%q", n, synced, s.replayLogHealth())
+		}
+		refuseRepair.Store(false)
+		advanceReplayClock(time.Second)
+		published, err := os.Stat(log.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if synced, n := device.snapshot(); n != 2 || os.SameFile(original, published) || !os.SameFile(synced, published) || synced.Size() != published.Size() || s.replayLogHealth() != replayHealthOK {
+			t.Fatalf("repair durability: syncs=%d durable=%v published=%v health=%q", n, synced, published, s.replayLogHealth())
+		}
+		s.connectionID = "reader"
+		out.Reset()
+		s.handleQuery(Request{ID: "page", Type: "replay", ConnectionID: "stream", ResumeSession: id})
+		var resp struct {
+			Data replayPage `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		p := resp.Data
+		if !p.StreamTailMayBeMissing || !p.Truncated || !slices.Equal(p.SkippedSequences, []uint64{3}) ||
+			p.LatestSequence != 3 || p.NextAfterSequence != 3 || len(p.Events) != 2 || !bytes.Contains(p.Events[1], []byte("original text")) {
+			t.Fatalf("repaired page: %+v", p)
+		}
+		if events, _, _, _, known, err := loadReplayLog(id, "other"); err != nil || !known || len(events) != 1 {
+			t.Fatalf("concurrent writer after repair: events=%d known=%t err=%v", len(events), known, err)
+		}
+	})
+}
+
+func TestReplayWritebackRetryHonorsAnotherWritersRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := usageRegressionServer(t, false)
+		id := s.app.Store.ID
+		log, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.close()
+		s.replayLog, s.replayLogID, s.connectionID = log, id, "old"
+		origCap := replayLogByteCap
+		replayLogByteCap = 4096
+		defer func() { replayLogByteCap = origCap }()
+		var device replaySyncDevice
+		log.syncFile = device.syncFile
+		payload := strings.Repeat("x", 2700)
+		s.writeEvent(Event{Type: "text_delta", Text: payload})
+		device.setError(syscall.EIO)
+		advanceReplayClock(time.Second)
+		if s.replayLogHealth() != replayHealthFailed {
+			t.Fatal("expected a failed old writer")
+		}
+		newer, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer newer.close()
+		line, err := json.Marshal(Event{Type: "turn_started", ConnectionID: "new", Sequence: 1, Text: payload})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := newer.appendRotated(line, true, "new"); err != nil {
+			t.Fatal(err)
+		}
+		generation, err := newer.file.Stat()
+		if err != nil {
+			t.Fatal(err)
+		}
+		device.setError(nil)
+		advanceReplayClock(time.Second)
+		info, err := os.Stat(log.path)
+		if err != nil || !os.SameFile(info, generation) || s.replayLogHealth() != replayHealthOK {
+			t.Fatalf("retry replaced the new writer's generation: health=%s err=%v", s.replayLogHealth(), err)
+		}
+		if _, _, _, _, known, err := loadReplayLog(id, "old"); err != nil || known {
+			t.Fatalf("retired connection reappeared after rotation: known=%t err=%v", known, err)
+		}
+	})
+}
+
+func TestReplayHandoffPreservesWritebackGaps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, out := usageRegressionServer(t, false)
+		id := s.app.Store.ID
+		log, err := openReplayLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer log.close()
+		s.replayLog, s.replayLogID, s.connectionID = log, id, "stream"
+		var device replaySyncDevice
+		log.syncFile = device.syncFile
+		s.writeEvent(Event{Type: "turn_started"})
+		s.writeEvent(Event{Type: "text_delta", Text: "unconfirmed"})
+		s.writeEvent(Event{Type: "thinking_delta", Text: "also unconfirmed"})
+		device.setError(syscall.EIO)
+		advanceReplayClock(time.Second)
+		s.sealReplayBoundary("next")
+		if v := s.pendingViewLocked(id, "stream"); !v.sessionFailed || !slices.Equal(v.seqs, []uint64{2, 3}) {
+			t.Fatalf("handoff discarded the failed batch: %+v", v)
+		}
+		s.recoverQueuedLogsLocked()
+		s.connectionID, s.state.sessionID = "reader", "next"
+		out.Reset()
+		s.handleQuery(Request{ID: "page", Type: "replay", ConnectionID: "stream", ResumeSession: id})
+		var resp struct {
+			Data replayPage `json:"data"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		p := resp.Data
+		if !p.StreamTailMayBeMissing || !p.Truncated || p.ReplayLog != replayHealthOK ||
+			!slices.Equal(p.SkippedSequences, []uint64{2, 3}) || p.NextAfterSequence != 4 ||
+			len(p.Events) != 2 || !bytes.Contains(p.Events[1], []byte("replay_boundary")) {
+			t.Fatalf("retired writer's replay: %+v", p)
 		}
 	})
 }

@@ -5,6 +5,7 @@ package rpc
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 )
@@ -27,8 +28,19 @@ func lockReplay(f *os.File) (func(), error) {
 }
 
 func publishReplayFile(tmpName, path string) error {
-	return os.Rename(tmpName, path)
+	// Root.Rename requests POSIX replacement semantics on NTFS, so a
+	// reader or writer can keep its handle to the previous generation.
+	dir, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Rename(filepath.Base(tmpName), filepath.Base(path))
 }
+
+// The replacement file is flushed before publication. Windows does not
+// support a separate Sync on the read-only directory handle.
+func syncReplayDirectory(string) error { return nil }
 
 func checkReplayLinks(f *os.File) error {
 	var info syscall.ByHandleFileInformation

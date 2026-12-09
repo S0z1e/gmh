@@ -66,6 +66,8 @@ jobs:
       # native file/session/provider paths; bash requires a separate installation.
       - name: Portable native race suite
         run: go test -race ./internal/llm ./internal/config ./internal/session ./internal/toolargs ./internal/turnbudget ./internal/uimode ./internal/textutil ./internal/release -timeout=180s
+      - name: RPC replay sync and rotation
+        run: go test -race ./internal/rpc -run '^Test(ReplayAfterLosingUnsyncedStreamTail|ReplayStreamSyncAcrossRotation|ActiveRenameKeepsReplaySyncRetry|ReplayWritebackErrorNeedsFreshDurableEvidence)$' -timeout=180s
       - name: Build and launch native archive
         shell: pwsh
         run: |
