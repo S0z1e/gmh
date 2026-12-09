@@ -482,9 +482,21 @@
   job finishes. A background job outlives its turn: it keeps
   running after the turn settles until it exits on its
   own, times out, or is stopped, so a dev server started in one turn is still serving in the
-  next. Quitting (`/quit`, `/exit`, RPC `quit`) stops running and adopted jobs and saves their results; an explicit RPC `abort` cancels the active session's background jobs. On resume after a harness crash, verifiable live background jobs are safely
-  adopted with their remaining deadline enforced (and remaining verified descendants cleaned up when the leader exits across macOS, Linux, and Windows; on Linux, adopted job exit codes are unavailable and reported as `exit status unavailable`). Exited leaders with pending cleanup or surviving verified descendants have their group proof revalidated, clean up remaining descendants to finish `done` (or stay `running` and stoppable on transient failure), while reused PIDs or exited leaders without surviving verified groups are reported as `unknown` without replaying commands;
-  startup and `/jobs` also surface orphaned running jobs (including pending-cleanup groups whose leader exited) from other sessions in the same workspace, and `/jobs stop <id>` explicitly terminates an active/adopted job. Output files
+  next. Quitting (`/quit`, `/exit`, RPC `quit`) stops running and adopted jobs and saves their results; an explicit RPC `abort` cancels the active session's background jobs.
+  After a crash, the harness adopts verifiable live jobs and enforces their
+  remaining deadlines. On macOS, Linux, and Windows, it cleans up verified
+  descendants when the adopted leader exits.
+  On Linux, a job that finishes during downtime or after adoption reports its
+  numeric exit code if recovery can verify its signed completion record. Legacy
+  jobs, jobs killed by a signal, and jobs with missing or invalid records report
+  `exit status unavailable`. See the [background job guide](background-bash.md).
+  If a leader has already exited with cleanup pending or verified descendants
+  still running, recovery revalidates the group and finishes cleanup before
+  marking the job `done`. A transient cleanup failure leaves the job `running`
+  and stoppable. If the PID was reused or no verified group survives, recovery
+  marks the job `unknown` when it lacks valid completion evidence. Recovery
+  never replays commands.
+  Startup and `/jobs` also surface orphaned running jobs (including pending-cleanup groups whose leader exited) from other sessions in the same workspace, and `/jobs stop <id>` explicitly terminates an active/adopted job. Output files
   cap at 64 MiB: past that the run is killed and the call fails, so
   a spewing command cannot fill the disk.
 - Events: the agent loop emits an event stream (`text_delta`,
