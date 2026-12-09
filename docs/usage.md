@@ -299,10 +299,16 @@
    sent SIGKILL. A heartbeat refreshed during that wait stops the steal. The steal can
    still fail when that process does not release the lock. A Linux record written before
    boot IDs, containing only start ticks, is unproven while that PID exists and is not
-   signalled, whether or not the ticks still match. If identity
-   cannot be proven,
-   including on Windows when the PID cannot be opened or its creation time and image
-   path cannot be read, or the recorded identity does not match, the steal is refused.
+   signalled, whether or not the ticks still match. On Windows, if access is denied
+   while checking identity or terminating a verified owner, the same request waits
+   up to two seconds to acquire the kernel writer lock. If it succeeds, it resumes
+   the existing session. If the lock stays busy, the error names the denied operation.
+   Sign in as the account running the session and use `/quit` in its harness terminal
+   (or have its RPC client send `{"type":"quit"}`). If the writer is unresponsive,
+   open Task Manager from that account at the writer's elevation. Identify the
+   harness instance by its workspace and command line before ending it.
+   Then run `harness --resume <id>` from the
+   original workspace with the same session home. Leave the lock file in place.
    A PID that no longer exists is a dead owner and may be recovered without a signal.
    RPC `resume_session` refuses the same way; `steal_session` is the confirmed handoff.
    Symlink aliases of the same directory are accepted.
@@ -320,8 +326,8 @@
   and state. `/sessions` lists the sessions (newest first, with message
   count and the first user message as a preview; the current one is
   marked `*`); `/resume <id>` switches to one and reports the busy error when
-   another process holds it, `/steal <id>` asks and then takes a proven stalled
-   or dead owner, `/rename <old> <new>`
+  another process holds it. `/steal <id>` asks for confirmation before a writer
+  handoff and may terminate a verified stalled owner. `/rename <old> <new>`
   renames one (transcript, audit sidecar and pre-compact archives
   follow). `/model` lists the configured models; `/model <provider>/<model>`
   (or a bare model id) switches model mid-session — the client is

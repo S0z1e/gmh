@@ -44,8 +44,8 @@ type Params struct {
 	Resume        string
 	RebindSession bool // direct startup consent, only valid with Resume
 	// Steal takes over a busy writer before opening Resume. It is a direct
-	// user choice (CLI --steal or an answered TUI/REPL prompt) and is refused
-	// when the owner's process identity cannot be proven.
+	// user choice (CLI --steal or an answered TUI/REPL prompt). Terminating
+	// a live writer requires proof of identity and a stale heartbeat.
 	Steal     bool
 	SessionID string
 	// Provider selects a provider entry from the config file
@@ -1317,7 +1317,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 // name a session file; a missing one is an error, not a new session.
 // A session another process is writing returns ErrSessionBusy. Pass steal
 // only after the user confirms: the lock is taken and the session reopened
-// as one handoff, or the steal is refused when ownership cannot be proven.
+// as one handoff. A live owner must be proven before it may be signalled.
 func (a *App) LoadSession(id string) ([]llm.Message, error) {
 	return a.loadSession(id, false, false)
 }
@@ -1707,7 +1707,7 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		if err != nil {
 			r.Print("[error] %v", err)
 			if errors.Is(err, session.ErrSessionBusy) {
-				r.Print("Session %s is open for writing. /resume does not take it. Use /steal %s and confirm to take a proven stalled or dead owner.", id, id)
+				r.Print("Use /steal %s to confirm a writer handoff. This may terminate a verified stalled owner.", id)
 			}
 			return false
 		}
@@ -1717,7 +1717,7 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 	if line == "/steal" || strings.HasPrefix(line, "/steal ") {
 		id := strings.TrimSpace(strings.TrimPrefix(line, "/steal"))
 		if id == "" {
-			r.Print("Usage: /steal <id> (confirms, then takes a busy session whose owner is proven stalled or dead).")
+			r.Print("Usage: /steal <id> (confirm a writer handoff, which may terminate a verified stalled owner).")
 			return false
 		}
 		if r.ConfirmSteal == nil {

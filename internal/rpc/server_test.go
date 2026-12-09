@@ -30,12 +30,13 @@ import (
 // fakeStep is one scripted LLM reply, mirroring /tmp/tui-shot/
 // mock_openai.py: each POST advances one step, the last repeats.
 type fakeStep struct {
-	kind     string // "tool" or "text"
-	tool     string
-	args     map[string]any
-	text     string
-	thinking string // reasoning_content deltas, streamed before text
-	delay    time.Duration
+	kind            string // "tool" or "text"
+	tool            string
+	args            map[string]any
+	additionalTools []fakeStep // subsequent calls in the same assistant batch
+	text            string
+	thinking        string // reasoning_content deltas, streamed before text
+	delay           time.Duration
 }
 
 func sseChunk(delta map[string]any, finish string, usage map[string]any) string {
@@ -76,19 +77,18 @@ func fakeHandler(t *testing.T, steps []fakeStep) http.HandlerFunc {
 		var out strings.Builder
 		switch step.kind {
 		case "tool":
-			argsJSON, _ := json.Marshal(step.args)
-			out.WriteString(sseChunk(map[string]any{"tool_calls": []map[string]any{{
-				"index": 0, "id": "call_mock1", "type": "function",
-				"function": map[string]any{"name": step.tool, "arguments": ""},
-			}}}, "", nil))
-			for i := 0; i < len(argsJSON); i += 3 {
-				end := i + 3
-				if end > len(argsJSON) {
-					end = len(argsJSON)
-				}
+			for index, call := range append([]fakeStep{step}, step.additionalTools...) {
+				argsJSON, _ := json.Marshal(call.args)
 				out.WriteString(sseChunk(map[string]any{"tool_calls": []map[string]any{{
-					"index": 0, "function": map[string]any{"arguments": string(argsJSON[i:end])},
+					"index": index, "id": fmt.Sprintf("call_mock%d", index+1), "type": "function",
+					"function": map[string]any{"name": call.tool, "arguments": ""},
 				}}}, "", nil))
+				for i := 0; i < len(argsJSON); i += 3 {
+					end := min(i+3, len(argsJSON))
+					out.WriteString(sseChunk(map[string]any{"tool_calls": []map[string]any{{
+						"index": index, "function": map[string]any{"arguments": string(argsJSON[i:end])},
+					}}}, "", nil))
+				}
 			}
 			out.WriteString(sseChunk(map[string]any{}, "tool_calls", usage))
 		default:
@@ -116,6 +116,7 @@ func fakeHandler(t *testing.T, steps []fakeStep) http.HandlerFunc {
 type driver struct {
 	t      *testing.T
 	inW    *io.PipeWriter
+	outR   *io.PipeReader
 	events chan map[string]any
 	// pending holds events a waitFor read ahead of the wait that
 	// asked for them. The server's reader goroutine (responses)
@@ -135,6 +136,7 @@ func startDriver(t *testing.T, a *app.App, runner *app.Runner) *driver {
 	d := &driver{
 		t:      t,
 		inW:    inW,
+		outR:   outR,
 		events: make(chan map[string]any, 200),
 		done:   make(chan error, 1),
 	}
