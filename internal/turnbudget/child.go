@@ -103,19 +103,16 @@ func (a *ChildAllowance) checkUsage(now time.Time, dispatch bool) error {
 	return nil
 }
 
-// CheckDispatch gates another provider attempt (n == 0) or an entire tool
-// batch. A refused batch consumes no slots in the shared tracker.
-func (a *ChildAllowance) CheckDispatch(now time.Time, n int64) error {
+// CheckDispatch checks usage and the unreserved slots needed for an operation.
+// An approval for an already-reserved tool needs zero additional slots.
+func (a *ChildAllowance) CheckDispatch(now time.Time, requiredSlots int64) error {
 	if err := a.checkUsage(now, true); err != nil {
 		return err
 	}
 	used := a.parent.state.ToolCalls - a.startTools
 	remaining := a.tools - used
-	if remaining <= 0 {
-		return &ChildStop{"child_tool_limit", fmt.Sprintf("no child tool slots remain (%d of %d used)", used, a.tools)}
-	}
-	if n > remaining {
-		return &ChildStop{"child_tool_limit", fmt.Sprintf("requested %d tool calls with %d child slots remaining", n, remaining)}
+	if requiredSlots > remaining {
+		return &ChildStop{"child_tool_limit", fmt.Sprintf("need %d tool slots with %d child slots remaining", requiredSlots, remaining)}
 	}
 	return nil
 }

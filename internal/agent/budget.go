@@ -196,7 +196,7 @@ func (c *Config) budgetError() error {
 	return r.childFailure
 }
 
-func (r *turnResources) checkChildDispatch(toolCalls int64) error {
+func (r *turnResources) checkChildDispatch(requiredSlots int64) error {
 	if r.child == nil {
 		return nil
 	}
@@ -204,12 +204,17 @@ func (r *turnResources) checkChildDispatch(toolCalls int64) error {
 		return err
 	}
 	if r.childFailure == nil {
-		r.childFailure = r.child.CheckDispatch(time.Now(), toolCalls)
+		r.childFailure = r.child.CheckDispatch(time.Now(), requiredSlots)
 	}
 	return r.childFailure
 }
 
 func (c *Config) budgetRequest() error {
+	// Admission and each new investigation step require a free child slot.
+	return c.budgetRequestWithChildSlots(1)
+}
+
+func (c *Config) budgetRequestWithChildSlots(requiredSlots int64) error {
 	if err := c.budgetError(); err != nil {
 		return err
 	}
@@ -218,7 +223,7 @@ func (c *Config) budgetRequest() error {
 			r.failure = err
 			return err
 		}
-		return r.checkChildDispatch(0)
+		return r.checkChildDispatch(requiredSlots)
 	}
 	return nil
 }
