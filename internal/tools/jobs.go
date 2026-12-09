@@ -1325,10 +1325,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 			}
 		}
 		if audit != nil {
-			entry := AuditEntry{InvocationID: job.InvocationID, ToolCallID: job.ToolCallID, TS: time.Now(), Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: code}
-			if err != nil {
-				entry.Error = err.Error()
-			}
+			entry := bashExecutionAudit(a.Command, code, err)
+			entry.TS = time.Now()
+			entry.InvocationID, entry.ToolCallID = job.InvocationID, job.ToolCallID
 			audit(entry)
 		}
 		job.finish(JobResult{Output: out, Err: err, ExitCode: code, Preview: preview})
@@ -1548,18 +1547,9 @@ func (j *Job) finishAdoptedWithAuditOptions(r JobResult, retryDeletes bool, forR
 		}
 	}, func() {
 		if auditFn != nil {
-			entry := AuditEntry{
-				InvocationID: invID,
-				ToolCallID:   callID,
-				TS:           time.Now(),
-				Kind:         "bash",
-				Tool:         "bash",
-				Args:         truncate(cmd, 500),
-				ExitCode:     auditCode,
-			}
-			if auditErr != nil {
-				entry.Error = auditErr.Error()
-			}
+			entry := bashExecutionAudit(cmd, auditCode, auditErr)
+			entry.TS = time.Now()
+			entry.InvocationID, entry.ToolCallID = invID, callID
 			auditFn(entry)
 		}
 	})

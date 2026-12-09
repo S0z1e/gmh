@@ -10,8 +10,7 @@ const (
 	AuditKindDenied       = "denied"
 )
 
-// Audit disposition constants classify the structured outcome of an approval,
-// continuation, or denial audit record without parsing free-form error text.
+// Audit disposition constants classify structured audit outcomes.
 const (
 	AuditDispositionApproved = "approved"
 	AuditDispositionDenied   = "denied"
@@ -19,8 +18,7 @@ const (
 	AuditDispositionErrored  = "errored"
 )
 
-// Audit outcome source constants identify what produced an approval,
-// continuation, or denial outcome.
+// Audit outcome source constants identify what produced an audit outcome.
 const (
 	AuditSourceUser          = "user"
 	AuditSourceReviewer      = "reviewer"
@@ -55,6 +53,18 @@ type AuditEntry struct {
 
 	ToolCallID   string `json:"tool_call_id,omitempty"`
 	InvocationID string `json:"invocation_id,omitempty"`
+}
+
+func bashExecutionAudit(command string, exitCode int, err error) AuditEntry {
+	entry := AuditEntry{Kind: AuditKindBash, Tool: "bash", Args: truncate(command, 500), ExitCode: exitCode}
+	if err != nil {
+		entry.Error = err.Error()
+		if IsTimeout(err) {
+			entry.Disposition = AuditDispositionTimedOut
+			entry.OutcomeSource = AuditSourceTimeout
+		}
+	}
+	return entry
 }
 
 // AuditClassification is the normalized classification of an AuditEntry,
