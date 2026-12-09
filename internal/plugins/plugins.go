@@ -57,6 +57,8 @@ const (
 	DefaultMemoryLimit = 16 << 20
 	// DefaultCallTimeout bounds one plugin tool call.
 	DefaultCallTimeout = 10 * time.Second
+	// initialLoadTimeout bounds discovery and initialization of one enabled plugin.
+	initialLoadTimeout = 5 * time.Second
 	// interruptGrace is how long Call waits for a runaway call to stop
 	// after Interrupt before giving up on the runtime.
 	interruptGrace = 5 * time.Second
@@ -317,7 +319,7 @@ func Load(root string, disabled []string) (*Registry, []error) {
 				if !en.IsDir() {
 					continue
 				}
-				reg.infos = append(reg.infos, describe(filepath.Join(dir, en.Name()), en.Name(), "disabled", "plugin loading disabled (HARNESS_PLUGINS=0)"))
+				reg.infos = append(reg.infos, describeDisabled(filepath.Join(dir, en.Name()), en.Name(), "plugin loading disabled (HARNESS_PLUGINS=0)"))
 			}
 		}
 		return reg, nil
@@ -339,15 +341,17 @@ func Load(root string, disabled []string) (*Registry, []error) {
 		seen[en.Name()] = true
 		pdir := filepath.Join(dir, en.Name())
 		if disabledSet[en.Name()] {
-			reg.infos = append(reg.infos, describe(pdir, en.Name(), "disabled", ""))
+			reg.infos = append(reg.infos, describeDisabled(pdir, en.Name(), ""))
 			continue
 		}
-		p, err := loadOne(context.Background(), reg, pdir)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("plugin %s: %w", en.Name(), err))
-			reg.infos = append(reg.infos, describe(pdir, en.Name(), "skipped", err.Error()))
+		result := loadInitial(pdir)
+		if result.err != nil {
+			errs = append(errs, fmt.Errorf("plugin %s: %w", en.Name(), result.err))
+			reg.infos = append(reg.infos, result.manifest.info(en.Name(), "skipped", result.err.Error()))
 			continue
 		}
+		p := result.plugin
+		p.registry = reg
 		for _, t := range p.tools {
 			if _, ok := reg.byTool[t.Name]; ok {
 				errs = append(errs, fmt.Errorf("plugin %s: tool %q is already registered by another plugin, skipped", p.Name, t.Name))
@@ -363,7 +367,7 @@ func Load(root string, disabled []string) (*Registry, []error) {
 			reg.byCommand[c.Name] = c
 		}
 		reg.plugins = append(reg.plugins, p)
-		info := Info{Name: p.Name, Version: p.Version, Description: p.Description, Tools: []string{}, State: "loaded"}
+		info := result.manifest.info(en.Name(), "loaded", "")
 		for _, t := range p.tools {
 			if reg.byTool[t.Name] == t {
 				info.Tools = append(info.Tools, t.Name)
@@ -379,32 +383,80 @@ func Load(root string, disabled []string) (*Registry, []error) {
 	return reg, errs
 }
 
-// describe builds the Info for a plugin that never loaded: the
-// manifest's name/version/description when plugin.json parses, the
-// directory name otherwise (version/description empty).
-func describe(dir, dirName, state, reason string) Info {
-	info := Info{Name: dirName, Tools: []string{}, State: state, Reason: reason}
-	if raw, err := os.ReadFile(filepath.Join(dir, "plugin.json")); err == nil {
-		var m Manifest
-		if err := json.Unmarshal(raw, &m); err == nil {
-			if m.Name != "" {
-				info.Name = m.Name
-			}
-			info.Version = m.Version
-			info.Description = m.Description
-		}
-	}
-	return info
+func describeDisabled(dir, dirName, reason string) Info {
+	m, _ := readManifest(dir)
+	return m.info(dirName, "disabled", reason)
 }
 
-func loadOne(ctx context.Context, reg *Registry, dir string) (*Plugin, error) {
+func (m Manifest) info(dirName, state, reason string) Info {
+	name := m.Name
+	if name == "" {
+		name = dirName
+	}
+	return Info{Name: name, Version: m.Version, Description: m.Description, Tools: []string{}, State: state, Reason: reason}
+}
+
+func readManifest(dir string) (Manifest, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "plugin.json"))
 	if err != nil {
-		return nil, fmt.Errorf("read plugin.json: %w", err)
+		return Manifest{}, fmt.Errorf("read plugin.json: %w", err)
 	}
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("plugin.json: %w", err)
+		return Manifest{}, fmt.Errorf("plugin.json: %w", err)
+	}
+	return m, nil
+}
+
+type loadResult struct {
+	plugin   *Plugin
+	manifest Manifest
+	err      error
+}
+
+// Tests can hold a completed initial load before it hands back its registrations.
+var initializeAtStartup = loadOne
+
+func loadInitial(dir string) loadResult {
+	deadline := time.Now().Add(initialLoadTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	done := make(chan loadResult)
+	go func() {
+		// A blocked host call may outlive Setup. Keep the live registry out
+		// of reach until this candidate is accepted by the discovery loop.
+		result := initializeAtStartup(ctx, nil, dir)
+		if time.Now().Before(deadline) {
+			select {
+			case done <- result:
+				return
+			case <-ctx.Done():
+			}
+		}
+		if result.plugin != nil {
+			closeRuntime(result.plugin.rt)
+		}
+	}()
+	select {
+	case result := <-done:
+		return result
+	case <-ctx.Done():
+		return loadResult{err: fmt.Errorf("initial load timed out after %s: %w", initialLoadTimeout, ctx.Err())}
+	}
+}
+
+func loadOne(ctx context.Context, reg *Registry, dir string) loadResult {
+	m, err := readManifest(dir)
+	if err != nil {
+		return loadResult{err: err}
+	}
+	p, err := loadEntry(ctx, reg, dir, m)
+	return loadResult{plugin: p, manifest: m, err: err}
+}
+
+func loadEntry(ctx context.Context, reg *Registry, dir string, m Manifest) (*Plugin, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err := validateManifest(m); err != nil {
 		return nil, err
@@ -426,6 +478,9 @@ func loadOne(ctx context.Context, reg *Registry, dir string) (*Plugin, error) {
 	src, err := os.ReadFile(filepath.Join(dir, entry))
 	if err != nil {
 		return nil, fmt.Errorf("read entry %q: %w", m.Entry, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	var mod *moejs.Module
 	if ext == ".ts" {
@@ -1243,7 +1298,7 @@ func (p *Plugin) noteLeakedReusable(rt *moejs.Runtime, done chan callResult) *le
 	return lc
 }
 
-func (p *Plugin) noteLeakedReload(done <-chan reloadResult) {
+func (p *Plugin) noteLeakedReload(done <-chan loadResult) {
 	p.trackLeaked(func() *moejs.Runtime {
 		res := <-done
 		if res.plugin != nil {
@@ -1354,17 +1409,16 @@ func (p *Plugin) restartLocked(ctx context.Context) error {
 	// we wait at most reloadStopGrace so a blocking host call cannot hang a
 	// caller without a deadline or pin the detached-rebuild window forever.
 	loadCtx, cancel := context.WithTimeout(context.Background(), interruptGrace)
-	done := make(chan reloadResult, 1)
+	done := make(chan loadResult, 1)
 	reg, dir := p.registry, p.Dir
 	obs := p.restartObserver
 	go func() {
 		if obs != nil {
 			obs.beforeLoad()
 		}
-		fresh, err := loadOne(loadCtx, reg, dir)
-		done <- reloadResult{fresh, err}
+		done <- loadOne(loadCtx, reg, dir)
 	}()
-	var result reloadResult
+	var result loadResult
 	select {
 	case result = <-done:
 		cancel()
@@ -1439,13 +1493,6 @@ func (p *Plugin) discardRestart(fresh *Plugin) {
 	fmt.Fprintf(os.Stderr, "warning: plugin %s runtime restart discarded after cancellation\n", p.Name)
 }
 
-// reloadResult is one loadOne attempt. The caller and the late joiner share
-// this type so a cancelled rebuild can still be received.
-type reloadResult struct {
-	plugin *Plugin
-	err    error
-}
-
 func (p *Plugin) detachBusy() bool {
 	p.detachMu.Lock()
 	defer p.detachMu.Unlock()
@@ -1517,8 +1564,8 @@ func formatRetryWait(d time.Duration) string {
 // including a success, which is not installed. If the load still has not
 // returned after reloadStopGrace, it is tracked as leaked, the single-flight
 // flag is cleared, and the outcome is published.
-func (p *Plugin) finishRestart(done <-chan reloadResult, cancel context.CancelFunc, loadCtx context.Context, stopDeadline time.Time) {
-	var result reloadResult
+func (p *Plugin) finishRestart(done <-chan loadResult, cancel context.CancelFunc, loadCtx context.Context, stopDeadline time.Time) {
+	var result loadResult
 	var timedOut bool
 	select {
 	case result = <-done:

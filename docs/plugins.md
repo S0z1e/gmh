@@ -59,10 +59,15 @@ permanent unavailability. At most four abandoned calls or stuck loads
 may be unwinding at once, and that cap lifts as soon as one of them
 finishes, even after the ten-minute window has elapsed.
 
-A bad plugin is skipped with a warning on stderr and never fails
-startup; a missing
-plugins directory loads nothing, no error. Kill switch:
-`HARNESS_PLUGINS=0` (or `false`) disables plugin loading entirely.
+At startup, each enabled plugin has five seconds to read its manifest and
+entry, compile, and finish initialization. If it times out, discovery
+continues with the next plugin. The warning on stderr and the skipped-plugin
+listing show the plugin name and timeout. Registrations from a skipped
+plugin are discarded even if its initializer finishes later.
+
+Other load errors also skip the plugin with a warning on stderr. A missing
+plugins directory loads nothing. Set `HARNESS_PLUGINS=0` (or `false`) to
+disable plugin loading entirely.
 
 Disable one plugin in the config file (global or project; a project
 section replaces the global one):
