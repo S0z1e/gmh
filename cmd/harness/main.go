@@ -53,7 +53,10 @@ func main() {
 	flag.Var(&images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
 	flag.Var(&files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
 	flag.Parse()
-	if len(flag.Args()) > 0 {
+	if flag.NArg() > 0 {
+		if *printMode != "" {
+			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: harness -root /path/to/project -p \"your task\"", flag.Arg(0)))
+		}
 		switch flag.Arg(0) {
 		case "usage-repair":
 			runUsageRepair(flag.Args()[1:])
