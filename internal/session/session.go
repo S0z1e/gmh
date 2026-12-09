@@ -251,7 +251,7 @@ func createAutoStore(dir, base string, preflight func(*os.File, bool) error) (*S
 	}
 }
 
-func newStore(id string, existing bool, preflight func(*os.File, bool) error) (*Store, error) {
+func newStore(id string, existing bool, preflight func(*os.File, bool) error, visit func([]byte, llm.Message)) (*Store, error) {
 	if id != "" {
 		if err := ValidateSessionID(id); err != nil {
 			return nil, err
@@ -268,7 +268,7 @@ func newStore(id string, existing bool, preflight func(*os.File, bool) error) (*
 	if err != nil {
 		return nil, err
 	}
-	store, err := finishStore(id, existing, writer, preflight)
+	store, err := finishStore(id, existing, writer, preflight, visit)
 	if err != nil {
 		writer.Close()
 		return nil, err
@@ -278,7 +278,7 @@ func newStore(id string, existing bool, preflight func(*os.File, bool) error) (*
 
 // finishStore does not close writer. The caller closes it on failure; on
 // success the returned store owns it.
-func finishStore(id string, existing bool, writer *os.File, preflight func(*os.File, bool) error) (*Store, error) {
+func finishStore(id string, existing bool, writer *os.File, preflight func(*os.File, bool) error, visit func([]byte, llm.Message)) (*Store, error) {
 	path := filepath.Join(Dir(), id+".jsonl")
 	if err := checkTranscriptPath(path); err != nil {
 		return nil, err
@@ -307,24 +307,11 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 			return nil, err
 		}
 	}
-	var pending pendingSubtask
-	if err := recoverTail(f, pending.observe); err != nil {
+	if err := recoverTail(f, visit); err != nil {
 		f.Close()
 		return nil, err
 	}
 	s := &Store{ID: id, Path: path, file: f, writer: writer}
-	if pending.start.Role != "" {
-		// We hold the writer lease. The original parent can no longer publish
-		// this result, even if its child transcript contains a draft answer.
-		data, err := json.Marshal(unsettledSubtask(pending.start, true))
-		if err == nil {
-			err = s.writeRecord(data)
-		}
-		if err != nil {
-			f.Close()
-			return nil, fmt.Errorf("recover interrupted subtask: %w", err)
-		}
-	}
 	s.stopHeartbeat = startWriterHeartbeat(writer)
 	return s, nil
 }
@@ -795,6 +782,9 @@ func loadTranscript(id, path string) ([]llm.Message, error) {
 		}
 		if m.Role == invocationMarkerRole {
 			replayErr = applyInvocation(msgs, m.ToolInvocations)
+			return
+		}
+		if m.Role == subtaskFinalRole {
 			return
 		}
 		if m.Role == clearMarkerRole || m.Role == compactMarkerRole {
