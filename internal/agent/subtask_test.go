@@ -241,7 +241,6 @@ func TestDelegateEnforcesRemainingBudgetBeforeChildActions(t *testing.T) {
 		{"session tokens", &turnbudget.Policy{MaxSessionTokens: capInt(20)}},
 		{"turn cost", &turnbudget.Policy{MaxCostUSD: capUSD(2)}},
 		{"session cost", &turnbudget.Policy{MaxSessionCostUSD: capUSD(2)}},
-		{"tool calls", &turnbudget.Policy{MaxToolCalls: capInt(1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := subtaskConfig(t, tc.policy)

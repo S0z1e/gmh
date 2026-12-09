@@ -55,14 +55,14 @@ func (m *turnMeter) checkJobLaunch(running int64) error {
 
 type turnResources struct {
 	*turnMeter
-	child             *turnbudget.ChildAllowance
-	childCtx          context.Context
-	childFailure      error
-	emittedErr        error
-	recorded, emitted bool
-	warned            bool
-	settled           bool
-	text              string
+	child        *turnbudget.ChildAllowance
+	childCtx     context.Context
+	childFailure error
+	emittedErr   error
+	recorded     bool
+	warned       bool
+	settled      bool
+	text         string
 }
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
@@ -409,7 +409,7 @@ func (c *Config) budgetTerminal(e Event) Event {
 	if strings.TrimSpace(e.Text) != "" {
 		text += "\n\nLast response:\n" + e.Text
 	}
-	r.emitted, r.text, r.emittedErr = true, text, err
+	r.text, r.emittedErr = text, err
 	c.LastTerminalReason = reason
 	e.Kind, e.Err, e.Text, e.TerminalReason, e.TaskOutcome = EventError, err, text, reason, OutcomeIncomplete
 	return e
@@ -426,7 +426,7 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 			c.emit(Event{Kind: EventError, Err: err, Text: *text, TerminalReason: TerminalError})
 		}
 	}
-	if r.emitted {
+	if r.emittedErr != nil {
 		*text, *runErr = r.text, r.emittedErr
 	}
 	if r.tracker != nil {

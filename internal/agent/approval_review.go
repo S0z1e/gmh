@@ -107,6 +107,13 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	if err := c.budgetError(); err != nil {
 		return false, "", err
 	}
+	// Approval is a billed request between reserving a batch and dispatching
+	// its tool. It can use the exact remaining child token or cost allowance.
+	if c.resources != nil && c.resources.child != nil {
+		if err := c.budgetRequest(); err != nil {
+			return false, "", err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return false, "", err
 	}

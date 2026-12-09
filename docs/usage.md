@@ -228,7 +228,7 @@
     the same policy as `ask-for-approval`. `auto` skips routine prompts and
     still asks for protected writes and host Git status under `--sandbox`.
 - Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, the system prompt and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
-  By default the parent waits for the child. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus the usual tool-free final attempt at the limit. Provider calls and tool reservations use the parent's remaining turn and session budgets.
+  By default the parent waits for the child. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus one tool-free final attempt if its allowance permits.
   The parent receives the invocation ID, status, transcript path and up to 4096 UTF-8 bytes of result text. Cancelling the turn also cancels its child. RPC clients can cancel just the child.
   Compaction retains at most one `result` field across delegated receipts in the parent context, up to 4096 UTF-8 bytes in total. When compaction omits an older answer, the receipt keeps its transcript path and sets `truncated` to `true`.
   The child saves the terminal receipt after result hooks run. Reopening the parent restores that receipt once, even if the process stopped just before recording the delivery. A child with only a draft answer is marked `interrupted` with its transcript path. Recovery uses the previously recorded usage.
@@ -245,15 +245,21 @@
   Aborting the turn, reaching a step or budget limit, or shutting down cancels
   remaining children and settles them in their original session. A queued
   session switch runs after that turn settles.
-- All concurrent children share the same turn and session budgets. When the
-  first child starts, the harness reserves half of the remaining token, priced
-  cost and tool-call capacity for the parent, rounding the parent's token and
-  tool counts up. The two background slots divide the child share. A completed
-  child releases its unused allowance. A parent that uses up its own available
-  capacity waits for a child's reservation when that can free enough capacity.
-  Actual provider usage is recorded once per attempt and can exceed the amount
-  available when the request was admitted. Subsequent admissions use the
-  reconciled balance.
+- Each child has up to 64,000 reported tokens, 32 tool calls and two minutes,
+  limited further by the parent’s remaining turn and session budgets. A child
+  gets at most half the time remaining before the earliest turn or caller deadline.
+  When the first child starts, half the remaining token, tool-call and priced
+  spending capacity is reserved for the parent, rounding its token and tool
+  counts up. The two background slots divide the child share. A child with
+  insufficient headroom or an unpriced active dollar cap returns a reason
+  before sending its first provider request.
+- Requests, retries, approval reviews and tool-free final attempts count once
+  toward the shared meter. Each tool batch must fit in full. An exact-cap
+  final answer can succeed. When a child's local limit, deadline or incomplete
+  usage stops it, the parent can use its remaining capacity. If some of that
+  capacity is reserved for other investigations, the parent waits for them to
+  reconcile or release it. Provider usage arrives after dispatch, so an
+  in-flight request can overshoot its allowance. The full charge is retained.
 - Editing: `edit` takes either `oldText` (must match exactly once —
   a failed match names the closest lines, so the call can be fixed
   instead of re-reading the file) or `startLine`/`endLine` (1-based,
