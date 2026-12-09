@@ -116,6 +116,7 @@ func fakeHandler(t *testing.T, steps []fakeStep) http.HandlerFunc {
 type driver struct {
 	t      *testing.T
 	inW    *io.PipeWriter
+	outR   *io.PipeReader
 	events chan map[string]any
 	// pending holds events a waitFor read ahead of the wait that
 	// asked for them. The server's reader goroutine (responses)
@@ -135,6 +136,7 @@ func startDriver(t *testing.T, a *app.App, runner *app.Runner) *driver {
 	d := &driver{
 		t:      t,
 		inW:    inW,
+		outR:   outR,
 		events: make(chan map[string]any, 200),
 		done:   make(chan error, 1),
 	}

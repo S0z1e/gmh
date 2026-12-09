@@ -16,6 +16,8 @@ import (
 const maxSubtaskSteps = 8
 const maxSubtaskResultBytes = 4096
 
+var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
+
 // The parent waits on the same goroutine. Only cancellation crosses threads.
 type activeSubtask struct {
 	mu     sync.Mutex
@@ -91,9 +93,8 @@ func (c *Config) investigation(store *session.Store) *Config {
 }
 
 // A delivered report is a successful tool invocation even when the child was
-// cancelled or hit its own step limit. A storage failure or a detached dialog
-// also stops the parent after it saves the child's status and reference.
-func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, stopParent, toolErr error) {
+// cancelled or hit its own step limit. Storage failures stop the parent.
+func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, persistErr, toolErr error) {
 	if c.Session == nil || c.Exec == nil {
 		return res, nil, errors.New("delegation requires a workspace and a parent session")
 	}
@@ -103,11 +104,12 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	}
 	store, err := c.Session.NewSubtask()
 	if err != nil {
-		return res, nil, fmt.Errorf("create subtask transcript: %w", err)
+		err = fmt.Errorf("create subtask transcript: %w", err)
+		return res, err, err
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
-			stopParent = fmt.Errorf("close subtask transcript: %w", err)
+			persistErr = fmt.Errorf("close subtask transcript: %w", err)
 		}
 	}()
 	history := []llm.Message{{Role: "user", Kind: "task", Content: args.Task}}
@@ -131,8 +133,12 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 
 	report := session.SubtaskResult{Status: "completed", Transcript: store.Path, Reason: string(child.LastTerminalReason)}
 	switch {
-	case errors.Is(cancelErr, context.Canceled), errors.Is(runErr, ErrApprovalDetached):
+	case errors.Is(runErr, ErrApprovalDetached):
+		report.Status, report.Reason = "cancelled", "approval_detached"
+	case errors.Is(cancelErr, context.Canceled):
 		report.Status, report.Reason = "cancelled", string(TerminalAbort)
+	case errors.Is(runErr, errSubtaskApprovalUnavailable):
+		report.Status, report.Reason = "cancelled", "approval_unavailable"
 	case runErr != nil || cancelErr != nil:
 		report.Status = "failed"
 		if answer == "" && runErr != nil {
@@ -144,9 +150,5 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	}
 	report.Result = textutil.Prefix(answer, maxSubtaskResultBytes)
 	report.Truncated = len(report.Result) < len(answer)
-	stopParent = child.persistErr
-	if stopParent == nil && errors.Is(runErr, ErrApprovalDetached) {
-		stopParent = runErr
-	}
-	return tools.ToolResult{Text: report.Text(), OutputFile: store.Path, Truncated: report.Truncated}, stopParent, nil
+	return tools.ToolResult{Text: report.Text(), OutputFile: store.Path, Truncated: report.Truncated}, child.persistErr, nil
 }
