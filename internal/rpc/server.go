@@ -4317,7 +4317,7 @@ func criticalReplayType(data []byte) bool {
 // dropped deltas is not itself dropped.
 func criticalEventType(typ string) bool {
 	switch typ {
-	case "turn_started", "tool_start", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
+	case "turn_started", "tool_start", "subtask_started", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
 		return true
 	default:
 		return false

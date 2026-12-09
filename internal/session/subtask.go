@@ -1,13 +1,56 @@
 package session
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 
 	"minimalharness/internal/llm"
 )
 
 const SubtaskResultKind = "subtask_result"
 const subtaskStartRole = "__subtask_started__"
+const subtaskDir = "subtasks"
+
+// NewSubtask creates a foreground transcript in the parent's stable output
+// family. The parent owns the writer lease and the lifetime of the attachment.
+func (s *Store) NewSubtask() (*Store, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.file == nil {
+		return nil, os.ErrClosed
+	}
+	unlock, err := lockManagement()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	family, path, err := s.openUsageFamilyRootLocked(true)
+	if err != nil {
+		return nil, err
+	}
+	defer family.Close()
+	dir, err := openSessionChildDirRoot(family, subtaskDir, true)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	if err := syncRootDirectory(family); err != nil {
+		return nil, err
+	}
+	id := "subtask-" + rand.Text()
+	name := id + ".jsonl"
+	f, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(json.NewEncoder(f).Encode(s.header), f.Sync(), syncRootDirectory(dir)); err != nil {
+		return nil, errors.Join(err, f.Close(), dir.Remove(name))
+	}
+	return &Store{ID: id, Path: filepath.Join(path, subtaskDir, name), file: f, header: s.header}, nil
+}
 
 type SubtaskResult struct {
 	Status     string `json:"status"`

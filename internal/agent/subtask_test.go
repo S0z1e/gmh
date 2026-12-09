@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
 	"minimalharness/internal/turnbudget"
+	"minimalharness/internal/verification"
 )
 
 func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
@@ -57,6 +59,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	const observation = "child-only file observation"
 	const task = "locate the parser"
 	c := subtaskConfig(t, nil)
+	c.TraceRequests = true
 	c.Tools = slices.DeleteFunc(ToolsForMode(ToolModePlan, c.Tools), func(d llm.ToolDef) bool {
 		return d.Function.Name == "grep"
 	})
@@ -91,15 +94,33 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	if countKind(events, EventDone) != 1 || countKind(events, EventSubtaskStarted) != 1 || events[len(events)-1].Usage.TotalTokens != 76 {
 		t.Fatalf("unexpected parent events or usage: %+v", events)
 	}
+	var requests, usage []string
+	var transcript string
+	steps := map[string]bool{}
 	for _, e := range events {
 		if e.Kind == EventTextDelta && strings.Contains(e.Text, "Found it") || e.Kind == EventToolStart && e.ToolName == "read" {
 			t.Fatal("child activity appeared in the parent's answer")
 		}
+		switch e.Kind {
+		case EventSubtaskStarted:
+			transcript = e.ToolOutputFile
+		case EventLLMRequest:
+			requests = append(requests, e.StepID)
+			steps[e.StepID] = true
+		case EventStepUsage:
+			usage = append(usage, e.StepID)
+		}
+	}
+	if steps[""] || len(steps) != len(bodies) || !slices.Equal(requests, usage) {
+		t.Fatalf("model steps lost their identity: requests=%v usage=%v", requests, usage)
+	}
+	if err := c.Session.Rename("renamed-parent"); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.Session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := session.Open("parent", session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
+	reopened, err := session.Open("renamed-parent", session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +134,9 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := subtaskReceipt(t, history)
+	if r.Transcript != transcript {
+		t.Fatalf("restored child transcript %q, live reference %q", r.Transcript, transcript)
+	}
 	if r.Status != "completed" || !r.Truncated || len(r.Result) > maxSubtaskResultBytes || len(r.Result) <= maxSubtaskResultBytes-utf8.UTFMax || !utf8.ValidString(r.Result) || !strings.HasPrefix(long, r.Result) {
 		t.Fatalf("invalid bounded result: status=%s, bytes=%d", r.Status, len(r.Result))
 	}
@@ -127,6 +151,27 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	state, _, _, err := c.compactState(history)
 	if err != nil || !slices.ContainsFunc(state.Artifacts, func(a checkpoint.Artifact) bool { return a.Kind == "transcript" && a.Path == r.Transcript }) {
 		t.Fatalf("checkpoint lost child reference: %v", err)
+	}
+}
+
+func TestDelegateReadWithVerificationAndRunningWorkspaceJob(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	c.Verification = &verification.Policy{Required: []verification.Check{{Name: "test", Command: "true"}}}
+	c.Exec.SwitchSession("other")
+	job, err := c.Exec.BashBackground(context.Background(), tools.BashArgs{Command: "sleep 30", Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { job.Cancel(); <-job.Done() }()
+	c.Exec.SwitchSession(c.Session.ID)
+	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte("found"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, bodies, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect fixture", "context": ""}),
+		verificationTool("read", map[string]string{"path": "fixture"}), textSSE("found"), textSSE("done"))
+	if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 4 {
+		t.Fatalf("read-only delegation: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
 	}
 }
 

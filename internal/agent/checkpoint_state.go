@@ -167,7 +167,7 @@ func (c *Config) checkpointSources(view []llm.Message) ([]llm.Message, error) {
 	if c.Session == nil {
 		return session.ImageReferences(view)
 	}
-	saved, err := session.Load(c.Session.ID)
+	saved, err := c.Session.Load()
 	if err != nil {
 		return nil, err
 	}

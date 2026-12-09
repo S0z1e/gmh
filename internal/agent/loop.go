@@ -997,7 +997,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		if !c.Exec.SessionRecovered(sessID) {
 			source := msgs
 			if c.Session != nil {
-				if saved, err := session.Load(c.Session.ID); err == nil {
+				if saved, err := c.Session.Load(); err == nil {
 					source = saved
 				}
 			}

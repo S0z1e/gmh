@@ -82,7 +82,9 @@ func (c *Config) investigation(store *session.Store) *Config {
 		OnEvent: func(e Event) {
 			switch e.Kind {
 			case EventStepUsage, EventLLMRequest, EventApproval, EventApprovalReview:
-				c.emit(e)
+				if c.OnEvent != nil {
+					c.OnEvent(e)
+				}
 			}
 		},
 	}
@@ -99,7 +101,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	if err := json.Unmarshal([]byte(inv.Arguments), &args); err != nil {
 		return res, nil, err
 	}
-	store, err := session.Open("", session.OpenOptions{Workspace: c.Exec.Root})
+	store, err := c.Session.NewSubtask()
 	if err != nil {
 		return res, nil, fmt.Errorf("create subtask transcript: %w", err)
 	}

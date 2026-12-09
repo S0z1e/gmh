@@ -401,7 +401,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 				history = append(history, m)
 			}
 		}
-		saved, err := session.Load(c.Session.ID)
+		saved, err := c.Session.Load()
 		if err != nil {
 			return nil, false
 		}

@@ -760,7 +760,17 @@ func Load(id string) ([]llm.Message, error) {
 	if err := ValidateSessionID(id); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(Dir(), id+".jsonl")
+	return loadTranscript(id, filepath.Join(Dir(), id+".jsonl"))
+}
+
+// Load reads this store's transcript, including parent-owned child histories.
+func (s *Store) Load() ([]llm.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return loadTranscript(s.ID, s.Path)
+}
+
+func loadTranscript(id, path string) ([]llm.Message, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("cannot open session %s: %w", id, err)
