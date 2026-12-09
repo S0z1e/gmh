@@ -16,6 +16,8 @@ import (
 
 const maxSubtaskSteps = 8
 
+var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
+
 func (c *Config) investigation(store *session.Store, id string) *Config {
 	var defs []llm.ToolDef
 	for _, def := range c.Tools {
@@ -78,7 +80,8 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	}
 	store, err := c.Session.NewSubtask()
 	if err != nil {
-		return res, nil, err, fmt.Errorf("create subtask transcript: %w", err)
+		err = fmt.Errorf("create subtask transcript: %w", err)
+		return res, nil, err, err
 	}
 	history := []llm.Message{{Role: "user", Kind: "task", Content: args.Task}}
 	if args.Context != "" {
@@ -139,8 +142,12 @@ func (d *delegation) run() subtaskCompletion {
 	cancelErr := d.parent.activeSubtasks.finish(inv.ID)
 	report := session.SubtaskResult{InvocationID: inv.ID, Status: "completed", Transcript: child.Session.Path, Reason: string(child.LastTerminalReason)}
 	switch {
-	case errors.Is(cancelErr, context.Canceled), errors.Is(runErr, ErrApprovalDetached):
+	case errors.Is(runErr, ErrApprovalDetached):
+		report.Status, report.Reason = "cancelled", "approval_detached"
+	case errors.Is(cancelErr, context.Canceled):
 		report.Status, report.Reason = "cancelled", string(TerminalAbort)
+	case errors.Is(runErr, errSubtaskApprovalUnavailable):
+		report.Status, report.Reason = "cancelled", "approval_unavailable"
 	case runErr != nil || cancelErr != nil:
 		report.Status = "failed"
 		if answer == "" && runErr != nil {
@@ -151,9 +158,6 @@ func (d *delegation) run() subtaskCompletion {
 	report.Result = textutil.Prefix(answer, session.MaxSubtaskResultBytes)
 	report.Truncated = len(report.Result) < len(answer)
 	stopParent := child.persistErr
-	if stopParent == nil && errors.Is(runErr, ErrApprovalDetached) {
-		stopParent = runErr
-	}
 	finalErr := child.Session.FinalizeSubtask(report)
 	if finalErr != nil {
 		stopParent = errors.Join(stopParent, fmt.Errorf("finalize subtask: %w", finalErr))
