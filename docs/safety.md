@@ -48,16 +48,20 @@ What is enforced:
   - `outcome_source` (alongside `approver` for approval/continuation outcomes):
     `"user"`, `"reviewer"`, `"policy"`, `"timeout"`, `"detached"`,
     `"cancelled"`, `"plugin"`, `"progress_guard"`, or `"denylist"`.
-  - Both timeout paths preserve `approver: "timeout"`, `reason`, `error`,
-    `tool_call_id`, and `invocation_id` for correlation without error-text
-    parsing.
+  - Approval and continuation timeouts preserve `approver: "timeout"`, `reason`,
+    `error`, `tool_call_id`, and `invocation_id` for correlation without
+    error-text parsing.
+  - When a running Bash command exceeds its deadline, its completion records
+    `kind: "bash"`, `disposition: "timed_out"`, and `outcome_source: "timeout"`
+    alongside the exit code, diagnostic text, and invocation and tool-call IDs.
   - Read compatibility (`tools.AuditEntry.Classify()`): legacy entries written
     without `disposition`, `outcome_source`, or `kind: "continuation"` normalize
     records with `approver: "timeout"` to `disposition: "timed_out"` and
     `outcome_source: "timeout"` (and legacy `kind: "denied"` + `approver:
     "timeout"` to `kind: "continuation"`), fall back from `decision` and
     `approver` for prior approvals/denials, and keep `tool_call_id` and
-    `invocation_id`.
+    `invocation_id`. Legacy Bash rows with only a timeout diagnostic retain
+    an empty disposition and outcome source.
 - webfetch refuses private, loopback (except localhost, kept for the
   user's own dev servers), link-local and cloud-metadata addresses
   before any network use, and never follows a redirect to another

@@ -677,6 +677,8 @@ func TestCrashRecoveryAdoptedShortDeadlineEnforced(t *testing.T) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	if err := savePersistedJob(jobsDir, PersistedJob{
 		ID:             "bg-1",
+		InvocationID:   "inv-adopted",
+		ToolCallID:     "call-adopted",
 		Started:        started,
 		Deadline:       deadline,
 		Command:        "sleep 30",
@@ -692,6 +694,12 @@ func TestCrashRecoveryAdoptedShortDeadlineEnforced(t *testing.T) {
 	}
 
 	exec2 := &Executor{Root: root, OutputDir: outDir, OutputID: outID, JobsDir: jobsDir}
+	var completion AuditEntry
+	exec2.SetAudit(func(entry AuditEntry) {
+		if entry.Kind == AuditKindBash {
+			completion = entry
+		}
+	})
 	exec2.SwitchSession(outID)
 	defer exec2.CloseJobs(context.Background())
 
@@ -726,6 +734,10 @@ func TestCrashRecoveryAdoptedShortDeadlineEnforced(t *testing.T) {
 	res, ok := job.Result()
 	if !ok || !IsTimeout(res.Err) {
 		t.Fatalf("adopted deadline result = %+v (ok=%t), want timeoutError", res, ok)
+	}
+	want := AuditClassification{Kind: AuditKindBash, Disposition: AuditDispositionTimedOut, OutcomeSource: AuditSourceTimeout, InvocationID: "inv-adopted", ToolCallID: "call-adopted"}
+	if completion.Classify() != want || completion.ExitCode != -1 || completion.Error != res.Err.Error() {
+		t.Fatalf("adopted deadline audit = %+v, want %+v and error %v", completion, want, res.Err)
 	}
 	pollDead := time.Now().Add(3 * time.Second)
 	for time.Now().Before(pollDead) {
