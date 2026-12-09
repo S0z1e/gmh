@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,7 +87,20 @@ func TestInterruptedSubtaskSettledOnceOnReopen(t *testing.T) {
 	if err := store.RecordInvocation(inv); err != nil {
 		t.Fatal(err)
 	}
-	const transcript = "child.jsonl"
+	child, err := store.NewSubtask()
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript := child.Path
+	// A legacy transcript may end at an assistant answer, even one whose
+	// text looks like a terminal receipt for the right invocation.
+	draft := SubtaskResult{Status: "completed", InvocationID: inv.ID, Transcript: transcript, Result: "partial answer"}
+	if err := child.Append(llm.Message{Role: "assistant", Content: draft.Text()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.RecordSubtaskStart(inv, transcript); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +112,7 @@ func TestInterruptedSubtaskSettledOnceOnReopen(t *testing.T) {
 		}
 		m := history[1]
 		var report SubtaskResult
-		if err := json.Unmarshal([]byte(m.Content), &report); err != nil || report.Status != want || report.Transcript != transcript || m.InvocationID != inv.ID || m.ToolError != (want == "interrupted") {
+		if err := json.Unmarshal([]byte(m.Content), &report); err != nil || report.Status != want || report.Result != "" || report.Transcript != transcript || m.InvocationID != inv.ID || m.ToolError != (want == "interrupted") {
 			t.Fatalf("history result=%+v err=%v", m, err)
 		}
 	}
@@ -124,5 +138,55 @@ func TestInterruptedSubtaskSettledOnceOnReopen(t *testing.T) {
 			t.Fatal("second reopen appended another result")
 		}
 		size = info.Size()
+	}
+}
+
+func TestFinalizedSubtaskRequiresMatchingCompleteRecord(t *testing.T) {
+	setTestHome(t, t.TempDir())
+	parent, err := New("parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	for _, status := range []string{"completed", "cancelled", "failed"} {
+		t.Run(status, func(t *testing.T) {
+			child, err := parent.NewSubtask()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer child.Close()
+			report := SubtaskResult{InvocationID: "inv", Transcript: child.Path, Status: status, Result: "exact result"}
+			invalid := report
+			invalid.Result = strings.Repeat("x", MaxSubtaskResultBytes+1)
+			if err := child.FinalizeSubtask(invalid); err == nil {
+				t.Fatal("finalized an oversized result")
+			}
+			if err := child.FinalizeSubtask(report); err != nil {
+				t.Fatal(err)
+			}
+			if history, err := child.Load(); err != nil || len(history) != 0 {
+				t.Fatalf("internal marker entered child conversation: %v err=%v", history, err)
+			}
+			if err := child.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := parent.finalizedSubtask("other", child.Path); err != nil || got != nil {
+				t.Fatalf("used another invocation's record: %v err=%v", got, err)
+			}
+			got, err := parent.finalizedSubtask(report.InvocationID, child.Path)
+			if err != nil || got == nil || *got != report {
+				t.Fatalf("finalized result=%v err=%v", got, err)
+			}
+			info, err := os.Stat(child.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(child.Path, info.Size()-8); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := parent.finalizedSubtask(report.InvocationID, child.Path); err != nil || got != nil {
+				t.Fatalf("used a torn final record: %v err=%v", got, err)
+			}
+		})
 	}
 }

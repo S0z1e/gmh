@@ -218,6 +218,7 @@ func (c *Config) reportCheckpointFoldEvictions(beforeTask checkpoint.State, befo
 
 func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask checkpoint.State, task *llm.Message, evicted, beforeEvicted checkpoint.EvictionStats, err error) {
 	history = completionFactOrder(history)
+	newestReceipt := newestSubtaskSource(history)
 	state.Version, beforeTask.Version = checkpoint.Version, checkpoint.Version
 	calls := make(map[string]compactCall)
 	epoch := "initial"
@@ -234,6 +235,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 			if err != nil {
 				return
 			}
+			compactSubtaskDecisions(&state, i == newestReceipt)
 			epoch, calls = factDigest(m.Content), make(map[string]compactCall)
 			continue
 		}
@@ -250,6 +252,9 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 			}
 		}
 		source := fmt.Sprintf("%s:%s:%d:%s", speaker, epoch, i, factDigest(string(raw)))
+		if m.Kind == session.SubtaskResultKind {
+			m.Content = subtaskContextText(m, i == newestReceipt)
+		}
 		var d checkpoint.Delta
 		if session.IsTurnStart(m) {
 			beforeTask = checkpoint.Clone(state)

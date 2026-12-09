@@ -1,17 +1,23 @@
 package session
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"unicode/utf8"
 
 	"minimalharness/internal/llm"
 )
 
 const SubtaskResultKind = "subtask_result"
+
+// MaxSubtaskResultBytes bounds the UTF-8 answer delivered to the parent.
+const MaxSubtaskResultBytes = 4096
 const subtaskStartRole = "__subtask_started__"
+const subtaskFinalRole = "__subtask_finalized__"
 const subtaskDir = "subtasks"
 
 // NewSubtask creates a foreground transcript in the parent's stable output
@@ -53,16 +59,120 @@ func (s *Store) NewSubtask() (*Store, error) {
 }
 
 type SubtaskResult struct {
-	Status     string `json:"status"`
-	Transcript string `json:"transcript"`
-	Reason     string `json:"reason,omitempty"`
-	Result     string `json:"result,omitempty"`
-	Truncated  bool   `json:"truncated,omitempty"`
+	InvocationID string `json:"invocation_id,omitempty"`
+	Status       string `json:"status"`
+	Transcript   string `json:"transcript"`
+	Reason       string `json:"reason,omitempty"`
+	Result       string `json:"result,omitempty"`
+	Truncated    bool   `json:"truncated,omitempty"`
 }
 
 func (r SubtaskResult) Text() string {
 	data, _ := json.Marshal(r) // only strings and a bool
 	return string(data)
+}
+
+func (r SubtaskResult) validFinal(invocationID, transcript string) bool {
+	return invocationID != "" && r.InvocationID == invocationID && r.Transcript == transcript &&
+		(r.Status == "completed" || r.Status == "cancelled" || r.Status == "failed") &&
+		utf8.ValidString(r.Result) && len(r.Result) <= MaxSubtaskResultBytes
+}
+
+// FinalizeSubtask syncs the exact post-hook receipt to the child transcript
+// before the parent publishes it. Ordinary assistant records can be drafts.
+func (s *Store) FinalizeSubtask(report SubtaskResult) error {
+	if !report.validFinal(report.InvocationID, s.Path) {
+		return errors.New("invalid terminal subtask result")
+	}
+	return s.Append(llm.Message{Role: subtaskFinalRole, InvocationID: report.InvocationID, Content: report.Text()})
+}
+
+// finalizedSubtask runs under the parent's output-family lease and management
+// lock. Open only a direct child of the stable family, including after rename.
+func (s *Store) finalizedSubtask(invocationID, transcript string) (*SubtaskResult, error) {
+	name := filepath.Base(transcript)
+	dirPath := filepath.Join(filepath.Dir(s.usagePathLocked()), subtaskDir)
+	if invocationID == "" || transcript != filepath.Join(dirPath, name) || filepath.Ext(name) != ".jsonl" {
+		return nil, nil
+	}
+	family, _, err := s.openUsageFamilyRootLocked(false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer family.Close()
+	dir, err := openSessionChildDirRoot(family, subtaskDir, false)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	info, err := checkRootRegularOrMissing(dir, name, "subtask transcript")
+	if err != nil || info == nil {
+		return nil, err
+	}
+	f, err := dir.OpenFile(name, os.O_RDONLY|metadataReadFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, opened) {
+		return nil, errors.New("subtask transcript changed while opening")
+	}
+	if err := checkTranscriptLinks(f); err != nil {
+		return nil, err
+	}
+	// Finalization is the child's last newline-terminated record. Reading at
+	// most one record from EOF avoids replaying the child's full observations.
+	tail := make([]byte, min(opened.Size(), int64(maxRecordBytes)))
+	if len(tail) == 0 {
+		return nil, nil
+	}
+	if _, err := f.ReadAt(tail, opened.Size()-int64(len(tail))); err != nil {
+		return nil, err
+	}
+	if tail[len(tail)-1] != '\n' {
+		return nil, nil
+	}
+	line := bytes.TrimRight(tail, "\r\n\t ")
+	delimiter := bytes.LastIndexByte(line, '\n')
+	if delimiter < 0 {
+		return nil, nil
+	}
+	var last llm.Message
+	if json.Unmarshal(line[delimiter+1:], &last) != nil || last.Role != subtaskFinalRole || last.InvocationID != invocationID {
+		return nil, nil
+	}
+	var report SubtaskResult
+	if json.Unmarshal([]byte(last.Content), &report) != nil || !report.validFinal(invocationID, transcript) {
+		return nil, nil
+	}
+	return &report, nil
+}
+
+func (s *Store) recoverSubtask(start llm.Message) error {
+	report, err := s.finalizedSubtask(start.InvocationID, start.Content)
+	if err != nil {
+		return err
+	}
+	result := unsettledSubtask(start, true)
+	if report != nil {
+		result.Content = report.Text()
+		result.ToolError = false
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return s.writeRecord(data)
 }
 
 // RecordSubtaskStart commits the reference before the child's first request.
@@ -77,7 +187,7 @@ func unsettledSubtask(start llm.Message, interrupted bool) llm.Message {
 	if interrupted {
 		state = "interrupted"
 	}
-	report := SubtaskResult{Status: state, Transcript: start.Content}
+	report := SubtaskResult{InvocationID: start.InvocationID, Status: state, Transcript: start.Content}
 	return llm.Message{
 		Role: "tool", Kind: SubtaskResultKind, ToolCallID: start.ToolCallID, InvocationID: start.InvocationID,
 		Content: report.Text(), ToolError: interrupted,

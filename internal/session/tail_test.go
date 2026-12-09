@@ -424,4 +424,4 @@ func TestBackupLifecyclePreservesCaseDistinctSession(t *testing.T) {
 	}
 }
 
-func newLegacyFixture(id string) (*Store, error) { return newStore(id, false, nil) }
+func newLegacyFixture(id string) (*Store, error) { return newStore(id, false, nil, nil) }

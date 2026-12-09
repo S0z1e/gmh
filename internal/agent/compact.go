@@ -79,7 +79,8 @@ func buildCompactPromptWithStats(history []llm.Message, extras []string, maxByte
 	}
 	// The structured record is not part of the optional narration. Never clip it.
 	checkpoints := 0
-	for _, m := range history {
+	newestReceipt := newestSubtaskSource(history)
+	for i, m := range history {
 		if m.Kind != "checkpoint" {
 			continue
 		}
@@ -92,6 +93,13 @@ func buildCompactPromptWithStats(history []llm.Message, extras []string, maxByte
 			return "", summaryEvicted, fmt.Errorf("multiple structured checkpoints in summary input")
 		}
 		content := m.Content
+		if compactSubtaskDecisions(&state, i == newestReceipt) {
+			encoded, err := checkpoint.Encode(state)
+			if err != nil {
+				return "", summaryEvicted, err
+			}
+			content = string(encoded)
+		}
 		available := maxBytes - fixed.Len() - len(factsHeader) - len("\n\n") - len(conversationHeader) - 256
 		if available < 0 {
 			return "", summaryEvicted, fmt.Errorf("summary instructions exceed input budget")
@@ -124,6 +132,9 @@ func buildCompactPromptWithStats(history []llm.Message, extras []string, maxByte
 			break
 		}
 		m := history[i]
+		if m.Kind == session.SubtaskResultKind {
+			m.Content = subtaskContextText(m, i == newestReceipt)
+		}
 		if m.Kind == "checkpoint" || m.Role == "system" {
 			continue
 		}
@@ -386,17 +397,17 @@ func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare 
 }
 
 // pruneCheckpoint is attempted only at the context-budget boundary, never
-// while rendering a normal request. Keep the latest tool batch intact and
-// reclaim enough space for a substantial append-only interval (60% of the
-// trigger budget). If old tool outputs cannot do that, generate a summary.
+// while rendering a normal request. Bound delegate receipts and preserve the
+// latest batch's other tool outputs. If pruning cannot bring the context below
+// 60% of the trigger budget, fall back to summary compaction.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
-	base := session.RepairToolBatches(msgs)
+	out := session.RepairToolBatches(msgs)
 	if c.Session != nil {
 		// A context hook may supply a transient rewrite. Persisting that
 		// entire view would turn its temporary edits into session history.
 		// Such turns use summary compaction instead of a raw-view checkpoint.
 		var history []llm.Message
-		for _, m := range base {
+		for _, m := range out {
 			if m.Role != "system" {
 				history = append(history, m)
 			}
@@ -418,7 +429,11 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 			return nil, false
 		}
 	}
-	view := truncateToolResults(base, toolResultMaxChars)
+	receiptsChanged, err := pruneSubtaskReceipts(out)
+	if err != nil {
+		return nil, false
+	}
+	view := truncateToolResults(out, toolResultMaxChars)
 	newestBatch := -1
 	for i := len(view) - 1; i >= 0; i-- {
 		if view[i].Role == "assistant" && len(view[i].ToolCalls) > 0 {
@@ -426,13 +441,10 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 			break
 		}
 	}
-	if newestBatch < 0 {
-		return nil, false
-	}
-	out := append([]llm.Message(nil), base...)
 	target := c.contextBudget() * 3 / 5
+	fits := receiptsChanged && c.contextTokens(c.promptView(out), defs) <= target
 	callNames := make(map[string]string)
-	for i := 0; i < newestBatch; i++ {
+	for i := 0; !fits && i < newestBatch; i++ {
 		for _, call := range view[i].ToolCalls {
 			callNames[call.ID] = call.Function.Name
 		}
@@ -445,14 +457,12 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 		view[i].Content = prunedToolResultPlaceholder
 		out[i].Content = prunedToolResultPlaceholder
-		if c.contextTokens(c.promptView(out), defs) <= target {
-			if c.Session != nil && !session.CheckpointFits(out) {
-				return nil, false
-			}
-			return out, true
-		}
+		fits = c.contextTokens(c.promptView(out), defs) <= target
 	}
-	return nil, false
+	if !fits || c.Session != nil && !session.CheckpointFits(out) {
+		return nil, false
+	}
+	return out, true
 }
 
 // Compact manually replaces narration, retaining the same source facts and
@@ -561,7 +571,8 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	// and all previous snapshots are already included in this validated state.
 	var summaryHistory []llm.Message
 	for _, m := range WithoutHistoricalGuidance(history) {
-		if m.Kind != "checkpoint" {
+		// Receipt text and references already appear in the consolidated facts.
+		if m.Kind != "checkpoint" && m.Kind != session.SubtaskResultKind {
 			summaryHistory = append(summaryHistory, m)
 		}
 	}
