@@ -95,9 +95,22 @@ func TestReplayDelegatedBudgetStopFromAnotherSession(t *testing.T) {
 	if page["stream_tail_may_be_missing"] != true || page["has_more"] != false || len(page["pending_approvals"].([]any)) != 0 {
 		t.Fatalf("unexpected file-backed page: %v", page)
 	}
-	var receipts int
+	lastSequence := cursor
+	var receipts, settlements int
 	for _, raw := range page["events"].([]any) {
 		event := raw.(map[string]any)
+		seq, ok := event["sequence"].(float64)
+		if !ok || seq <= lastSequence || event["connection_id"] != conn {
+			t.Fatalf("unexpected replay event after sequence %v: %v", lastSequence, event)
+		}
+		lastSequence = seq
+		if event["type"] == "agent_settled" {
+			settlements++
+			if receipts != 1 || seq != settled["sequence"] || event["turn_id"] != settled["turn_id"] ||
+				event["reason"] != settled["reason"] || event["text"] != answer {
+				t.Fatalf("observer settlement after %d delegate results: %v", receipts, event)
+			}
+		}
 		if event["type"] != "tool_end" || event["tool"] != "delegate" {
 			continue
 		}
@@ -111,7 +124,7 @@ func TestReplayDelegatedBudgetStopFromAnotherSession(t *testing.T) {
 			t.Fatalf("replayed delegate result: %+v, event: %v", result, event)
 		}
 	}
-	if receipts != 1 {
-		t.Fatalf("observer recovered %d delegate results, want one", receipts)
+	if receipts != 1 || settlements != 1 {
+		t.Fatalf("observer recovered %d delegate results and %d settlements, want one of each", receipts, settlements)
 	}
 }
