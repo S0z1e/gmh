@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -52,12 +53,25 @@ func TestBashTimeoutAudit(t *testing.T) {
 	}
 }
 
+func TestBashExecutionAuditRequiresTypedTimeout(t *testing.T) {
+	err := errors.New("bash timed out after 1s")
+	entry := bashExecutionAudit("sleep 5", -1, err)
+	if entry.Error != err.Error() || entry.Disposition != "" || entry.OutcomeSource != "" {
+		t.Fatalf("untyped error classified as a timeout: %+v", entry)
+	}
+}
+
 func TestAuditEntryClassifyCompatibility(t *testing.T) {
 	tests := []struct {
 		name string
 		raw  string
 		want AuditClassification
 	}{
+		{
+			name: "legacy bash timeout diagnostic without structured evidence",
+			raw:  `{"kind":"bash","tool":"bash","exit_code":-1,"error":"bash timed out after 1s","tool_call_id":"call_1","invocation_id":"inv_1"}`,
+			want: AuditClassification{Kind: AuditKindBash, ToolCallID: "call_1", InvocationID: "inv_1"},
+		},
 		{
 			name: "current approval timeout",
 			raw:  `{"kind":"approval","tool":"write","decision":"timed_out","disposition":"timed_out","outcome_source":"timeout","approver":"timeout","reason":"Approval request timed out before a response arrived.","exit_code":-1,"error":"approval timed out: approval request appr-1 after 30ms","tool_call_id":"call_1","invocation_id":"inv_1"}`,

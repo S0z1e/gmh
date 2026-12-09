@@ -297,7 +297,7 @@ func TestContinuationRequestTimeout(t *testing.T) {
 
 func TestApprovalRequestTimeoutBlocksOnlyInvocationAndAudits(t *testing.T) {
 	a, runner, root := setupTestApp(t, "suggest", []fakeStep{
-		{kind: "tool", tool: "write", args: map[string]any{"path": "timedout.txt", "content": "nope"}},
+		{kind: "tool", tool: "bash", args: map[string]any{"command": "touch timedout.txt"}},
 		{kind: "text", text: "continued after approval timeout"},
 	})
 	observeRPCServer = func(s *Server) {
@@ -332,7 +332,7 @@ func TestApprovalRequestTimeoutBlocksOnlyInvocationAndAudits(t *testing.T) {
 		t.Fatalf("settled reason = %v, want end_turn (approval timeout must block only one invocation)", settled["reason"])
 	}
 	if _, err := os.Stat(filepath.Join(root, "timedout.txt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("timed-out write reached disk: %v", err)
+		t.Fatalf("bash command awaiting approval created its file: %v", err)
 	}
 
 	auditBytes, err := os.ReadFile(a.Store.AuditPath())
@@ -340,7 +340,7 @@ func TestApprovalRequestTimeoutBlocksOnlyInvocationAndAudits(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := decodeSingleRPCAuditEntry(t, auditBytes)
-	if entry.Kind != tools.AuditKindApproval || entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout || entry.Approver != tools.AuditSourceTimeout {
+	if entry.Kind != tools.AuditKindApproval || entry.Tool != "bash" || entry.Decision != tools.AuditDispositionTimedOut || entry.Disposition != tools.AuditDispositionTimedOut || entry.OutcomeSource != tools.AuditSourceTimeout || entry.Approver != tools.AuditSourceTimeout {
 		t.Fatalf("unexpected approval timeout audit classification: %+v", entry)
 	}
 	if entry.Reason != "Approval request timed out before a response arrived." || !strings.Contains(entry.Error, "approval request "+id) {
@@ -411,12 +411,13 @@ func decodeSingleRPCAuditEntry(t *testing.T, data []byte) tools.AuditEntry {
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			t.Fatalf("decode audit line %q: %v", line, err)
 		}
-		if entry.Kind == tools.AuditKindApproval || entry.Kind == tools.AuditKindContinuation || entry.Kind == tools.AuditKindDenied {
+		switch entry.Kind {
+		case tools.AuditKindApproval, tools.AuditKindContinuation, tools.AuditKindDenied, tools.AuditKindBash:
 			matched = append(matched, entry)
 		}
 	}
 	if len(matched) != 1 {
-		t.Fatalf("got %d decision audit entries (%+v), want 1; raw=%s", len(matched), matched, data)
+		t.Fatalf("got %d tool audit entries (%+v), want 1; raw=%s", len(matched), matched, data)
 	}
 	return matched[0]
 }
