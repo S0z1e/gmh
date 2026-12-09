@@ -601,6 +601,9 @@ func (s *Store) Rename(newID string) error {
 	}
 	defer unlock()
 	oldID := s.ID
+	if err := s.finishRecordRollback(); err != nil {
+		return err
+	}
 	// Validate/existence checks before taking the destination lease also avoid
 	// treating a case-only rename of the active file as a competing writer.
 	if err := ValidateSessionID(newID); err != nil {
@@ -635,7 +638,7 @@ func (s *Store) Rename(newID string) error {
 			s.file = nil
 			return err
 		}
-		f, err2 := privatefile.Open(s.Path, os.O_APPEND|os.O_RDWR)
+		f, err2 := privatefile.Open(s.Path, os.O_RDWR)
 		if err2 == nil {
 			s.file = f
 		}
@@ -652,7 +655,7 @@ func (s *Store) Rename(newID string) error {
 	keep = true
 	newPath := filepath.Join(Dir(), newID+".jsonl")
 	s.ID, s.Path = newID, newPath
-	f, err := privatefile.Open(newPath, os.O_APPEND|os.O_RDWR)
+	f, err := privatefile.Open(newPath, os.O_RDWR)
 	if err != nil {
 		return err
 	}

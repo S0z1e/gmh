@@ -2766,7 +2766,10 @@ func (s *Server) doControl(req Request) {
 			"deleted_replay_logs": replayDeleted,
 		}, err)
 	case "clear":
-		s.runner.Handle(ctx, "/clear")
+		if err := s.runner.ClearHistory(); err != nil {
+			s.respond(req, nil, err)
+			return
+		}
 		s.refreshState()
 		s.respond(req, map[string]any{"ok": true}, nil)
 	case "compact":
@@ -2806,13 +2809,13 @@ func (s *Server) doControl(req Request) {
 		}
 		s.respond(req, map[string]any{"session": id}, nil)
 	case "skill":
-		body, ok := s.findSkill(req.Name)
-		if !ok {
-			s.respond(req, nil, fmt.Errorf("unknown skill: %s", req.Name))
+		n, err := s.runner.LoadSkill(req.Name)
+		if err != nil {
+			s.respond(req, nil, err)
 			return
 		}
-		s.runner.Handle(ctx, "/skill:"+req.Name)
-		s.respond(req, map[string]any{"loaded": true, "bytes": len(body)}, nil)
+		s.refreshState()
+		s.respond(req, map[string]any{"loaded": true, "bytes": n}, nil)
 	case "attach_image":
 		img, err := s.app.AttachImage(req.Path)
 		if err != nil {
@@ -2997,20 +3000,6 @@ func (s *Server) doControl(req Request) {
 	default:
 		s.respond(req, nil, fmt.Errorf("unknown control request %q", req.Type))
 	}
-}
-
-// findSkill returns a skill's full text for the skill request.
-func (s *Server) findSkill(name string) (string, bool) {
-	for _, sk := range s.app.Skills {
-		if sk.Name == name {
-			body, err := sk.Load()
-			if err != nil {
-				return "", false
-			}
-			return body, true
-		}
-	}
-	return "", false
 }
 
 func (s *Server) pauseReplay() {

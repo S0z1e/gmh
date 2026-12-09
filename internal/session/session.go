@@ -20,7 +20,8 @@ import (
 type Store struct {
 	ID            string
 	Path          string
-	file          *os.File
+	file          *os.File // read/write: appends seek to EOF under the transcript lock
+	rollbackTo    *int64   // prefix to restore if undoing a failed append also failed
 	writer        *os.File // lifetime lease, independent of rewritten transcript inode
 	stopHeartbeat func()
 	outputWriter  *os.File // output identity lease, independent of session name
@@ -231,7 +232,7 @@ func createAutoStore(dir, base string, preflight func(*os.File, bool) error) (*S
 			return nil, err
 		}
 		path := filepath.Join(dir, id+".jsonl")
-		f, err := privatefile.Open(path, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR)
+		f, err := privatefile.Open(path, os.O_CREATE|os.O_EXCL|os.O_RDWR)
 		if err != nil {
 			writer.Close()
 			if os.IsExist(err) {
@@ -279,8 +280,6 @@ func newStore(id string, existing bool, preflight func(*os.File, bool) error) (*
 // success the returned store owns it.
 func finishStore(id string, existing bool, writer *os.File, preflight func(*os.File, bool) error) (*Store, error) {
 	path := filepath.Join(Dir(), id+".jsonl")
-	// Windows append handles cannot truncate, even with O_RDWR. Repair
-	// through a separate read/write handle, then reopen for append-only use.
 	if err := checkTranscriptPath(path); err != nil {
 		return nil, err
 	}
@@ -310,13 +309,6 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 	}
 	if err := recoverTail(f); err != nil {
 		f.Close()
-		return nil, err
-	}
-	if err := f.Close(); err != nil {
-		return nil, err
-	}
-	f, err = privatefile.Open(path, os.O_APPEND|os.O_RDWR)
-	if err != nil {
 		return nil, err
 	}
 	return &Store{ID: id, Path: path, file: f, writer: writer, stopHeartbeat: startWriterHeartbeat(writer)}, nil
@@ -360,10 +352,69 @@ func (s *Store) writeRecord(b []byte) error {
 		return err
 	}
 	defer unlock()
-	if _, err := s.file.Write(append(b, '\n')); err != nil {
+	return s.appendRecord(s.file, b)
+}
+
+type recordFile interface {
+	io.WriteSeeker
+	Truncate(int64) error
+	Sync() error
+}
+
+// appendRecord runs under the transcript lock. A failed sync can leave an
+// entire record readable, just as a short write can leave a torn tail.
+func (s *Store) appendRecord(f recordFile, b []byte) error {
+	if err := s.rollbackRecord(f); err != nil {
 		return err
 	}
-	return s.file.Sync()
+	start, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	line := append(b, '\n')
+	n, err := f.Write(line)
+	if err == nil && n != len(line) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err == nil || n == 0 {
+		return err
+	}
+	s.rollbackTo = &start
+	if undoErr := s.rollbackRecord(f); undoErr != nil {
+		return errors.Join(err, undoErr)
+	}
+	return err
+}
+
+func (s *Store) rollbackRecord(f recordFile) error {
+	if s.rollbackTo == nil {
+		return nil
+	}
+	if err := f.Truncate(*s.rollbackTo); err != nil {
+		return fmt.Errorf("restore transcript to %d bytes: %w", *s.rollbackTo, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync transcript rollback: %w", err)
+	}
+	s.rollbackTo = nil
+	return nil
+}
+
+// finishRecordRollback retries a failed rollback before the current writer
+// is read for resume, archived, replaced or released.
+func (s *Store) finishRecordRollback() error {
+	if s.rollbackTo == nil {
+		return nil
+	}
+	unlock, err := lockTranscript(s.file)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.rollbackRecord(s.file)
 }
 
 // clearMarkerRole marks a /clear point in the JSONL. Everything before
@@ -457,6 +508,8 @@ func (s *Store) ArchiveCopy(name string) (string, error) {
 			return "", err
 		}
 		defer release()
+	} else if err := s.finishRecordRollback(); err != nil {
+		return "", err
 	}
 	// Archives add a suffix to a valid (up to 128-byte) session ID.
 	if err := validateSessionName(name, 240); err != nil {
@@ -568,6 +621,9 @@ func (s *Store) Rewrite(msgs []llm.Message) error {
 	if s.closed || s.file == nil {
 		return os.ErrClosed
 	}
+	if err := s.finishRecordRollback(); err != nil {
+		return err
+	}
 	msgs, err = persistMessageImages(msgs)
 	if err != nil {
 		return err
@@ -609,10 +665,10 @@ func (s *Store) Rewrite(msgs []llm.Message) error {
 		return err
 	}
 	if err := os.Rename(tmp.Name(), s.Path); err != nil {
-		s.file, _ = privatefile.Open(s.Path, os.O_APPEND|os.O_RDWR)
+		s.file, _ = privatefile.Open(s.Path, os.O_RDWR)
 		return err
 	}
-	f, err := privatefile.Open(s.Path, os.O_APPEND|os.O_RDWR)
+	f, err := privatefile.Open(s.Path, os.O_RDWR)
 	if err != nil {
 		return err
 	}
@@ -633,7 +689,7 @@ func (s *Store) Close() error {
 	}
 	var err error
 	if s.file != nil {
-		err = s.file.Close()
+		err = errors.Join(s.finishRecordRollback(), s.file.Close())
 	}
 	if s.stopHeartbeat != nil {
 		s.stopHeartbeat()
