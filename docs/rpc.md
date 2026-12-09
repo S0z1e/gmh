@@ -266,7 +266,11 @@ echoed in the response):
   as subtotals when their corresponding completeness flag is false.
   `metering_available` indicates whether lifetime metering can be read.
   `cost_usd` and `current_run_cost_usd` are present only when the respective
-  provider usage has complete pricing evidence.
+  provider usage has complete pricing evidence. When `metering.lower_bound` is
+  true after journal repair, `metering.estimate_usd` holds the recorded subtotal.
+  RPC omits both the lifetime `usage.cost_usd` and `agent_settled.session_cost_usd`,
+  even after the lower bound is accepted for budget enforcement. Fully priced
+  work after resume still reports turn and current-run costs.
 - `jobs` → background bash jobs (`id`, `status` [`running`, `done`, or `unknown`], `elapsed` seconds, `command`, plus `cwd`, `output_file`, `pid`, `pgid`, `adopted`, `recovery_note`, `exit_code` when known, and `error` when present).
 - `stop_job` `{"job_id":"bg-1"}` → explicitly terminates a running/adopted job (also available via `/jobs stop <id>` or `/jobs kill <id>`); refuses `unknown` jobs without signalling. Returns `{"job_id":"bg-1","text":"...","exit_code":...,"output_file":"..."}`.
 - `new_session` → `{"session":"<new id>"}`. Starts a fresh session

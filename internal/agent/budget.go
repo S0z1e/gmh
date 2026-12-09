@@ -77,7 +77,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 			return parent, func() {}, unavail
 		}
 		if err == nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
-			costComplete := totals.UnpricedAttempts() == 0 && !totals.LegacyHistory && !totals.RecoveryGap && !totals.LowerBound
+			costComplete := totals.CostComplete()
 			if totals.RecoveryGap {
 				recovery, recErr := c.Session.UsageRecovery()
 				if recErr != nil {
