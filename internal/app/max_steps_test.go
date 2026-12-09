@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,65 +18,64 @@ import (
 )
 
 func TestMaxStepsFlag(t *testing.T) {
-	newFS := func() (*flag.FlagSet, *MaxStepsFlag, *bytes.Buffer) {
-		fs := flag.NewFlagSet("harness", flag.ContinueOnError)
-		var buf bytes.Buffer
-		fs.SetOutput(&buf)
-		f := RegisterMaxStepsFlag(fs)
-		return fs, f, &buf
+	for _, tc := range []struct {
+		name    string
+		literal string
+		param   int
+		tui     int
+		wantErr string
+	}{
+		{name: "omitted", param: 0, tui: -1},
+		{name: "unlimited", literal: "0", param: -1, tui: 0},
+		{name: "decimal", literal: "12", param: 12, tui: 12},
+		{name: "leading zero", literal: "050", param: 40, tui: 40},
+		{name: "hex", literal: "0x10", param: 16, tui: 16},
+		{name: "binary", literal: "0b101", param: 5, tui: 5},
+		{name: "octal prefix", literal: "0o10", param: 8, tui: 8},
+		{name: "digit separator", literal: "1_000", param: 1000, tui: 1000},
+		{name: "invalid octal", literal: "08", wantErr: "invalid syntax"},
+		{name: "negative", literal: "-1", wantErr: ">= 0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("harness", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			f := RegisterMaxStepsFlag(fs)
+			var args []string
+			if tc.literal != "" {
+				args = []string{"-max-steps", tc.literal}
+			}
+			err := fs.Parse(args)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Parse(%v) error = %v, want %q", args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if f.Param() != tc.param || f.TUIFlagValue() != tc.tui {
+				t.Fatalf("Param() = %d, TUIFlagValue() = %d, want %d and %d",
+					f.Param(), f.TUIFlagValue(), tc.param, tc.tui)
+			}
+		})
 	}
+}
 
-	fs, f, buf := newFS()
-	if err := fs.Parse(nil); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 0 || f.TUIFlagValue() != -1 {
-		t.Fatalf("unset = (%d, %d), want (0, -1)", f.Param(), f.TUIFlagValue())
-	}
+func TestMaxStepsFlagHelp(t *testing.T) {
+	fs := flag.NewFlagSet("harness", flag.ContinueOnError)
+	var buf bytes.Buffer
+	fs.SetOutput(&buf)
+	RegisterMaxStepsFlag(fs)
 	fs.PrintDefaults()
 	help := buf.String()
 	if strings.Contains(help, "-1") {
 		t.Fatalf("help output should not advertise -1: %s", help)
 	}
-	if !strings.Contains(help, "omit to use config maxSteps or default 50") {
-		t.Fatalf("help output missing policy summary: %s", help)
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "0"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != -1 || f.TUIFlagValue() != 0 {
-		t.Fatalf("zero = (%d, %d), want (-1, 0)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "12"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 12 || f.TUIFlagValue() != 12 {
-		t.Fatalf("positive = (%d, %d), want (12, 12)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "0x10"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 16 || f.TUIFlagValue() != 16 {
-		t.Fatalf("hex = (%d, %d), want (16, 16)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "050"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 40 || f.TUIFlagValue() != 40 {
-		t.Fatalf("octal = (%d, %d), want (40, 40)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, _, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "-1"}); err == nil || !strings.Contains(err.Error(), ">= 0") {
-		t.Fatalf("negative explicit err = %v, want >= 0 error", err)
+	for _, want := range []string{"omit to use config maxSteps or default 50", "0 = unlimited", "050 = 40", "0x10 = 16"} {
+		if !strings.Contains(help, want) {
+			t.Errorf("help output missing %q: %s", want, help)
+		}
 	}
 }
 

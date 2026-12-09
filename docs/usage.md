@@ -227,7 +227,7 @@
   - Existing `suggest` and `auto` settings are accepted. `suggest` has
     the same policy as `ask-for-approval`. `auto` skips routine prompts and
     still asks for protected writes and host Git status under `--sandbox`.
-- Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, the system prompt and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
+- Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, a read-only system prompt listing its available tools, and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
   The parent waits for one child at a time. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus the usual tool-free final attempt at the limit. Provider calls and tool reservations use the parent's remaining turn and session budgets.
   The parent receives the invocation ID, status, transcript path and up to 4096 UTF-8 bytes of result text. Cancelling the turn also cancels its child. RPC clients can cancel just the child.
   Compaction retains at most one `result` field across delegated receipts in the parent context, up to 4096 UTF-8 bytes in total. When compaction omits an older answer, the receipt keeps its transcript path and sets `truncated` to `true`.
@@ -380,11 +380,11 @@
   steps per turn) across CLI, TUI, and RPC. Set `maxSteps` in config
   (global or trusted project) or pass `-max-steps N` at startup to override
   it:
-  - Omitted (`maxSteps` omitted or `null` in config, `-max-steps` omitted on
-    CLI/TUI/RPC, or `0` in Go `app.Params` / `agent.Config`): a trusted project
-    file that omits `maxSteps` or sets `null` inherits the global config value
-    (including global `0` for unlimited), falling back to `50` steps when
-    neither file sets it.
+  - Omitting `-max-steps` (or setting `app.Params.MaxSteps` to `0` in Go)
+    uses the configured limit. A trusted project file that omits `maxSteps`
+    or sets it to `null` inherits the global value, including `0` for
+    unlimited. If neither file sets a value, the limit is `50`. A directly
+    constructed `agent.Config` with `MaxSteps` set to `0` selects `50`.
   - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
@@ -397,8 +397,8 @@
     (three failed attempts without proven progress), the stop-hook veto cap
     (8), and background job lifetimes (`DefaultBackgroundMaxLifetime`) still
     apply.
-  - Negative (`-max-steps < 0` or `"maxSteps": < 0` in config): rejected at
-    startup or config validation.
+  - The flag rejects negative values. A negative `maxSteps` in the merged
+    configuration also fails validation before the flag override applies.
   The effective limit is surfaced in the CLI banner (`max-steps=50` or
   `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
   RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).
