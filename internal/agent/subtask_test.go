@@ -119,6 +119,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	const observation = "child-only file observation"
 	const task = "locate the parser"
 	c := subtaskConfig(t, nil)
+	c.UsageRates = llm.Rates{Configured: true, Complete: true, OutputPerMTok: 1}
 	c.TraceRequests = true
 	c.Tools = slices.DeleteFunc(ToolsForMode(ToolModePlan, c.Tools), func(d llm.ToolDef) bool {
 		return d.Function.Name == "grep"
@@ -188,6 +189,9 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	totals, err := reopened.UsageTotals()
 	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 76 || c.LastTurnBudget.ToolCalls != 2 {
 		t.Fatalf("parent budget=%+v totals=%+v err=%v", c.LastTurnBudget, totals, err)
+	}
+	if totals.EstimateUSD != .000016 || c.LastTurnBudget.RecordedCostUSD != totals.EstimateUSD {
+		t.Fatalf("delivered result cost: parent meter=%g journal=%g", c.LastTurnBudget.RecordedCostUSD, totals.EstimateUSD)
 	}
 	history, err := session.Load(reopened.ID)
 	if err != nil {

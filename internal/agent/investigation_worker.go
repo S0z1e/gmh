@@ -84,6 +84,7 @@ func (r investigationReply) err() error {
 }
 
 type investigationPeer struct {
+	reviewer  *llm.Client // parent's model for automatic approvals
 	out       *json.Encoder
 	writeMu   sync.Mutex
 	exchanges sync.Map // attempt ID to *providerExchange
@@ -208,6 +209,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	if s.HTTPTimeout != nil {
 		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
 	}
+	p.reviewer = s.Client
 	defs := investigationTools(s.Tools)
 	c := &Config{
 		worker: p, Client: s.Client, Exec: executor, Session: store,

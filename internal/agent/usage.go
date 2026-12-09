@@ -5,15 +5,52 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
+	"math/big"
+	"slices"
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 )
 
+// RatesReady reports whether the configured schedule covers this model's API.
+func (c *Config) RatesReady() bool {
+	return c.UsageRates.BudgetReady() && (c.Client == nil || c.Client.Mode() != "anthropic" || c.UsageRates.CacheWriteConfigured)
+}
+
+// Snapshot the issuing model's effective schedule before dispatch. Stream
+// callbacks can change configuration while the request is in flight.
+func (c *Config) ratesForAttempt() llm.Rates {
+	if !c.RatesReady() {
+		return llm.Rates{}
+	}
+	rates := c.UsageRates
+	rates.Tiers = slices.Clone(rates.Tiers)
+	return rates
+}
+
+// priceAttempt attaches the journal estimate and returns the same exact
+// amount for budget enforcement. Missing price evidence leaves both unknown.
+func priceAttempt(record *session.UsageAttempt, rates llm.Rates) *big.Rat {
+	trace := record.Request
+	u := trace.Usage
+	if u == nil || !rates.Configured || !trace.PriceCountsComplete || u.TotalTokens != u.PromptTokens+u.CompletionTokens {
+		return nil
+	}
+	amount, known := rates.BudgetCost(*u, trace.StartedAt)
+	if !known {
+		return nil
+	}
+	estimate, _ := amount.Float64()
+	if math.IsInf(estimate, 0) || amount.Sign() < 0 {
+		return nil
+	}
+	record.EstimateUSD, record.ExactEstimateUSD, record.RateSource = &estimate, amount.RatString(), rates.Source
+	return amount
+}
+
 // Accounting runs even when request diagnostics are disabled. Persist exactly
 // the observed attempt before another request or tool action can begin.
-func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace) {
+func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace, rates llm.Rates) {
 	if c.resources != nil {
 		c.resources.recordMu.Lock()
 		defer c.resources.recordMu.Unlock()
@@ -23,26 +60,12 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 		c.worker.meter(c, investigationRequest{Kind: "usage", Operation: operation, Attempt: attempt, Trace: &trace})
 		return
 	}
-	invalid := trace.Usage != nil && !trace.Usage.Valid()
-	failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
-	store := c.Session
-	if store == nil {
-		if !trace.RejectedBeforeInference() {
-			c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
-		}
-		return
-	}
 	record := session.UsageAttempt{ID: trace.ID, Operation: operation, Attempt: attempt, Request: trace}
-	if trace.Usage != nil && !invalid && trace.PriceCountsComplete && trace.Usage.TotalTokens == trace.Usage.PromptTokens+trace.Usage.CompletionTokens && c.UsageRates.Configured {
-		if amount, known := c.UsageRates.BudgetCost(*trace.Usage, trace.StartedAt); known {
-			estimate, _ := amount.Float64()
-			if !math.IsNaN(estimate) && !math.IsInf(estimate, 0) && estimate >= 0 {
-				record.EstimateUSD, record.RateSource = &estimate, c.UsageRates.Source
-				record.ExactEstimateUSD = amount.RatString()
-			}
-		}
+	cost := priceAttempt(&record, rates)
+	var err error
+	if store := c.Session; store != nil {
+		err = store.RecordUsage(record)
 	}
-	err := store.RecordUsage(record)
 	quarantined := false
 	if errors.Is(err, session.ErrInvalidProviderUsage) {
 		// The journal kept the attempt and dropped its counters. The tracker
@@ -51,6 +74,7 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 		trace.Usage = nil
 		trace.TokensComplete = false
 		trace.PriceCountsComplete = false
+		cost = nil
 		err = nil
 		quarantined = true
 		if !c.invalidUsageStopsTurn() {
@@ -58,7 +82,7 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 		}
 	}
 	if !trace.RejectedBeforeInference() {
-		c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
+		c.recordBudgetUsage(trace, cost)
 	}
 	if err != nil {
 		c.noteStorageErr(fmt.Errorf("save provider usage: %w", err))
@@ -173,7 +197,7 @@ func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
 	}
 }
 
-func (c *Config) requestContext(ctx context.Context, operation string, attempt int, spent *llm.Usage) context.Context {
+func (c *Config) requestContext(ctx context.Context, operation string, attempt int, spent *llm.Usage, rates llm.Rates) context.Context {
 	requiredSlots := int64(1)
 	if c.worker != nil {
 		if operation == "approval_review" {
@@ -187,7 +211,7 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 		}
 		// Record first. A wire-invalid report is quarantined there, and a
 		// journal failure must not be dropped because a sentinel was set first.
-		c.recordAttempt(operation, attempt, trace)
+		c.recordAttempt(operation, attempt, trace, rates)
 		if trace.Usage != nil && !trace.Usage.Valid() && persistErrIsQuarantine(c.persistErr) && c.invalidUsageStopsTurn() && !errors.Is(c.persistErr, session.ErrInvalidProviderUsage) {
 			c.persistErr = errInvalidProviderUsage
 		}
@@ -205,7 +229,7 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 	})
 	requestCtx = llm.WithRequestStart(requestCtx, func(trace llm.RequestTrace) error {
 		if c.worker != nil {
-			return c.worker.meter(c, investigationRequest{Kind: "begin", ID: trace.ID, Count: requiredSlots})
+			return c.worker.meter(c, investigationRequest{Kind: "begin", ID: trace.ID, Count: requiredSlots, Operation: operation})
 		}
 		return c.beginAttempt(trace.ID)
 	})

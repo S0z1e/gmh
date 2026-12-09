@@ -168,7 +168,7 @@ func (d *delegation) run() subtaskCompletion {
 		budget.wakeLocked()
 		budget.mu.Unlock()
 	}()
-	host := investigationHost{parent: d.parent, posts: d.posts, accounting: Config{Session: d.parent.Session, UsageRates: d.parent.UsageRates, resources: budget}}
+	host := investigationHost{parent: d.parent, model: d.parent, posts: d.posts, accounting: Config{Session: d.parent.Session, resources: budget}}
 	var result investigationResult
 	if d.specErr != nil {
 		result = failedInvestigation("error", d.specErr)

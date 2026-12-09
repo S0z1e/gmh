@@ -18,6 +18,7 @@ type RequestTrace struct {
 	RequestBytes   int       `json:"request_bytes"`
 	ID             string    `json:"id"`
 	PreviousID     string    `json:"previous_id,omitempty"`
+	Provider       string    `json:"provider,omitempty"`
 	Model          string    `json:"model"`
 	API            string    `json:"api"`
 	EndpointHash   string    `json:"endpoint_hash"`
@@ -179,7 +180,7 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	if json.Unmarshal(body, &fields) != nil {
 		return nil
 	}
-	t := RequestTrace{ID: rand.Text(), Model: c.Model, API: c.Mode(), EndpointHash: hashBytes([]byte(c.endpoint())), RequestHash: hashBytes(body), Relation: "baseline"}
+	t := RequestTrace{ID: rand.Text(), Provider: c.Provider, Model: c.Model, API: c.Mode(), EndpointHash: hashBytes([]byte(c.endpoint())), RequestHash: hashBytes(body), Relation: "baseline"}
 	t.StartedAt = o.started.UTC()
 	t.RequestBytes = len(body)
 	if key := fields["prompt_cache_key"]; len(key) > 0 {
@@ -232,7 +233,7 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	c.traceMu.Lock()
 	if prev := c.previousTrace; prev != nil {
 		t.PreviousID = prev.ID
-		t.ScopeChanged = t.Model != prev.Model || t.API != prev.API || t.EndpointHash != prev.EndpointHash || t.CacheKeyHash != prev.CacheKeyHash
+		t.ScopeChanged = t.Provider != prev.Provider || t.Model != prev.Model || t.API != prev.API || t.EndpointHash != prev.EndpointHash || t.CacheKeyHash != prev.CacheKeyHash
 		t.SystemChanged = t.SystemHash != prev.SystemHash
 		t.ToolsChanged = t.ToolsHash != prev.ToolsHash
 		t.SettingsChanged = t.SettingsHash != prev.SettingsHash

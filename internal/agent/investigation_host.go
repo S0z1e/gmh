@@ -20,12 +20,15 @@ import (
 const investigationStopGrace = 250 * time.Millisecond
 
 type investigationHost struct {
-	parent       *Config
-	accounting   Config
-	spent        llm.Usage
-	pending      string // durable dispatch permission, awaiting usage or proof of non-dispatch
-	posts        chan struct{}
-	postReserved bool // ownership transfers to the relay goroutine on dispatch
+	parent        *Config
+	model         *Config // issuing investigation model and rate schedule
+	accounting    Config
+	spent         llm.Usage
+	pending       string // durable dispatch permission, awaiting usage or proof of non-dispatch
+	pendingClient *llm.Client
+	pendingRates  llm.Rates
+	posts         chan struct{}
+	postReserved  bool // ownership transfers to the relay goroutine on dispatch
 }
 
 func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
@@ -109,7 +112,7 @@ func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) in
 		// The worker may have dispatched. Keep the marker and charge a gap
 		// to the live meter; another request cannot erase missing evidence.
 		h.accounting.Session.LeaveUsageAttemptPending()
-		h.accounting.recordBudgetUsage(nil, time.Now(), false, false, true)
+		h.accounting.recordBudgetUsage(llm.RequestTrace{Outcome: "failed"}, nil)
 	}
 	return result
 }
@@ -182,7 +185,7 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				h.postReserved = false
 				postCtx, cancel := context.WithCancel(ctx)
 				cancelPost = cancel
-				frames = relayProviderPost(postCtx, h.parent.Client, req.ID, req.Post, h.posts)
+				frames = relayProviderPost(postCtx, h.pendingClient, req.ID, req.Post, h.posts)
 				continue
 			case "finished":
 				if req.Result == nil || h.pending != "" {
@@ -262,13 +265,21 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		if h.pending != "" || req.ID == "" {
 			return r, errors.New("invalid investigation dispatch")
 		}
-		if err = h.reservePost(ctx); err == nil {
+		model := h.model
+		if req.Operation == "Subtask approval_review" {
+			model = h.parent
+		}
+		if model.Client.HTTP != nil {
+			err = h.reservePost(ctx)
+		}
+		if err == nil {
 			err = ctx.Err()
 		}
 		if err == nil {
 			err = c.budgetRequestWithChildSlots(req.Count)
 		}
 		if err == nil {
+			h.pendingClient, h.pendingRates = model.Client, model.ratesForAttempt()
 			err = c.beginAttempt(req.ID)
 			var marker *session.ErrPendingUsageMarker
 			if err == nil || errors.As(err, &marker) {
@@ -290,7 +301,7 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		}
 		h.releaseUnusedPost()
 		trace := *req.Trace
-		c.recordAttempt(req.Operation, req.Attempt, trace)
+		c.recordAttempt(req.Operation, req.Attempt, trace, h.pendingRates)
 		if trace.Usage != nil && trace.Usage.Valid() {
 			c.addObservedUsage(&h.spent, *trace.Usage)
 		}

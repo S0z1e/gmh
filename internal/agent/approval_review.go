@@ -97,7 +97,12 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	var spent llm.Usage
-	msg, _, reviewErr := c.Client.Chat(c.requestContext(reviewCtx, "approval_review", 1, &spent), []llm.Message{
+	client := c.Client
+	if c.worker != nil {
+		client = c.worker.reviewer
+	}
+	reviewCtx = c.requestContext(reviewCtx, "approval_review", 1, &spent, c.ratesForAttempt())
+	msg, _, reviewErr := client.Chat(reviewCtx, []llm.Message{
 		{Role: "system", Content: reviewInstructions},
 		{Role: "user", Content: string(data)},
 	}, nil, nil)
