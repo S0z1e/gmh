@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"minimalharness/internal/fileguard"
 	"minimalharness/internal/session"
 )
 
@@ -28,6 +29,9 @@ func (r *replayListingReads) readAll(src io.Reader) ([]byte, error) {
 	r.bytes += int64(len(data))
 	return data, err
 }
+
+// Model listing an archive beyond its most recent timestamp tick.
+func archiveListingTime() time.Time { return time.Now().Add(2 * replayTimestampWindow) }
 
 func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
 	if !replayChangeTimeSupported() {
@@ -47,7 +51,7 @@ func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
 		}
 	}
 	var reads replayListingReads
-	c := replayConnectionCache{readAll: reads.readAll}
+	c := replayConnectionCache{readAll: reads.readAll, now: archiveListingTime}
 	for i, id := range []string{"session-a", "session-b", "session-a"} {
 		var group sync.WaitGroup
 		for range 4 {
@@ -62,6 +66,55 @@ func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
 		if want := int64((i + 1) * len(line)); reads.bytes != want {
 			t.Fatalf("after listing %s: read %d log bytes, want %d", id, reads.bytes, want)
 		}
+	}
+}
+
+func TestReplayConnectionCacheSameTimestampTick(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	log, err := openReplayLog("coarse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	const record = `{"sequence":1,"connection_id":"alpha"}`
+	if err := log.append([]byte(record), false); err != nil {
+		t.Fatal(err)
+	}
+	info, err := log.file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp, err := fileguard.ChangeTime(log.file, info)
+	if err != nil || stamp == 0 {
+		t.Skipf("file change timestamp unavailable: %v", err)
+	}
+
+	// Keep the real inode, size, mtime and ctime identical. Vary only the
+	// bytes delivered by a read, as with two equal-size writes in one tick.
+	now := time.Unix(0, stamp)
+	id := "alpha"
+	reads := 0
+	c := replayConnectionCache{now: func() time.Time { return now }}
+	c.readAll = func(r io.Reader) ([]byte, error) {
+		data, err := io.ReadAll(r)
+		reads++
+		if reads == 2 {
+			// A tick ending during the read cannot certify those bytes.
+			now = now.Add(2 * replayTimestampWindow)
+		}
+		return bytes.ReplaceAll(data, []byte("alpha"), []byte(id)), err
+	}
+	for _, want := range []string{"alpha", "bravo", "delta", "delta"} {
+		id = want
+		conns, _, _, err := c.list("coarse")
+		if err != nil || len(conns) != 1 || conns[0].ConnectionID != want {
+			t.Fatalf("after write of %q: connections %+v, err %v", want, conns, err)
+		}
+	}
+	if reads != 3 {
+		t.Fatalf("read the log %d times, want two unsettled scans and one cache fill", reads)
 	}
 }
 
@@ -119,6 +172,7 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 		return resp
 	}
 	var cached Server
+	cached.connectionCache.now = archiveListingTime
 	check := func(id, after, wantType string) listConnectionsPage {
 		t.Helper()
 		got := page(&cached, id, after)
@@ -163,6 +217,9 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("rewrite by another process: %v: %s", err, output)
 	}
+	// The new write can share the old ctime on a coarse filesystem. Use the
+	// production clock for this transition, then model the replaced archive.
+	cached.connectionCache.now = nil
 	check(id, "alpha", "error")
 	check(id, "delta", "response")
 
@@ -181,6 +238,7 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 	if err := publishReplayFile(replacement, log.path); err != nil {
 		t.Fatal(err)
 	}
+	cached.connectionCache.now = archiveListingTime
 	check(id, "omega", "response")
 	if err := os.Truncate(log.path, int64(len(first)+1)); err != nil {
 		t.Fatal(err)
@@ -222,7 +280,7 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		b.Fatal(err)
 	}
-	f, err := os.Create(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -246,6 +304,9 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 	if info.Size() < maxReplayLogBytes*95/100 || info.Size() > maxReplayLogBytes {
 		b.Fatalf("fixture size %d outside near-cap range", info.Size())
 	}
+	// Benchmark an unchanged archive with the production clock. Let the
+	// filesystem timestamp window elapse once, outside all timed loops.
+	time.Sleep(replayTimestampWindow)
 
 	var out bytes.Buffer
 	s := &Server{out: &out}

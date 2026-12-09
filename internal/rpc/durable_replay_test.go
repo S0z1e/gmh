@@ -3228,6 +3228,7 @@ func TestListConnectionsPagesLargeRetainedLogAndIncludesCappedBound(t *testing.T
 	var seen []replayConnectionSummary
 	var reads replayListingReads
 	s.connectionCache.readAll = reads.readAll
+	s.connectionCache.now = archiveListingTime
 	cursor := ""
 	pages := 0
 	for {

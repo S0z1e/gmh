@@ -6,7 +6,7 @@ import (
 	"syscall"
 )
 
-// ChangeTime returns the filesystem change timestamp for the open file.
+// ChangeTime returns the file's change timestamp in Unix nanoseconds.
 func ChangeTime(_ *os.File, info os.FileInfo) (int64, error) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

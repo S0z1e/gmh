@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"minimalharness/internal/fileguard"
 )
@@ -12,6 +13,11 @@ type replayFileVersion struct {
 	info   os.FileInfo
 	change int64
 }
+
+// Filesystems can round timestamps to whole seconds or two-second ticks.
+// A scan starting in that interval can race a same-size rewrite whose writer
+// restores mtime, leaving even the inode's change timestamp indistinguishable.
+const replayTimestampWindow = 2 * time.Second
 
 func replayVersion(f *os.File, info os.FileInfo) replayFileVersion {
 	if info == nil || info.Size() > maxReplayLogBytes {
@@ -39,6 +45,7 @@ type replayConnectionCache struct {
 	health string
 
 	readAll func(io.Reader) ([]byte, error) // tests count payload reads
+	now     func() time.Time                // tests control the age of a file version
 }
 
 func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummary, string, bool, error) {
@@ -49,10 +56,18 @@ func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummar
 	version := replayVersion(f, info)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.last.matches(version) {
+	now := time.Now
+	if c.now != nil {
+		now = c.now
+	}
+	// Check before reading: the timestamp tick may elapse during a scan
+	// whose first bytes still belong to an older revision.
+	settled := version.info != nil && now().Sub(time.Unix(0, version.change)) >= replayTimestampWindow
+	if settled && c.last.matches(version) {
 		f.Close()
 		return c.conns, c.health, true, nil
 	}
+	c.last, c.conns, c.health = replayFileVersion{}, nil, ""
 
 	read := c.readAll
 	if read == nil {
@@ -68,7 +83,7 @@ func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummar
 		return nil, replayHealthOK, false, err
 	}
 	conns, health, err := summarizeReplayConnections(snapshot)
-	if err == nil && int64(len(snapshot)) == info.Size() && version.matches(end) {
+	if settled && err == nil && int64(len(snapshot)) == info.Size() && version.matches(end) {
 		c.last, c.conns, c.health = version, conns, health
 	}
 	return conns, health, true, err
