@@ -377,11 +377,11 @@
   steps per turn) across CLI, TUI, and RPC. Set `maxSteps` in config
   (global or trusted project) or pass `-max-steps N` at startup to override
   it:
-  - Omitted (`maxSteps` omitted or `null` in config, `-max-steps` omitted on
-    CLI/TUI/RPC, or `0` in Go `app.Params` / `agent.Config`): a trusted project
-    file that omits `maxSteps` or sets `null` inherits the global config value
-    (including global `0` for unlimited), falling back to `50` steps when
-    neither file sets it.
+  - Omitting `-max-steps` (or setting `app.Params.MaxSteps` to `0` in Go)
+    uses the configured limit. A trusted project file that omits `maxSteps`
+    or sets it to `null` inherits the global value, including `0` for
+    unlimited. If neither file sets a value, the limit is `50`. A directly
+    constructed `agent.Config` with `MaxSteps` set to `0` selects `50`.
   - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
@@ -394,8 +394,8 @@
     (three failed attempts without proven progress), the stop-hook veto cap
     (8), and background job lifetimes (`DefaultBackgroundMaxLifetime`) still
     apply.
-  - Negative (`-max-steps < 0` or `"maxSteps": < 0` in config): rejected at
-    startup or config validation.
+  - The flag rejects negative values. A negative `maxSteps` in the merged
+    configuration also fails validation before the flag override applies.
   The effective limit is surfaced in the CLI banner (`max-steps=50` or
   `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
   RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).
