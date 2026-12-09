@@ -64,7 +64,7 @@ func (r *Runner) sessionCostLine() string {
 	if r.SessionMetering.PricedAttempts == 0 {
 		return r.withCostCap("fee: " + r.App.Cfg.Client.ProviderName() + " price unverified")
 	}
-	if r.SessionMetering.UnpricedAttempts() != 0 || r.SessionMetering.LegacyHistory || r.SessionMetering.RecoveryGap || r.SessionMetering.LowerBound {
+	if !r.SessionMetering.CostComplete() {
 		return r.withCostCap(fmt.Sprintf("est. recorded subtotal: ~$%.4f (pricing incomplete; provider price unverified)", r.SessionCost))
 	}
 	return r.withCostCap(fmt.Sprintf("est. cost: ~$%.4f (rates: recorded attempt schedules; provider price unverified)", r.SessionCost))

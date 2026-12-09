@@ -19,7 +19,9 @@ type usageRegressionTransport func(*http.Request) (*http.Response, error)
 func (f usageRegressionTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 func usageRegressionServer(t *testing.T, rates bool) (*Server, *bytes.Buffer) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	root := t.TempDir()
 	store, err := session.Open("native", session.OpenOptions{Workspace: root})
 	if err != nil {

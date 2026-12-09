@@ -828,7 +828,7 @@ func (s *Server) handleQuery(req Request) {
 		if st.runCostKnown {
 			data["current_run_cost_usd"] = st.runCost
 		}
-		if st.meteringAvailable && st.metering.UnpricedAttempts() == 0 && !st.metering.LegacyHistory && !st.metering.RecoveryGap && (st.metering.Attempts > 0 || st.ratesConfigured) {
+		if st.meteringAvailable && st.metering.CostComplete() && (st.metering.Attempts > 0 || st.ratesConfigured) {
 			c := st.sessionCost
 			data["cost_usd"] = &c
 		}
@@ -2703,7 +2703,7 @@ func (s *Server) runTurn(req Request) {
 		settled.CostUSD = &c
 
 	}
-	if st.meteringAvailable && st.metering.PricedAttempts > 0 && st.metering.UnpricedAttempts() == 0 && !st.metering.LegacyHistory && !st.metering.RecoveryGap {
+	if st.meteringAvailable && st.metering.PricedAttempts > 0 && st.metering.CostComplete() {
 		sc := st.sessionCost
 		settled.SessionCostUSD = &sc
 	}
