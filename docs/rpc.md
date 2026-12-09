@@ -201,8 +201,10 @@ echoed in the response):
   transcript contains one tool reply for the launch and a turn-internal user
   message of kind `subtask_result` for the finding. On resume, each previously
   committed finding is restored once. An unfinished invocation gets its own
-  `interrupted` receipt. Child `step_usage` and `llm_request` events carry
-  `subtask_id` and the child's own `step_id`.
+  `interrupted` receipt. Child `step_usage`, `llm_request`, `approval_request`
+  and `continuation_request` events carry the delegation's `subtask_id` and
+  the child's own `step_id`. On an approval request, `invocation_id`
+  identifies the child tool call that needs approval.
 - `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. In foreground mode, the parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
   A failed child can report `child_token_limit`, `child_tool_limit`, `child_cost_limit`, `child_deadline`, `child_pricing_unavailable` or `child_usage_unavailable` in `reason`. The parent can continue after each of these outcomes within its remaining turn and session limits.
   A child that needs manual approval in print mode or under deny-without-prompt returns `cancelled` with reason `approval_unavailable`. If the RPC connection drops while the child needs a dialog, the reason is `approval_detached`. The protected call is skipped. A live parent can continue with tools its own policy permits. An explicit abort, shutdown or the configured detach cancellation still stops the whole turn.

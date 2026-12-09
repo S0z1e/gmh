@@ -2218,7 +2218,7 @@ func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	s.approvals[id] = pendingApproval{ch: ch, req: req}
 	s.approvalsMu.Unlock()
 	defer func() { s.approvalsMu.Lock(); delete(s.approvals, id); s.approvalsMu.Unlock() }()
-	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
+	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, SubtaskID: req.SubtaskID, StepID: req.StepID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
 	var timeoutCh <-chan time.Time
 	if s.approvalTimeout > 0 {
 		timer := time.NewTimer(s.approvalTimeout)
@@ -2281,7 +2281,7 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 		s.continuationsMu.Unlock()
 	}()
 	s.writeEvent(Event{
-		Type: "continuation_request", ID: id, Tool: req.ToolName,
+		Type: "continuation_request", ID: id, Tool: req.ToolName, SubtaskID: req.SubtaskID, StepID: req.StepID,
 		Prompt: req.InputPreview, RepeatCount: req.RepeatCount, Threshold: req.Threshold,
 	})
 	var timeoutCh <-chan time.Time

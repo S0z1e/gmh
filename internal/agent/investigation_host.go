@@ -139,6 +139,16 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 	dialogCtx, cancelDialog := context.WithCancel(ctx)
 	defer cancelDialog()
 	var dialog <-chan investigationReply
+	// A configured HTTP client stays in the supervisor. Its stream uses a
+	// separate reply channel so cancellation never waits on a transport call.
+	var frames <-chan *providerFrame
+	var cancelPost context.CancelFunc
+	var relayedAttempt string
+	defer func() {
+		if cancelPost != nil {
+			cancelPost()
+		}
+	}()
 	cancelled := ctx.Done()
 	for {
 		var reply investigationReply
@@ -148,6 +158,11 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 			reply.Cancel = true
 		case reply = <-dialog:
 			dialog = nil
+		case frame := <-frames:
+			reply.Provider = frame
+			if frame.StatusCode == 0 && len(frame.Data) == 0 {
+				frames = nil
+			}
 		case item := <-input:
 			if item.err != nil {
 				return failedInvestigation("child_exit", fmt.Errorf("investigation exited before its result: %w", item.err))
@@ -157,6 +172,16 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				return failedInvestigation("child_exit", errors.New("unexpected request during an investigation dialog"))
 			}
 			switch req.Kind {
+			case "provider_post":
+				if req.ID == "" || req.ID != h.pending || req.ID == relayedAttempt || req.Post == nil || h.parent.Client.HTTP == nil {
+					reply.Provider = &providerFrame{ID: req.ID, Error: "provider dispatch was not admitted"}
+					break
+				}
+				relayedAttempt = req.ID
+				postCtx, cancel := context.WithCancel(ctx)
+				cancelPost = cancel
+				frames = relayProviderPost(postCtx, h.parent.Client, req.ID, req.Post)
+				continue
 			case "finished":
 				if req.Result == nil || h.pending != "" {
 					return failedInvestigation("child_exit", errors.New("incomplete investigation result"))
@@ -166,6 +191,10 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 				dialog = h.dialog(dialogCtx, req)
 				continue
 			default:
+				if cancelPost != nil && (req.Kind == "usage" || req.Kind == "undispatched") {
+					cancelPost()
+					cancelPost, frames = nil, nil
+				}
 				var err error
 				reply, err = h.handle(ctx, req)
 				if err != nil {

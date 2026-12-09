@@ -217,7 +217,7 @@ func (s *Store) recoverSubtask(start llm.Message) error {
 	if err != nil {
 		return err
 	}
-	return s.writeRecord(data)
+	return s.writeRecord(result.Role, data)
 }
 
 // RecordSubtaskStart commits the reference before the child's first request.

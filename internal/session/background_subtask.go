@@ -60,7 +60,7 @@ func (s *Store) recoverBackgroundSubtasks(pending pendingBackgroundSubtasks) err
 		if err != nil {
 			return err
 		}
-		if err := s.writeRecord(data); err != nil {
+		if err := s.writeRecord(delivery.Role, data); err != nil {
 			return err
 		}
 	}

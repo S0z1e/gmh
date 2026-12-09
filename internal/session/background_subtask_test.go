@@ -47,9 +47,24 @@ func TestBackgroundSubtasksRecoverByInvocation(t *testing.T) {
 	}
 	appendMessage(second.BackgroundDelivery())
 	third, thirdStore := launch("third")
-	third.Status, third.Result = "completed", "saved before parent delivery"
+	// A killed worker can leave part of its last record in the transcript.
+	// Finalize using the supervisor's descriptor, then crash before delivery.
+	writer, err := os.OpenFile(thirdStore.Path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteString(`{"role":"assistant","content":"unfinished`); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	third.Status, third.Reason = "cancelled", "forced_stop"
 	if err := thirdStore.FinalizeSubtask(third); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := thirdStore.Load(); err != nil {
+		t.Fatalf("finalized transcript is unreadable: %v", err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)

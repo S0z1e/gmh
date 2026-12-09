@@ -239,6 +239,7 @@ func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON strin
 	}
 	dec, err := c.ConfirmContinuation(ContinuationRequest{
 		Context:  ctx,
+		StepID:   c.stepID,
 		ToolName: det.ToolName, RepeatCount: det.RepeatCount,
 		Threshold: det.Threshold, InputPreview: det.InputPreview,
 	})
@@ -1717,7 +1718,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				closeMutation()
 				continue
 			}
-			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
+			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, StepID: c.stepID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
 			if c.ApprovalRequired(mode, req) {
 				ok, approver, approvalNote, err := c.approve(ctx, mode, req, reviewIntent, &total)
 				timedOut := errors.Is(err, ErrApprovalTimedOut)
@@ -2234,14 +2235,16 @@ var storeAppend = func(s *session.Store, m llm.Message) error { return s.Append(
 // continuing without a durable tool-call record would make recovery unsafe.
 // A quarantined usage report is not a journal failure: the budget stop still
 // has to record its incomplete task outcome.
-func (c *Config) persist(m llm.Message) {
+func (c *Config) persist(m llm.Message) bool {
 	if c.Session == nil {
-		return
+		return false
 	}
 	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
-		return
+		return false
 	}
 	if err := storeAppend(c.Session, m); err != nil {
 		c.noteStorageErr(fmt.Errorf("save session: %w", err))
+		return false
 	}
+	return true
 }

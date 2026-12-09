@@ -370,6 +370,17 @@ func (c *Client) httpClient() *http.Client {
 	return client
 }
 
+// PostProvider sends an already prepared investigation request through this
+// client's transport and cookie jar, with the same endpoint and redirect policy.
+func (c *Client) PostProvider(ctx context.Context, header http.Header, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = header
+	return c.httpClient().Do(req)
+}
+
 // DefaultTotalTimeout is the per-request backstop when the model
 // sets no timeoutSeconds: 600s, up from the old hardcoded 180s.
 // The idle guard catches a truly stuck stream within 60s, so a

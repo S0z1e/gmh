@@ -154,6 +154,14 @@ func abortRequestTrace(ctx context.Context) {
 	abort(o.attemptID)
 }
 
+// RequestAttemptID identifies the dispatch authorized by WithRequestStart.
+func RequestAttemptID(ctx context.Context) string {
+	if o, _ := ctx.Value(traceKey{}).(*requestObservation); o != nil {
+		return o.attemptID
+	}
+	return ""
+}
+
 // suppressRequestTrace drops a prepared attempt that never left the process,
 // so the completed-attempt observer cannot record it as usage.
 func suppressRequestTrace(ctx context.Context) {

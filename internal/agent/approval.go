@@ -20,6 +20,8 @@ type ApprovalRequest struct {
 	ToolCallID   string
 	TargetPath   string
 	InvocationID string
+	SubtaskID    string
+	StepID       string
 	ToolName     string
 	Arguments    string
 	Protected    bool

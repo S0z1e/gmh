@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"minimalharness/internal/guidance"
@@ -48,6 +49,7 @@ type investigationRequest struct {
 	Approval            *ApprovalRequest     `json:",omitempty"`
 	Continuation        *ContinuationRequest `json:",omitempty"`
 	Result              *investigationResult `json:",omitempty"`
+	Post                *providerPost        `json:",omitempty"`
 }
 
 type investigationResult struct {
@@ -66,6 +68,7 @@ type investigationReply struct {
 	Exceeded            *turnbudget.Exceeded    `json:",omitempty"`
 	Unavailable         *turnbudget.Unavailable `json:",omitempty"`
 	Detached, TimedOut  bool
+	Provider            *providerFrame `json:",omitempty"`
 }
 
 func (r investigationReply) err() error {
@@ -81,18 +84,26 @@ func (r investigationReply) err() error {
 }
 
 type investigationPeer struct {
-	out     *json.Encoder
-	replies <-chan investigationReply
-	strict  bool
+	out       *json.Encoder
+	writeMu   sync.Mutex
+	exchanges sync.Map // attempt ID to *providerExchange
+	replies   <-chan investigationReply
+	strict    bool
 }
 
 // The serial child loop has at most one request outstanding. Losing the
 // supervisor revokes the worker, including a callback stuck outside this loop.
 func (p *investigationPeer) call(req investigationRequest) investigationReply {
+	p.send(req)
+	return <-p.replies
+}
+
+func (p *investigationPeer) send(req investigationRequest) {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
 	if err := p.out.Encode(req); err != nil {
 		tools.ExitOrphanedInvestigation()
 	}
-	return <-p.replies
 }
 
 func (p *investigationPeer) meter(c *Config, req investigationRequest) error {
@@ -137,6 +148,7 @@ func serveInvestigation() int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	replies := make(chan investigationReply)
+	peer := &investigationPeer{out: json.NewEncoder(os.Stdout), replies: replies, strict: spec.Strict}
 	go func() {
 		for {
 			var r investigationReply
@@ -146,16 +158,15 @@ func serveInvestigation() int {
 			}
 			if r.Cancel {
 				cancel()
+			} else if r.Provider != nil {
+				peer.receiveProviderFrame(r.Provider)
 			} else {
 				replies <- r
 			}
 		}
 	}()
-	peer := &investigationPeer{out: json.NewEncoder(os.Stdout), replies: replies, strict: spec.Strict}
 	result := peer.run(ctx, &spec)
-	if err := peer.out.Encode(investigationRequest{Kind: "finished", Result: &result}); err != nil {
-		return 1
-	}
+	peer.send(investigationRequest{Kind: "finished", Result: &result})
 	return 0
 }
 
@@ -195,7 +206,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		executor.Plugins = reg
 	}
 	if s.HTTPTimeout != nil {
-		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout}
+		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
 	}
 	defs := investigationTools(s.Tools)
 	c := &Config{
@@ -212,12 +223,14 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 			}
 		},
 		Ask: func(req ApprovalRequest) (bool, error) {
+			req.SubtaskID = s.Invocation.ID
 			reply := p.call(investigationRequest{Kind: "ask", Approval: &req})
 			return reply.Approved, reply.err()
 		},
 	}
 	if s.HasContinuation {
 		c.ConfirmContinuation = func(req ContinuationRequest) (ContinuationDecision, error) {
+			req.SubtaskID = s.Invocation.ID
 			reply := p.call(investigationRequest{Kind: "continue", Continuation: &req})
 			return reply.Decision, reply.err()
 		}

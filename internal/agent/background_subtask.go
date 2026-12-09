@@ -128,8 +128,7 @@ func (c *Config) deliverSubtask(msgs []llm.Message, done subtaskCompletion) []ll
 		return msgs
 	}
 	m := done.report.BackgroundDelivery()
-	c.persist(m)
-	if c.persistErr == nil {
+	if c.persist(m) {
 		c.emit(Event{Kind: EventSubtaskDone, Text: done.report.Status, ToolName: tools.DelegateTool, ToolCallID: done.callID,
 			InvocationID: done.report.InvocationID, ToolOutput: m.Content, ToolOutputFile: done.report.Transcript,
 			ToolTruncated: done.report.Truncated})

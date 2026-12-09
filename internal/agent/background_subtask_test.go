@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/session"
 	"minimalharness/internal/turnbudget"
 )
 
@@ -161,5 +162,22 @@ func TestStepCapSettlesBackgroundChildBeforeGraceAnswer(t *testing.T) {
 	answer, _, err := c.Run(ctx, []llm.Message{{Role: "user", Kind: "task", Content: "investigate"}})
 	if err == nil || c.LastTerminalReason != TerminalMaxTurns || answer != "child was cancelled at the step cap" || len(c.Subtasks()) != 0 {
 		t.Fatalf("answer=%q, reason=%s, live=%v, err=%v", answer, c.LastTerminalReason, c.Subtasks(), err)
+	}
+}
+
+func TestBackgroundReceiptPublishedDuringUsageQuarantine(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	c.background = &backgroundSubtasks{pending: 1}
+	c.persistErr = errInvalidProviderUsage
+	var events []Event
+	c.OnEvent = func(e Event) { events = append(events, e) }
+	report := session.SubtaskResult{InvocationID: "child", Transcript: "child.jsonl", Status: "completed", Result: "found"}
+	msgs := c.deliverSubtask(nil, subtaskCompletion{finalized: true, callID: "call", report: report})
+	history, err := c.Session.Load()
+	if err != nil || len(history) != 1 || history[0].Content != report.Text() || len(msgs) != 1 || msgs[0].Content != history[0].Content {
+		t.Fatalf("receipt not delivered: history=%v, messages=%v err=%v", history, msgs, err)
+	}
+	if c.persistErr != errInvalidProviderUsage || len(events) != 1 || events[0].Kind != EventSubtaskDone || events[0].InvocationID != report.InvocationID {
+		t.Fatalf("quarantine=%v events=%v", c.persistErr, events)
 	}
 }

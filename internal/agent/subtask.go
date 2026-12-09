@@ -62,9 +62,6 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		return nil, errors.New("investigation requires a configured provider")
 	}
 	if h := c.Client.HTTP; h != nil {
-		if h.Transport != nil || h.Jar != nil {
-			return nil, errors.New("cannot isolate the configured in-process HTTP transport or cookie jar")
-		}
 		s.HTTPTimeout = &h.Timeout
 	}
 	if c.Exec.Plugins != nil {
