@@ -3228,7 +3228,14 @@ func TestListConnectionsPagesLargeRetainedLogAndIncludesCappedBound(t *testing.T
 	var seen []replayConnectionSummary
 	var reads replayListingReads
 	s.connectionCache.readAll = reads.readAll
-	s.connectionCache.now = archiveListingTime
+	now := time.Now()
+	s.connectionCache.now = func() time.Time { return now }
+	// Observe the log once before paging the settled generation.
+	if _, _, _, err := s.connectionCache.list("many-conns"); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(replayTimestampWindow)
+	beforePages := reads.bytes
 	cursor := ""
 	pages := 0
 	for {
@@ -3258,8 +3265,8 @@ func TestListConnectionsPagesLargeRetainedLogAndIncludesCappedBound(t *testing.T
 	if pages < 2 {
 		t.Fatalf("expected at least 2 pages for %d connections, got %d", totalConns, pages)
 	}
-	if replayChangeTimeSupported() && reads.bytes != int64(buf.Len()) {
-		t.Fatalf("%d pages read %d log bytes, want one scan of %d", pages, reads.bytes, buf.Len())
+	if n := reads.bytes - beforePages; replayChangeTimeSupported(t, path) && n != int64(buf.Len()) {
+		t.Fatalf("%d pages read %d log bytes, want one scan of %d", pages, n, buf.Len())
 	}
 	if len(seen) != totalConns {
 		t.Fatalf("enumerated %d connections, want %d", len(seen), totalConns)

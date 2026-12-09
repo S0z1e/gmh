@@ -39,13 +39,14 @@ func (v replayFileVersion) matches(other replayFileVersion) bool {
 // Keep only the last capped-size log's immutable summaries. The listing
 // mutex coalesces concurrent scans without taking the server's writer lock.
 type replayConnectionCache struct {
-	mu     sync.Mutex
-	last   replayFileVersion
-	conns  []replayConnectionSummary
-	health string
+	mu        sync.Mutex
+	version   replayFileVersion
+	firstSeen time.Time
+	conns     []replayConnectionSummary
+	health    string // empty until a settled scan has been cached
 
 	readAll func(io.Reader) ([]byte, error) // tests count payload reads
-	now     func() time.Time                // tests control the age of a file version
+	now     func() time.Time                // tests advance the observation window
 }
 
 func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummary, string, bool, error) {
@@ -60,14 +61,18 @@ func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummar
 	if c.now != nil {
 		now = c.now
 	}
-	// Check before reading: the timestamp tick may elapse during a scan
-	// whose first bytes still belong to an older revision.
-	settled := version.info != nil && now().Sub(time.Unix(0, version.change)) >= replayTimestampWindow
-	if settled && c.last.matches(version) {
+	observed := now()
+	if !c.version.matches(version) {
+		c.version, c.firstSeen = version, observed
+		c.conns, c.health = nil, ""
+	}
+	if c.health != "" {
 		f.Close()
 		return c.conns, c.health, true, nil
 	}
-	c.last, c.conns, c.health = replayFileVersion{}, nil, ""
+	// Use this process's monotonic interval; the filesystem may have a
+	// different wall clock. Admit only a scan that starts after the window.
+	settled := version.info != nil && observed.Sub(c.firstSeen) >= replayTimestampWindow
 
 	read := c.readAll
 	if read == nil {
@@ -84,7 +89,7 @@ func (c *replayConnectionCache) list(sessionID string) ([]replayConnectionSummar
 	}
 	conns, health, err := summarizeReplayConnections(snapshot)
 	if settled && err == nil && int64(len(snapshot)) == info.Size() && version.matches(end) {
-		c.last, c.conns, c.health = version, conns, health
+		c.conns, c.health = conns, health
 	}
 	return conns, health, true, err
 }

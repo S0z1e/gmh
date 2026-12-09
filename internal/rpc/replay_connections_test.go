@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,13 +29,7 @@ func (r *replayListingReads) readAll(src io.Reader) ([]byte, error) {
 	return data, err
 }
 
-// Model listing an archive beyond its most recent timestamp tick.
-func archiveListingTime() time.Time { return time.Now().Add(2 * replayTimestampWindow) }
-
 func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
-	if !replayChangeTimeSupported() {
-		t.Skip("platform has no file change timestamp")
-	}
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -50,9 +43,17 @@ func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if !replayChangeTimeSupported(t, filepath.Join(dir, "session-a.jsonl")) {
+		t.Skip("filesystem has no file change timestamp")
+	}
 	var reads replayListingReads
-	c := replayConnectionCache{readAll: reads.readAll, now: archiveListingTime}
+	now := time.Now()
+	c := replayConnectionCache{readAll: reads.readAll, now: func() time.Time { return now }}
 	for i, id := range []string{"session-a", "session-b", "session-a"} {
+		if _, _, _, err := c.list(id); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(replayTimestampWindow)
 		var group sync.WaitGroup
 		for range 4 {
 			group.Go(func() {
@@ -63,7 +64,8 @@ func TestReplayConnectionCacheSharesOneScanAndEvictsPreviousLog(t *testing.T) {
 			})
 		}
 		group.Wait()
-		if want := int64((i + 1) * len(line)); reads.bytes != want {
+		// One scan on discovery, then one shared scan after the window.
+		if want := int64((i + 1) * 2 * len(line)); reads.bytes != want {
 			t.Fatalf("after listing %s: read %d log bytes, want %d", id, reads.bytes, want)
 		}
 	}
@@ -82,18 +84,15 @@ func TestReplayConnectionCacheSameTimestampTick(t *testing.T) {
 	if err := log.append([]byte(record), false); err != nil {
 		t.Fatal(err)
 	}
-	info, err := log.file.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stamp, err := fileguard.ChangeTime(log.file, info)
-	if err != nil || stamp == 0 {
-		t.Skipf("file change timestamp unavailable: %v", err)
+	if !replayChangeTimeSupported(t, log.path) {
+		t.Skip("filesystem has no file change timestamp")
 	}
 
 	// Keep the real inode, size, mtime and ctime identical. Vary only the
 	// bytes delivered by a read, as with two equal-size writes in one tick.
-	now := time.Unix(0, stamp)
+	// The RPC host's clock is ahead of the filesystem clock. A freshly
+	// observed version still needs the full local observation window.
+	now := time.Now().Add(3 * time.Second)
 	id := "alpha"
 	reads := 0
 	c := replayConnectionCache{now: func() time.Time { return now }}
@@ -172,7 +171,8 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 		return resp
 	}
 	var cached Server
-	cached.connectionCache.now = archiveListingTime
+	now := time.Now()
+	cached.connectionCache.now = func() time.Time { return now }
 	check := func(id, after, wantType string) listConnectionsPage {
 		t.Helper()
 		got := page(&cached, id, after)
@@ -181,6 +181,12 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 			t.Fatalf("%s after %q: cached %+v, fresh %+v, want %s", id, after, got, fresh, wantType)
 		}
 		return got.Data
+	}
+	warm := func(id string) {
+		t.Helper()
+		check(id, "", "response")
+		now = now.Add(replayTimestampWindow)
+		check(id, "", "response")
 	}
 
 	log, err := openReplayLog(id)
@@ -195,7 +201,7 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check(id, "", "response")
+	warm(id)
 	if err := log.append([]byte(`{"sequence":9,"connection_id":"bravo","type":"replay_capped"}`), true); err != nil {
 		t.Fatal(err)
 	}
@@ -211,17 +217,22 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 	if err := os.Chtimes(log.path, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
+	// Warm this entry using real elapsed time so the external writer's
+	// real filesystem timestamp has advanced even on a coarse volume.
+	cached.connectionCache.now = nil
+	check(id, "", "response")
+	time.Sleep(replayTimestampWindow)
 	check(id, "", "response")
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestListConnectionsCacheTracksLogChanges$")
 	cmd.Env = append(os.Environ(), rewrite+"=1")
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("rewrite by another process: %v: %s", err, output)
 	}
-	// The new write can share the old ctime on a coarse filesystem. Use the
-	// production clock for this transition, then model the replaced archive.
-	cached.connectionCache.now = nil
 	check(id, "alpha", "error")
 	check(id, "delta", "response")
+	now = time.Now()
+	cached.connectionCache.now = func() time.Time { return now }
+	warm(id)
 
 	// Replace the inode, preserving size and mtime.
 	data, err := os.ReadFile(log.path)
@@ -238,19 +249,20 @@ func TestListConnectionsCacheTracksLogChanges(t *testing.T) {
 	if err := publishReplayFile(replacement, log.path); err != nil {
 		t.Fatal(err)
 	}
-	cached.connectionCache.now = archiveListingTime
 	check(id, "omega", "response")
+	warm(id)
 	if err := os.Truncate(log.path, int64(len(first)+1)); err != nil {
 		t.Fatal(err)
 	}
 	if got := check(id, "", "response"); got.ReplayLog != replayHealthOK || len(got.Connections) != 1 {
 		t.Fatalf("after truncation: %+v", got)
 	}
+	warm(id)
 	if err := store.Rename(renamed); err != nil {
 		t.Fatal(err)
 	}
 	check(id, "", "error")
-	check(renamed, "", "response")
+	warm(renamed)
 
 	// An ordinary writer rotation drops the old connection and its cursor.
 	rotating, err := openReplayLogExisting(renamed)
@@ -304,10 +316,6 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 	if info.Size() < maxReplayLogBytes*95/100 || info.Size() > maxReplayLogBytes {
 		b.Fatalf("fixture size %d outside near-cap range", info.Size())
 	}
-	// Benchmark an unchanged archive with the production clock. Let the
-	// filesystem timestamp window elapse once, outside all timed loops.
-	time.Sleep(replayTimestampWindow)
-
 	var out bytes.Buffer
 	s := &Server{out: &out}
 	var reads replayListingReads
@@ -322,6 +330,12 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 	if err := json.Unmarshal(out.Bytes(), &first); err != nil || first.Data.Next == "" {
 		b.Fatalf("first page has no cursor: %v", err)
 	}
+	// Warm the observed version with the production clock, outside timed
+	// loops, including when only a Cached sub-benchmark is selected.
+	time.Sleep(replayTimestampWindow)
+	if _, _, _, err := s.connectionCache.list(id); err != nil {
+		b.Fatal(err)
+	}
 	for _, page := range []struct{ name, after string }{{"FirstPage", ""}, {"NextPage", first.Data.Next}} {
 		for _, mode := range []string{"Fresh", "Cached"} {
 			b.Run(page.name+"/"+mode, func(b *testing.B) {
@@ -330,7 +344,7 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					if mode == "Fresh" {
-						s.connectionCache.last = replayFileVersion{}
+						s.connectionCache.health = ""
 					}
 					out.Reset()
 					s.handleQuery(req)
@@ -344,6 +358,17 @@ func BenchmarkListConnectionsNearCap(b *testing.B) {
 	}
 }
 
-func replayChangeTimeSupported() bool {
-	return runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+func replayChangeTimeSupported(t *testing.T, path string) bool {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	change, err := fileguard.ChangeTime(f, info)
+	return err == nil && change != 0
 }
