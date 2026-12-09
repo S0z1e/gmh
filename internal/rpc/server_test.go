@@ -257,6 +257,22 @@ func setupTestApp(t *testing.T, mode string, steps []fakeStep, writePlugins ...f
 	return a, runner, root
 }
 
+func writeTestPlugin(t *testing.T, root, name, src string) {
+	t.Helper()
+	dir := filepath.Join(root, ".agents", "plugins", name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entry := name + ".js"
+	manifest := fmt.Sprintf(`{"name": %q, "description": "%s plugin.", "version": "0.1.0", "entry": %q}`, name, name, entry)
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, entry), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (d *driver) quit(t *testing.T) {
 	t.Helper()
 	d.send(map[string]any{"id": "q1", "type": "quit"})
@@ -652,7 +668,11 @@ func TestNewSessionMalformedAndUnknown(t *testing.T) {
 	// One turn, then a new session resets the counters.
 	d.send(map[string]any{"id": "p1", "type": "prompt", "message": "Say hi"})
 	d.waitFor("response", 5*time.Second)
-	d.waitFor("agent_settled", 10*time.Second)
+	settled := d.waitFor("agent_settled", 10*time.Second)
+	usage, _ := settled["usage"].(map[string]any)
+	if usage["total"] != float64(15) {
+		t.Fatalf("first session turn usage = %v, want 15 tokens", usage)
+	}
 	d.send(map[string]any{"id": "n1", "type": "new_session"})
 	resp = d.waitFor("response", 5*time.Second)
 	data, _ := resp["data"].(map[string]any)
@@ -663,10 +683,54 @@ func TestNewSessionMalformedAndUnknown(t *testing.T) {
 	d.send(map[string]any{"id": "s1", "type": "get_state"})
 	resp = d.waitFor("response", 5*time.Second)
 	data, _ = resp["data"].(map[string]any)
-	if data["turns"] != float64(0) || data["messages"] != float64(0) {
-		t.Fatalf("after new_session, get_state = %v, want turns 0, messages 0", data)
+	if data["turns"] != float64(0) || data["messages"] != float64(0) || data["total_tokens"] != float64(0) {
+		t.Fatalf("after new_session, get_state = %v, want zero turns, messages and tokens", data)
+	}
+	runUsage, _ := d.query(t, "u1", "usage", nil)["current_run"].(map[string]any)
+	if runUsage["total"] != float64(0) {
+		t.Fatalf("after new_session, current_run = %v, want zero tokens", runUsage)
 	}
 	d.quit(t)
+}
+
+func TestNewSessionLifecycleHooks(t *testing.T) {
+	a, runner, _ := setupTestApp(t, "auto", nil, func(root string) {
+		writeTestPlugin(t, root, "watcher", `
+const events = [];
+harness.on("session_start", e => events.push("start " + e.session));
+harness.on("session_switch", e => events.push("switch " + e.previous + " to " + e.session));
+harness.registerCommand("events", "List session events.", () => events.join("\n"));
+`)
+	})
+	d := startDriver(t, a, runner)
+	defer d.quit(t)
+	ready := d.waitFor("ready", 5*time.Second)
+	first, _ := ready["session"].(string)
+	if first == "" {
+		t.Fatalf("ready has no session: %v", ready)
+	}
+	checkEvents := func(stage, want string) {
+		t.Helper()
+		data := d.query(t, "events-"+stage, "command", map[string]any{"name": "events"})
+		if got := data["output"]; got != want {
+			t.Fatalf("session events after %s = %q, want %q", stage, got, want)
+		}
+	}
+	checkEvents("startup", "")
+
+	created := d.query(t, "new", "new_session", nil)
+	second, _ := created["session"].(string)
+	if second == "" || second == first {
+		t.Fatalf("new_session = %v, want a different session from %q", created, first)
+	}
+	want := fmt.Sprintf("start %s\nswitch %s to %s", second, first, second)
+	checkEvents("new", want)
+
+	d.query(t, "clear", "clear", nil)
+	if got := d.query(t, "state", "get_state", nil)["session"]; got != second {
+		t.Fatalf("session after clear = %v, want %s", got, second)
+	}
+	checkEvents("clear", want)
 }
 
 func TestQueuedPrompt(t *testing.T) {
@@ -1228,22 +1292,9 @@ func TestListRenameResumeSessions(t *testing.T) {
 // reason — plus the "/plugins" slash form.
 func TestListPlugins(t *testing.T) {
 	writePlugins := func(root string) {
-		write := func(name, entry, src string) {
-			dir := filepath.Join(root, ".agents", "plugins", name)
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			manifest := fmt.Sprintf(`{"name": %q, "description": "%s plugin.", "version": "0.1.0", "entry": %q}`, name, name, entry)
-			if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(manifest), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, entry), []byte(src), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		write("echo", "echo.js", `harness.registerTool("echo", "Echo.", {type: "object", properties: {}}, () => "echo");`)
-		write("off", "off.js", `harness.registerTool("offtool", "Off.", {type: "object", properties: {}}, () => "off");`)
-		write("boom", "boom.js", `throw new Error("kaboom");`)
+		writeTestPlugin(t, root, "echo", `harness.registerTool("echo", "Echo.", {type: "object", properties: {}}, () => "echo");`)
+		writeTestPlugin(t, root, "off", `harness.registerTool("offtool", "Off.", {type: "object", properties: {}}, () => "off");`)
+		writeTestPlugin(t, root, "boom", `throw new Error("kaboom");`)
 		// Disable "off" in the project config (replaces the config
 		// setupTestApp wrote).
 		cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "models": [{"id": "mock", "input": ["text", "image"]}]}}, "plugins": {"disabled": ["off"]}}`

@@ -2800,7 +2800,7 @@ func (s *Server) doControl(req Request) {
 	case "new_session":
 		before := s.replayStoreID()
 		s.armReplayHandoff()
-		id, err := s.runner.ResetSession()
+		id, err := s.runner.NewSession()
 		s.disarmReplayHandoff()
 		s.finishReplayHandoff(before)
 		if err != nil {

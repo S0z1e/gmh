@@ -192,12 +192,13 @@ harness.on("session_before_compact", (input) => {
 ```
 
 `session_start` / `session_switch` — notifications when a session
-becomes current (`NewSession`, `LoadSession`, `ResumeSession`;
-the initial session at startup fires nothing, plugins are not
-loaded yet). `session_start` fires every time, with `{session}`;
-`session_switch` fires only when the id changes, with `{session,
-previous}`. `/clear` (`ResetSession`) fires neither. Return values
-are ignored; a failing hook warns and never fails the switch.
+becomes current through `NewSession`, `LoadSession` or `ResumeSession`.
+RPC `new_session` fires `session_start` with `{session}` for the new
+session, then `session_switch` with `{session, previous}`. Loading a
+session also fires `session_start`, and fires `session_switch` only when
+the id changes. Plugins load after the initial session is created.
+Startup, `/clear`, RPC `clear` and `ResetSession` fire neither hook.
+The harness ignores return values and reports hook failures as warnings.
 
 `stop` — turn-end gate (Claude Code's Stop hook). Runs when the
 model would otherwise end the turn, in load order, with
