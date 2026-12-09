@@ -154,9 +154,9 @@ func (c *Config) collectBackgroundSubtasks(msgs []llm.Message) []llm.Message {
 // Every exit from the turn joins the workers before its budget, session or
 // callbacks can be reused. A normal final answer first waits for findings in
 // the model loop. On abort, failure or a step cap, cancel the remaining work.
-func (c *Config) settleBackgroundSubtasks() {
+func (c *Config) settleBackgroundSubtasks(msgs []llm.Message) []llm.Message {
 	if c.background == nil || c.background.pending == 0 {
-		return
+		return msgs
 	}
 	for _, child := range c.Subtasks() {
 		if child.Background {
@@ -164,6 +164,7 @@ func (c *Config) settleBackgroundSubtasks() {
 		}
 	}
 	for c.background.pending > 0 {
-		c.deliverSubtask(nil, <-c.background.done)
+		msgs = c.deliverSubtask(msgs, <-c.background.done)
 	}
+	return msgs
 }

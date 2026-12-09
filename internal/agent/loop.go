@@ -156,7 +156,7 @@ func (c *Config) emit(e Event) {
 	e.StepID = c.stepID
 	if e.Kind == EventDone || e.Kind == EventError {
 		if c.background != nil {
-			c.settleBackgroundSubtasks()
+			c.settleBackgroundSubtasks(nil)
 			c.addObservedUsage(&e.Usage, c.background.usage)
 		}
 		e = c.budgetTerminal(e)
@@ -948,7 +948,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	defer c.finishBudget(&text, &runErr)
 	defer func() {
 		if c.background != nil {
-			c.settleBackgroundSubtasks()
+			c.settleBackgroundSubtasks(nil)
 			c.addObservedUsage(&runUsage, c.background.usage)
 		}
 	}()
@@ -1186,6 +1186,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 		if len(assistant.ToolCalls) == 0 {
 			if c.background != nil && c.background.pending > 0 {
+				if !canContinue {
+					break
+				}
 				// This candidate answer has not seen the next finding. Wait
 				// for any child so a slow sibling cannot hide a ready result.
 				select {
@@ -2080,6 +2083,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	// A job that is still running is left running: drainPending's
 	// bound applies here too, and the job's result is delivered at
 	// the next turn via the Run-start re-attach.
+	msgs = c.settleBackgroundSubtasks(msgs)
 	if len(pending) > 0 {
 		msgs, _ = c.drainPending(ctx, msgs, pending)
 	}
