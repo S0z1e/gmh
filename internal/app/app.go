@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -277,6 +278,28 @@ type App struct {
 	// CostCapNotice is a one-time, non-error notice for this session when
 	// the active model has rates and at least one dollar cap is disabled.
 	CostCapNotice string
+}
+
+// StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
+// interrupt restores normal signal handling before cancelling startup, so a
+// second can terminate the process even if setup is blocked in synchronous I/O.
+// The caller must stop the handler when setup returns normally as well.
+func StartupInterruptContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	stop := sync.OnceFunc(func() {
+		signal.Stop(interrupts)
+		cancel()
+	})
+	go func() {
+		select {
+		case <-interrupts:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, stop
 }
 
 // Setup builds the client, session and agent config. The caller sets

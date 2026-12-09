@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 
@@ -59,7 +58,7 @@ func main() {
 		fatal(fmt.Errorf("steal of session %q was not confirmed", *resume))
 	}
 
-	startupCtx, stopStartup := signal.NotifyContext(context.Background(), os.Interrupt)
+	startupCtx, stopStartup := app.StartupInterruptContext()
 	a, err := app.SetupContext(startupCtx, app.Params{
 		Root:                         *root,
 		WorkspaceTrust:               *workspaceTrust,

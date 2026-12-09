@@ -66,7 +66,9 @@ lets discovery continue in directory order. When the total deadline expires,
 setup keeps the tools, commands, and hooks already loaded. It reports the
 remaining enabled plugins as skipped, with their names and reasons on
 stderr and in the plugin listing. Cancelling startup interrupts discovery
-and returns the caller's cancellation error.
+and returns the caller's cancellation error. In the CLI and TUI, Ctrl-C
+cancels startup. A second Ctrl-C can terminate the process if setup is
+still waiting on a synchronous read.
 
 Up to four plugin initializations can run at once across setups in the same
 process. A timed-out or cancelled initializer blocked in a host call keeps
