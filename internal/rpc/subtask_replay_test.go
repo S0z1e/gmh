@@ -41,6 +41,7 @@ func TestReplayDelegatedBudgetStopFromAnotherSession(t *testing.T) {
 			case <-time.After(timeout):
 				t.Error("RPC server did not shut down")
 			}
+			d.outR.Close()
 		}
 	})
 	ready := owner.waitFor("ready", timeout)
