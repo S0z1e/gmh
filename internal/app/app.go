@@ -1625,6 +1625,38 @@ func (r *Runner) RunCommand(ctx context.Context, name, args string) (string, err
 	return r.App.Plugins.CallCommand(ctx, name, args)
 }
 
+// ClearHistory records the clear point before dropping the current history.
+func (r *Runner) ClearHistory() error {
+	if err := r.App.Store.Clear(); err != nil {
+		return fmt.Errorf("save clear marker: %w", err)
+	}
+	r.App.History = nil
+	return nil
+}
+
+// LoadSkill adds the named skill to the session and returns its body size in bytes.
+func (r *Runner) LoadSkill(name string) (int, error) {
+	if err := r.prepareInput(); err != nil {
+		return 0, err
+	}
+	for _, sk := range r.App.Skills {
+		if sk.Name != name {
+			continue
+		}
+		body, err := sk.Load()
+		if err != nil {
+			return 0, fmt.Errorf("load skill %q: %w", name, err)
+		}
+		msg := llm.Message{Role: "user", Kind: "skill", Content: "Skill " + name + ":\n" + body}
+		if err := r.App.Store.Append(msg); err != nil {
+			return 0, fmt.Errorf("save skill %q: %w", name, err)
+		}
+		r.App.History = append(r.App.History, msg)
+		return len(body), nil
+	}
+	return 0, fmt.Errorf("unknown skill: %s", name)
+}
+
 // Handle runs one input line. It returns true when the UI should quit.
 func (r *Runner) Handle(ctx context.Context, line string) bool {
 	line = strings.TrimSpace(line)
@@ -1820,11 +1852,11 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		r.printJobs()
 		return false
 	case "/clear":
-		if err := r.App.Store.Clear(); err != nil {
-			r.Print("[error] %v", err)
+		r.LastErr = r.ClearHistory()
+		if r.LastErr != nil {
+			r.Print("[error] %v", r.LastErr)
 			return false
 		}
-		r.App.History = nil
 		r.Print("Context cleared. Cleared messages stay in %s but won't reload on --resume (it starts from the clear point).", r.App.Store.Path)
 		return false
 	case "/compact":
@@ -1849,6 +1881,16 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 			}
 			return false
 		}
+	}
+	if name, ok := strings.CutPrefix(line, "/skill:"); ok {
+		n, err := r.LoadSkill(name)
+		r.LastErr = err
+		if err != nil {
+			r.Print("[error] %v", err)
+		} else {
+			r.Print("Loaded skill %s (%d bytes).", name, n)
+		}
+		return false
 	}
 	r.runOnce(ctx, line)
 	return false
@@ -2013,41 +2055,28 @@ func (r *Runner) printJobs() {
 	}
 }
 
-func (r *Runner) runOnce(ctx context.Context, task string) {
+// prepareInput refreshes usage and retries a failed history reload before
+// extending the conversation with a skill or a task.
+func (r *Runner) prepareInput() error {
 	if err := r.RefreshUsage(); err != nil {
-		r.LastErr = err
-		r.Print("[error] %v", err)
-		return
+		return err
 	}
 	if r.historyLoadErr != nil {
 		msgs, err := session.Load(r.App.Store.ID)
 		if err != nil {
-			r.LastErr = fmt.Errorf("cannot continue with stale history: %w", err)
-			r.Print("[error] %v", r.LastErr)
-			return
+			return fmt.Errorf("cannot continue with stale history: %w", err)
 		}
 		r.App.hydrateImages(msgs)
 		r.App.History = msgs
 		r.historyLoadErr = nil
 	}
-	// A run that never reaches the loop (e.g. /skill: with an unknown
-	// name) must not leave a stale error behind for the next reader.
-	r.LastErr = nil
-	// /skill:<name> loads the full skill text into the next turn.
-	if strings.HasPrefix(task, "/skill:") {
-		name := strings.TrimPrefix(task, "/skill:")
-		for _, sk := range r.App.Skills {
-			if sk.Name == name {
-				body, err := sk.Load()
-				if err == nil {
-					r.Print("Loaded skill %s (%d bytes).", name, len(body))
-					r.App.History = append(r.App.History, llm.Message{Role: "user", Kind: "skill", Content: "Skill " + name + ":\n" + body})
-					_ = r.App.Store.Append(r.App.History[len(r.App.History)-1])
-				}
-				return
-			}
-		}
-		r.Print("Unknown skill: %s", name)
+	return nil
+}
+
+func (r *Runner) runOnce(ctx context.Context, task string) {
+	r.LastErr = r.prepareInput()
+	if r.LastErr != nil {
+		r.Print("[error] %v", r.LastErr)
 		return
 	}
 	userMsg := llm.Message{
