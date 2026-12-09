@@ -171,9 +171,7 @@ func (p *Plugin) nativeOn(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (mo
 	return moejs.Undefined(), nil
 }
 
-// registryModeSetter / registryModeGetter read the mode callbacks
-// off the owning registry (nil registry = a plugin built outside
-// Load, which never happens in production).
+// During initial discovery the plugin gets its registry only after a successful load.
 func (p *Plugin) registryModeSetter() func(string) error {
 	if p.registry == nil {
 		return nil
