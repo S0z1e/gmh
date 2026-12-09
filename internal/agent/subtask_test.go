@@ -246,7 +246,7 @@ func TestInvestigationGracePromptHasNoTools(t *testing.T) {
 	more := guidanceReadCall(t, "continue", cursor, len(tail))
 	_, bodies, err := runVerification(t, c,
 		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
-		budgetSSE("", []llm.ToolCall{more}, nil, true), verificationTool("read", map[string]string{"path": "."}),
+		budgetSSE("", []llm.ToolCall{more}, newInt(15), true), verificationTool("read", map[string]string{"path": "."}),
 		textSSE("finding at the limit"), textSSE("done"))
 	if err != nil || len(bodies) != 5 {
 		t.Fatalf("requests=%d err=%v", len(bodies), err)
