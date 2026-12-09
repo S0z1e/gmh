@@ -348,7 +348,7 @@ func (s *Server) run() error {
 		ResumedMessage: s.app.ResumedMessage, RecoveredJobs: s.app.RecoveredJobs,
 		RecoveryNotices: s.app.RecoveryNotices,
 		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
-		ReplayLog: s.replayHealthLocked(),
+		ReplayLog: s.replayLogHealth(),
 	})
 	if s.app.CostCapNotice != "" {
 		fmt.Fprintln(os.Stderr, "notice: "+s.app.CostCapNotice)
@@ -809,7 +809,7 @@ func (s *Server) handleQuery(req Request) {
 			// the limit the compact trigger uses.
 			"context_window": st.contextWindow, "max_tokens": st.maxTokens,
 			"max_steps":  st.maxSteps,
-			"replay_log": s.replayHealthLocked(),
+			"replay_log": s.replayLogHealth(),
 		}
 		if st.meteringAvailable {
 			data["total_tokens"] = st.sessionUsage.TotalTokens
@@ -1500,10 +1500,7 @@ func (s *Server) handleListConnections(req Request) {
 			Truncated:      s.evictedSeq > 0,
 		}
 	}
-	liveHealth := s.replayHealth
-	if liveHealth == "" {
-		liveHealth = replayHealthFailed
-	}
+	liveHealth := s.replayLogHealthLocked()
 	pendingFailed, pendingConns := s.pendingConnectionsLocked(sessionID)
 	s.writeMu.Unlock()
 
@@ -2020,10 +2017,7 @@ func (s *Server) replaySourcePrepareLocked(sessionID, connectionID, liveSession 
 	if s.replayPaused {
 		return nil, 0, nil, 0, false, "", errors.New("replay is paused while the session is being renamed")
 	}
-	replayLog = s.replayHealth
-	if replayLog == "" {
-		replayLog = replayHealthFailed
-	}
+	replayLog = s.replayLogHealthLocked()
 	sameConnection := connectionID == s.connectionID || (connectionID == "" && s.connectionID == "")
 	owner := s.replayLogID
 	if owner == "" {
@@ -2043,10 +2037,14 @@ func (s *Server) replaySourcePrepareLocked(sessionID, connectionID, liveSession 
 	return nil, 0, nil, 0, true, replayLog, nil
 }
 
-func (s *Server) replayHealthLocked() string {
+func (s *Server) replayLogHealth() string {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if s.replayHealth == "" {
+	return s.replayLogHealthLocked()
+}
+
+func (s *Server) replayLogHealthLocked() string {
+	if s.replayHealth == "" || (s.replayLog != nil && s.replayLog.status() == replayHealthFailed) {
 		return replayHealthFailed
 	}
 	return s.replayHealth
@@ -3220,7 +3218,9 @@ func (s *Server) noteOpenHealthLocked() {
 		s.replayHealth = replayHealthFailed
 		return
 	}
-	s.replayHealth = s.replayLog.status()
+	// The timer can fail or recover without another append. Readers combine
+	// its current status with these write and retention diagnostics.
+	s.replayHealth = replayHealthOK
 }
 
 func (s *Server) dropReplayHoldLocked() {

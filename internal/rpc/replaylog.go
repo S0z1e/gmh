@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"minimalharness/internal/session"
@@ -24,15 +26,20 @@ type replayLog struct {
 	path       string
 	file       *os.File
 	bytes      int64
-	health     string               // ok, capped, or failed
 	failWrites int                  // tests: the next N appends fail before touching the file
-	syncFile   func(*os.File) error // tests: model which bytes reach storage
+	syncFile   func(*os.File) error // file.Sync in production
+	// The timer syncs its own descriptor. It need not wait for the sidecar
+	// lock or a rotation scan. Retiring that descriptor takes syncMu.
+	syncMu     sync.Mutex
+	syncTimer  *time.Timer
+	syncFailed atomic.Bool
 	// rotated is set after an atomic rename. The open handle still refers to
 	// the previous inode, so the next append must reopen the published path.
 	rotated bool
 }
 
 const (
+	replaySyncInterval = time.Second
 	replayHealthOK     = "ok"
 	replayHealthCapped = "capped"
 	replayHealthFailed = "failed"
@@ -185,20 +192,14 @@ func openReplayLogFlags(sessionID string, flags int) (*replayLog, error) {
 	// A crash mid-write leaves a torn tail. Leave it torn: the reader ignores a
 	// final line without LF. Terminating it here would turn garbage into a
 	// complete line that cannot be attributed to a connection.
-	return &replayLog{path: path, file: f, bytes: size, health: replayHealthOK}, nil
+	return &replayLog{path: path, file: f, bytes: size, syncFile: (*os.File).Sync}, nil
 }
 
 func (l *replayLog) status() string {
-	if l == nil || l.file == nil {
-		if l != nil && l.health == replayHealthFailed {
-			return replayHealthFailed
-		}
+	if l == nil || l.file == nil || l.syncFailed.Load() {
 		return replayHealthFailed
 	}
-	if l.health == "" {
-		return replayHealthOK
-	}
-	return l.health
+	return replayHealthOK
 }
 
 func (l *replayLog) append(data []byte, syncWrite bool) error {
@@ -365,22 +366,61 @@ func (l *replayLog) writeLineLocked(line []byte, syncWrite bool) error {
 	if err != nil {
 		return err
 	}
+	// Serialize the write with a timed sync so a new delta never waits for
+	// an earlier sync to finish between its append and its timer being armed.
+	l.syncMu.Lock()
+	defer l.syncMu.Unlock()
 	if !already {
 		if _, err := l.file.Write(line); err != nil {
 			return err
 		}
 		l.bytes += int64(len(line))
-		if l.health == "" {
-			l.health = replayHealthOK
+	}
+	return l.syncAfterWriteLocked(syncWrite)
+}
+
+func (l *replayLog) syncAfterWriteLocked(immediate bool) error {
+	f := l.file
+	var err error
+	if immediate {
+		if err = l.flushLocked(f); err == nil {
+			return nil
 		}
 	}
-	if !syncWrite {
-		return nil
+	// Only the first unsynced append arms the timer. Further deltas share
+	// its deadline, even if they arrive continuously.
+	if l.syncTimer == nil {
+		var timer *time.Timer
+		timer = time.AfterFunc(replaySyncInterval, func() {
+			l.syncMu.Lock()
+			defer l.syncMu.Unlock()
+			// Stop can race a callback already waiting for this lock.
+			if l.syncTimer == timer && l.flushLocked(f) != nil {
+				timer.Reset(replaySyncInterval)
+			}
+		})
+		l.syncTimer = timer
 	}
-	if l.syncFile != nil {
-		return l.syncFile(l.file)
+	return err
+}
+
+func (l *replayLog) flushLocked(f *os.File) error {
+	if err := l.syncFile(f); err != nil {
+		if !l.syncFailed.Swap(true) {
+			fmt.Fprintf(os.Stderr, "harness rpc replay log sync failed: %v\n", err)
+		}
+		return err
 	}
-	return l.file.Sync()
+	l.finishSyncLocked()
+	return nil
+}
+
+func (l *replayLog) finishSyncLocked() {
+	if l.syncTimer != nil {
+		l.syncTimer.Stop()
+		l.syncTimer = nil
+	}
+	l.syncFailed.Store(false)
 }
 
 func (l *replayLog) tailMatchesLocked(line []byte) (bool, error) {
@@ -408,6 +448,11 @@ func (l *replayLog) reopenPublishedLocked() error {
 		l.bytes = info.Size()
 	}
 	if old != nil && old != next {
+		// Rotation synced the retained prefix before publishing the new inode.
+		// The next append starts a fresh deadline on its own descriptor.
+		l.syncMu.Lock()
+		l.finishSyncLocked()
+		l.syncMu.Unlock()
 		_ = old.Close()
 	}
 	return nil
@@ -686,7 +731,7 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		}
 		written += int64(len(line.data)) + 1
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := l.syncFile(tmp); err != nil {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
@@ -740,9 +785,19 @@ func (l *replayLog) close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
+	l.syncMu.Lock()
+	defer l.syncMu.Unlock()
+	var syncErr error
+	if l.syncTimer != nil {
+		syncErr = l.flushLocked(l.file)
+		if syncErr != nil {
+			l.syncTimer.Stop()
+			l.syncTimer = nil
+		}
+	}
 	err := l.file.Close()
 	l.file = nil
-	return err
+	return errors.Join(syncErr, err)
 }
 
 type replayConnectionSummary struct {

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -200,6 +201,10 @@ func TestDurableReplaySurvivesProcessRestart(t *testing.T) {
 }
 
 func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
+	synctest.Test(t, testReplayAfterLosingUnsyncedStreamTail)
+}
+
+func testReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 	writer, writerOut := usageRegressionServer(t, false)
 	writer.connectionID = "stream"
 	sessionID := writer.app.Store.ID
@@ -211,20 +216,8 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 	writer.replayLog = log
 	writer.replayLogID = sessionID
 
-	// Model a storage device that keeps exactly the bytes covered by the
-	// last requested sync. Writes remain visible on the live host until we
-	// inject the loss below, without relying on timing or OS cache eviction.
-	var syncedBytes int64
-	var syncs int
-	log.syncFile = func(file *os.File) error {
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		syncedBytes = info.Size()
-		syncs++
-		return nil
-	}
+	var device replaySyncDevice
+	log.syncFile = device.syncFile
 
 	type page struct {
 		ConnectionID           string  `json:"connection_id"`
@@ -234,6 +227,7 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 		NextAfterSequence      uint64  `json:"next_after_sequence"`
 		HasMore                bool    `json:"has_more"`
 		Truncated              bool    `json:"truncated"`
+		ReplayLog              string  `json:"replay_log"`
 		StreamTailMayBeMissing bool    `json:"stream_tail_may_be_missing"`
 	}
 	readPage := func(s *Server, out *bytes.Buffer, after uint64) page {
@@ -279,6 +273,15 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 	writer.writeEvent(Event{Type: "text_delta", Text: large})
 	writer.writeEvent(Event{Type: "tool_start"})
 	writer.writeEvent(Event{Type: "tool_end"})
+	writer.writeEvent(Event{Type: "text_delta", Text: "quiet tail"})
+	advanceReplayClock(time.Second - time.Nanosecond)
+	if synced, syncs := device.snapshot(); syncs != 3 || synced.Size() >= log.bytes {
+		t.Fatalf("before idle deadline: syncs=%d synced=%v appended=%d", syncs, synced, log.bytes)
+	}
+	advanceReplayClock(time.Nanosecond)
+	if synced, syncs := device.snapshot(); syncs != 4 || synced.Size() != log.bytes {
+		t.Fatalf("at idle deadline: syncs=%d synced=%v appended=%d", syncs, synced, log.bytes)
+	}
 	syncedThrough := writer.sequence
 	writer.writeEvent(Event{Type: "text_delta", Text: "cached text"})
 
@@ -290,20 +293,26 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 	writer.writeEvent(Event{Type: "thinking_delta", Text: "cached thinking"})
 	seenThrough := writer.sequence
 	last := readPage(writer, writerOut, first.NextAfterSequence)
-	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end", "text_delta", "thinking_delta")
+	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end", "text_delta", "text_delta", "thinking_delta")
 	if last.HasMore || last.StreamTailMayBeMissing || last.LatestSequence != seenThrough {
 		t.Fatalf("last live page: more=%t tail warning=%t latest=%d", last.HasMore, last.StreamTailMayBeMissing, last.LatestSequence)
 	}
-	if syncs != 3 || syncedBytes == 0 || syncedBytes >= log.bytes {
-		t.Fatalf("storage model: syncs=%d synced=%d appended=%d", syncs, syncedBytes, log.bytes)
+	syncErr := errors.New("injected device sync failure")
+	device.setError(syncErr)
+	advanceReplayClock(replaySyncInterval)
+	failed := readPage(writer, writerOut, syncedThrough)
+	checkEvents(failed, syncedThrough, "text_delta", "thinking_delta")
+	if failed.ReplayLog != replayHealthFailed || failed.StreamTailMayBeMissing || writer.replayLogHealth() != replayHealthFailed {
+		t.Fatalf("live health after failed timed sync: log=%q tail warning=%t", failed.ReplayLog, failed.StreamTailMayBeMissing)
 	}
-	if err := log.close(); err != nil {
-		t.Fatal(err)
+	if err := log.close(); !errors.Is(err, syncErr) {
+		t.Fatalf("closing dirty log: got %v, want device failure", err)
 	}
 
 	home := os.Getenv("HOME")
 	reader, readerOut := usageRegressionServer(t, false)
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	reader.connectionID = "reconnected"
 	cached := readPage(reader, readerOut, syncedThrough)
 	checkEvents(cached, syncedThrough, "text_delta", "thinking_delta")
@@ -311,7 +320,8 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 		t.Fatalf("process restart: more=%t tail warning=%t latest=%d", cached.HasMore, cached.StreamTailMayBeMissing, cached.LatestSequence)
 	}
 
-	if err := os.Truncate(log.path, syncedBytes); err != nil {
+	synced, _ := device.snapshot()
+	if err := os.Truncate(log.path, synced.Size()); err != nil {
 		t.Fatal(err)
 	}
 	first = readPage(reader, readerOut, 0)
@@ -320,7 +330,7 @@ func TestReplayAfterLosingUnsyncedStreamTail(t *testing.T) {
 		t.Fatalf("first crash recovery page: more=%t tail warning=%t latest=%d", first.HasMore, first.StreamTailMayBeMissing, first.LatestSequence)
 	}
 	last = readPage(reader, readerOut, first.NextAfterSequence)
-	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end")
+	checkEvents(last, first.NextAfterSequence, "text_delta", "tool_start", "tool_end", "text_delta")
 	if last.HasMore || !last.StreamTailMayBeMissing || last.NextAfterSequence != syncedThrough {
 		t.Fatalf("last crash recovery page: more=%t tail warning=%t next=%d", last.HasMore, last.StreamTailMayBeMissing, last.NextAfterSequence)
 	}

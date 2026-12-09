@@ -107,10 +107,17 @@ the last successful sync on that log, assuming the filesystem and storage
 honor sync and the replay file and its directory entries survive. A sync
 covers the retained records written before it. Critical lifecycle events and
 replay boundary, omission, and cap markers request a sync when appended.
-Ordinary `text_delta` and `thinking_delta` appends leave syncing to a later
-write. Replay has no flush interval or delta-count or delta-byte threshold,
-so clients should allow for loss of the entire unsynced tail. Storage failure
-can also make previously synced data unreadable. Stdout reports frame delivery.
+While the writer is running, the maximum batching delay for retained
+`text_delta` and `thinking_delta` records is **one second**. The first
+unsynced append starts the timer. Later appends share its deadline, and a
+quiet tail syncs even if no further event arrives. A successful critical
+sync covers the batch immediately. Rotation syncs the retained prefix before
+publishing the replacement, and orderly close flushes any pending batch.
+Allow for OS scheduling and the time it takes the device to complete the sync.
+After a timed sync fails, the live writer reports `replay_log` as `failed`
+and retries every second until a sync succeeds or the writer closes.
+During a storage failure the tail can be older, and previously synced data
+can also become unreadable. Stdout reports frame delivery.
 
 Every file-backed replay page sets `stream_tail_may_be_missing: true`, even
 when the file contains all emitted deltas. The reader cannot tell which
@@ -121,6 +128,12 @@ and connection against the file-backed `latest_sequence`. If the observed
 sequence is higher, that delta is outside the available snapshot. The
 transcript can supply committed assistant text where available. Recovery of
 the original delta stream and any uncommitted text or thinking is best effort.
+
+In `BenchmarkReplayStream/paced`, a turn of 2,048 deltas fed at 250/s used
+a median of 10 file syncs and processed 239 deltas/s with the one-second timer.
+Critical-only syncing used two syncs and processed 249 deltas/s. These are
+three interleaved runs per version on a shared Apple M5 Pro running macOS,
+using real file syncs and counting the start and end events in each turn.
 
 The in-memory window and the replay window read back from the file each keep
 2,048 events or 16 MiB. The file itself stays within 64 MiB by dropping the
