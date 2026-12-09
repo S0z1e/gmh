@@ -1365,7 +1365,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				return lastText, total, c.persistErr
 			}
 			if err := ctx.Err(); err != nil {
-				c.rejectBudgetTools(assistant.ToolCalls[i:], err)
+				if c.budgetError() != nil {
+					c.rejectBudgetTools(assistant.ToolCalls[i:], err)
+				}
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1963,6 +1965,14 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			if subtaskPersistErr != nil {
 				c.notePersistErr(subtaskPersistErr)
 				return lastText, total, subtaskPersistErr
+			}
+			// The delegate has a durable result. If the parent was cancelled
+			// while it waited, its remaining calls never started.
+			if abort := ctx.Err(); childReceipt && abort != nil {
+				c.rejectBudgetTools(assistant.ToolCalls[i+1:], abort)
+				c.LastTerminalReason = TerminalAbort
+				c.emit(Event{Kind: EventError, Err: abort, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
+				return lastText, total, abort
 			}
 			if isStop {
 				// The target or a sibling can finish while the stop event is
