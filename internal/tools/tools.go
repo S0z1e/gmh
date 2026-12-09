@@ -911,11 +911,7 @@ func (e *Executor) bashResult(ctx context.Context, a BashArgs) (ToolResult, erro
 		return ToolResult{Status: ResultNotExecuted}, err
 	}
 	out, code, err := e.runBashCmd(ctx, a.Command, e.bashTimeout(a), bashOutputDrainTimeout, output, dir, nil)
-	entry := AuditEntry{Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: code}
-	if err != nil {
-		entry.Error = err.Error()
-	}
-	e.audit(ctx, entry)
+	e.audit(ctx, bashExecutionAudit(a.Command, code, err))
 	return ToolResult{Text: out, ExitCode: &code, OutputFile: output.publicPath()}, err
 }
 
