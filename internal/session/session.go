@@ -18,15 +18,16 @@ import (
 )
 
 type Store struct {
-	ID            string
-	Path          string
-	file          *os.File // read/write: appends seek to EOF under the transcript lock
-	rollbackTo    *int64   // prefix to restore if undoing a failed append also failed
-	writer        *os.File // lifetime lease, independent of rewritten transcript inode
-	stopHeartbeat func()
-	outputWriter  *os.File // output identity lease, independent of session name
-	header        *Header
-	auditFile     *os.File // lazily opened sidecar for audit records
+	ID                string
+	Path              string
+	file              *os.File // read/write: appends seek to EOF under the transcript lock
+	rollbackTo        *int64   // prefix to restore if undoing a failed append also failed
+	writer            *os.File // lifetime lease, independent of rewritten transcript inode
+	stopHeartbeat     func()
+	heartbeatWarnings *HeartbeatWarnings
+	outputWriter      *os.File // output identity lease, independent of session name
+	header            *Header
+	auditFile         *os.File // lazily opened sidecar for audit records
 	// mu guards Append and Audit: a background job's completion audit
 	// can land on its own goroutine while the loop appends or audits
 	// on the main one.
@@ -247,7 +248,7 @@ func createAutoStore(dir, base string, preflight func(*os.File, bool) error) (*S
 				return nil, err
 			}
 		}
-		return &Store{ID: id, Path: path, file: f, writer: writer, stopHeartbeat: startWriterHeartbeat(writer)}, nil
+		return &Store{ID: id, Path: path, file: f, writer: writer}, nil
 	}
 }
 
@@ -325,7 +326,6 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 			return nil, fmt.Errorf("recover interrupted subtask: %w", err)
 		}
 	}
-	s.stopHeartbeat = startWriterHeartbeat(writer)
 	return s, nil
 }
 

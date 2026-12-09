@@ -363,8 +363,10 @@ func (s *Server) run() error {
 		s.writeEvent(ev)
 	}
 	s.emitPendingAppNotices()
+	stopHeartbeatNotices := s.app.StartHeartbeatNotices(s.onEvent)
 	go s.readLoop()
 	s.agentLoop()
+	stopHeartbeatNotices()
 	// Replays already accepted must queue their reply before the final drain.
 	// A replay that finishes after outputDone cannot arm the hold timer, so its
 	// response would be held and then discarded.
