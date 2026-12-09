@@ -1074,6 +1074,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		return "", "", "", fmt.Errorf("no config loaded")
 	}
 	cfg := a.Config
+	searchOtherProviders := provider == "" && model != ""
 	if provider == "" {
 		provider = a.Provider
 	}
@@ -1089,10 +1090,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		model = cfg.DefaultModel
 	}
 	mdl, ok := prov.ResolveModel(model)
-	if !ok && model != "" {
-		// A bare model id with no provider named: look across
-		// providers (current first) before giving up, so /model
-		// <model> and RPC set_model behave the same.
+	if !ok && searchOtherProviders {
 		if p, found := a.FindModel(model); found && p != provName {
 			prov, _ = cfg.Select(p)
 			provName = cfg.SelectedName(p)

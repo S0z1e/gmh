@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
 	"minimalharness/internal/approvalmode"
+	"minimalharness/internal/config"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
@@ -1078,6 +1080,70 @@ func TestSetModel(t *testing.T) {
 		t.Fatalf("turn after switch settled with error: %v", settled["error"])
 	}
 	d.quit(t)
+}
+
+func TestModelSwitchHonorsExplicitProvider(t *testing.T) {
+	setup := func(t *testing.T) (*app.App, *app.Runner) {
+		t.Helper()
+		t.Setenv("OPENAI_MODEL", "")
+		t.Setenv("OPENAI_API_MODE", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		a, runner, _ := setupTestApp(t, "auto", nil, func(root string) { writePricedHarness(t, root) })
+		a.Config.Providers["other"] = config.Provider{
+			API: "responses", BaseURL: "https://other.example/v1",
+			Models: []config.Model{{ID: "other-only"}, {ID: "mock"}},
+		}
+		return a, runner
+	}
+	checkUnchanged := func(t *testing.T, a *app.App, client *llm.Client, rates llm.Rates) {
+		t.Helper()
+		if a.Cfg.Client != client || a.Provider != "mock" || a.Model.ID != "mock" || a.Cfg.Client.Model != "mock" {
+			t.Errorf("rejected switch selected %s/%s, original client retained = %t", a.Provider, a.Model.ID, a.Cfg.Client == client)
+		}
+		if !reflect.DeepEqual(a.Rates, rates) || !reflect.DeepEqual(a.Cfg.UsageRates, rates) {
+			t.Error("rejected switch changed the active rates")
+		}
+	}
+	const wantError = `unknown model "other-only" for provider "mock"`
+	t.Run("RPC", func(t *testing.T) {
+		a, runner := setup(t)
+		client, rates := a.Cfg.Client, a.Rates
+		d := startDriver(t, a, runner)
+		d.waitFor("ready", 5*time.Second)
+		defer d.quit(t)
+		d.send(map[string]any{"id": "bad", "type": "set_model", "provider": "mock", "model": "other-only"})
+		reply := waitForReply(d, "bad", 5*time.Second)
+		if reply["type"] != "error" || !strings.Contains(fmt.Sprint(reply["error"]), wantError) {
+			t.Errorf("set_model reply = %v, want %q", reply, wantError)
+		}
+		state := d.query(t, "state", "get_state", nil)
+		if state["model"] != "mock" || state["api"] != "chat" {
+			t.Errorf("get_state after rejection = %v/%v, want mock/chat", state["model"], state["api"])
+		}
+		checkUnchanged(t, a, client, rates)
+	})
+	t.Run("REPL", func(t *testing.T) {
+		a, runner := setup(t)
+		client, rates := a.Cfg.Client, a.Rates
+		var printed string
+		runner.Print = func(format string, args ...any) { printed = fmt.Sprintf(format, args...) }
+		runner.Handle(t.Context(), "/model mock/other-only")
+		if !strings.Contains(printed, "[error] "+wantError) {
+			t.Errorf("/model printed %q, want %q", printed, wantError)
+		}
+		checkUnchanged(t, a, client, rates)
+
+		for _, step := range []struct{ arg, provider, model string }{
+			{"other-only", "other", "other-only"}, // bare name available only on other
+			{"mock", "other", "mock"},             // both list mock, current provider wins
+			{"mock/mock", "mock", "mock"},         // explicit provider wins
+		} {
+			runner.Handle(t.Context(), "/model "+step.arg)
+			if a.Provider != step.provider || a.Model.ID != step.model {
+				t.Fatalf("/model %s selected %s/%s, want %s/%s", step.arg, a.Provider, a.Model.ID, step.provider, step.model)
+			}
+		}
+	})
 }
 
 // list_sessions / rename_session / resume_session, plus the slash forms.
