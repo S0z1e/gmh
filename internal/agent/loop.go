@@ -31,6 +31,8 @@ import (
 const DefaultMaxSteps = 50
 
 type Config struct {
+	parent         *Config // set only on a foreground delegated investigation
+	activeSubtask  activeSubtask
 	Client         *llm.Client
 	Exec           *tools.Executor
 	Tools          []llm.ToolDef
@@ -112,6 +114,9 @@ type Config struct {
 
 // ApprovalMode returns the current approval policy safely across goroutines.
 func (c *Config) ApprovalMode() string {
+	if c.parent != nil {
+		return c.parent.ApprovalMode()
+	}
 	c.modeMu.RLock()
 	m := c.Mode
 	c.modeMu.RUnlock()
@@ -318,7 +323,7 @@ func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
 	}
 	// Network and plugin tools can send data or cause side effects.
 	switch name {
-	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool:
+	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool, tools.DelegateTool:
 		return false
 	}
 	return true
@@ -885,7 +890,11 @@ func (c *Config) Run(ctx context.Context, history []llm.Message) (string, llm.Us
 
 // RunTask takes the user's original task separately from agent history so
 // context hooks and compaction cannot change the authority used by the reviewer.
-func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string) (text string, runUsage llm.Usage, runErr error) {
+func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string) (string, llm.Usage, error) {
+	return c.runTask(ctx, history, approvalIntent{Task: task})
+}
+
+func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewIntent approvalIntent) (text string, runUsage llm.Usage, runErr error) {
 	c.stepID = ""
 	c.persistErr = nil
 	c.persistErrEmitted = false
@@ -936,7 +945,6 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 	// doom-loop / blocked guards still apply. When a finite cap hits, the loop
 	// runs one budget-aware, tool-free grace call and settles with max_turns.
 	guidanceState := newGuidanceTurn(c.Exec)
-	reviewIntent := approvalIntent{Task: task}
 	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
 	msgs = WithoutHistoricalGuidance(msgs)
 	receiveSteering := func(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
@@ -989,7 +997,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 		if !c.Exec.SessionRecovered(sessID) {
 			source := msgs
 			if c.Session != nil {
-				if saved, err := session.Load(c.Session.ID); err == nil {
+				if saved, err := c.Session.Load(); err == nil {
 					source = saved
 				}
 			}
@@ -1794,7 +1802,10 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			var res tools.ToolResult
 			var job *tools.Job
 			var humanAnswer *string
+			var subtaskStop error
 			switch tc.Function.Name {
+			case tools.DelegateTool:
+				res, subtaskStop, err = c.delegate(toolCtx, inv, reviewIntent, &total)
 			case "ask_user":
 				res.Text, humanAnswer, err = c.askUser(ctx, argsJSON)
 				if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
@@ -1859,7 +1870,9 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 					res.Status = tools.ResultSuccess
 				}
 			}
-			if tc.Function.Name != tools.GuidanceTool && c.Exec != nil && c.Exec.Plugins != nil {
+			// A child receipt carries the harness's status and transcript reference.
+			childReceipt := tc.Function.Name == tools.DelegateTool && res.OutputFile != ""
+			if !childReceipt && tc.Function.Name != tools.GuidanceTool && c.Exec != nil && c.Exec.Plugins != nil {
 				obs = c.Exec.Plugins.RunToolResultHooks(ctx, tc.Function.Name, argsJSON, obs, err)
 			}
 			if isStop {
@@ -1889,7 +1902,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			observation := executionObservation(tc.Function.Name, argsJSON, callKey, res.Text, res.OutputFile, err, job)
 			observation.Answer = humanAnswer
 			endEvent := Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: err, ToolDetail: res.Detail, ToolCount: res.Count, ToolTruncated: res.Truncated, ToolCountLowerBound: res.CountLowerBound, ToolStatus: res.Status, ToolExitCode: res.ExitCode, ToolOutputFile: res.OutputFile}
-			if !isStop {
+			if !isStop && !childReceipt {
 				c.emit(endEvent)
 			}
 			var deliveries []jobDelivery
@@ -1899,6 +1912,9 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 				deliveries = c.stoppedJobDeliveries()
 			}
 			result := llm.Message{Role: "tool", Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: err != nil, Observation: observation}
+			if childReceipt {
+				result.Kind = session.SubtaskResultKind
+			}
 			if notExecuted {
 				result.Kind = notExecutedKind
 				observation.Failure = nil
@@ -1940,8 +1956,18 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 			if c.persistErr != nil {
 				return lastText, total, c.persistErr
 			}
-			if isStop {
+			if isStop || childReceipt {
 				c.emit(endEvent)
+			}
+			if subtaskStop != nil {
+				if errors.Is(subtaskStop, ErrApprovalDetached) {
+					c.rejectBudgetTools(assistant.ToolCalls[i+1:], subtaskStop)
+					c.LastTerminalReason = TerminalAbort
+					c.emit(Event{Kind: EventError, Err: subtaskStop, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
+				} else {
+					c.notePersistErr(subtaskStop)
+				}
+				return lastText, total, subtaskStop
 			}
 			if isStop {
 				// The target or a sibling can finish while the stop event is

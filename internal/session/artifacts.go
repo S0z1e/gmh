@@ -364,10 +364,14 @@ func artifactEntries() ([]os.DirEntry, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readArtifactEntries(f, maxArtifactScan)
+}
+
+func readArtifactEntries(f *os.File, limit int) ([]os.DirEntry, error) {
 	var entries []os.DirEntry
 	for {
 		batch, err := f.ReadDir(256)
-		if len(entries)+len(batch) > maxArtifactScan {
+		if len(entries)+len(batch) > limit {
 			return nil, fmt.Errorf("session artifact scan exceeds limit")
 		}
 		entries = append(entries, batch...)

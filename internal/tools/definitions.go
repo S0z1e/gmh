@@ -2,8 +2,11 @@ package tools
 
 import "minimalharness/internal/llm"
 
+const DelegateTool = "delegate"
+
 func Defs() []llm.ToolDef {
 	return []llm.ToolDef{
+		llm.Tool(DelegateTool, "Delegate a bounded, read-only workspace investigation. Give the child a specific task and only the context it needs (an empty context is allowed). Its separate transcript stays out of this conversation. Returns status, a short result and the transcript path.", `{"type":"object","additionalProperties":false,"properties":{"task":{"type":"string","pattern":"\\S","maxLength":2048},"context":{"type":"string","maxLength":8192}},"required":["task","context"]}`),
 		llm.Tool("read", "Read a file (with 1-based line offset and limit) or list a directory. Directory pages default to 100 names, max 500, with offset at most 10001. File scanning is bounded at 32 MiB; partial reads of files larger than 8 MiB do not establish the version required for line edits. Image files (png, jpg, gif, webp) are returned as an image you can see, not as text — use read to look at a screenshot or photo.", `{"type":"object","additionalProperties":false,"properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":0}},"required":["path"]}`),
 		llm.Tool(GuidanceTool, "Read the next bytes from an applicable project guidance source listed by the harness. Copy target, path, SHA-256 and next byte offset from the guidance message, or previous chunk. Read until More is false when the remainder is needed. The limit defaults to 8192 bytes.", `{"type":"object","additionalProperties":false,"properties":{"target":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":4,"maximum":8192}},"required":["target","path","sha256","offset"]}`),
 		llm.Tool(GitStatusTool, "Read the current branch and short working tree status for this trusted workspace. No arguments; available independently of Bash.", `{"type":"object","additionalProperties":false,"properties":{}}`),

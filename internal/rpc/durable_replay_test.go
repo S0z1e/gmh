@@ -74,12 +74,14 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		s.writeEvent(Event{Type: "text_delta", Text: "d"})
 	}
-	s.writeEvent(Event{Type: "tool_start", Tool: "read"})
-	s.writeEvent(Event{Type: "tool_end", Tool: "read", Output: "ok"})
+	s.writeEvent(Event{Type: "tool_start", Tool: "delegate"})
+	s.writeEvent(Event{Type: "subtask_started", Tool: "delegate", InvocationID: "child"})
+	s.writeEvent(Event{Type: "tool_end", Tool: "delegate", Output: "ok"})
 	s.writeEvent(Event{Type: "approval_request", ID: "appr-1", Tool: "write"})
 	s.writeEvent(Event{Type: "continuation_request", ID: "cont-1", Tool: "read"})
 	s.writeEvent(Event{Type: "question_request", ID: "quest-1"})
 	s.writeEvent(Event{Type: "agent_settled", Text: "settled"})
+	s.writeEvent(Event{Type: "step_usage"})
 
 	out.Reset()
 	s.handleQuery(Request{ID: "rep", Type: "replay", AfterSequence: 0})
@@ -100,7 +102,7 @@ func TestCriticalLifecycleSurvivesDeltaBurst(t *testing.T) {
 	if len(resp.Data.Events) > maxReplayEvents {
 		t.Fatalf("replay retained %d events, cap %d", len(resp.Data.Events), maxReplayEvents)
 	}
-	for _, typ := range []string{"turn_started", "tool_start", "tool_end", "approval_request", "agent_settled"} {
+	for _, typ := range []string{"turn_started", "tool_start", "subtask_started", "tool_end", "approval_request", "agent_settled"} {
 		if got[typ] == 0 {
 			t.Fatalf("missing critical %s in %+v (events=%d)", typ, got, len(resp.Data.Events))
 		}

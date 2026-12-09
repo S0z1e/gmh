@@ -1,0 +1,230 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"minimalharness/internal/checkpoint"
+	"minimalharness/internal/llm"
+	"minimalharness/internal/session"
+	"minimalharness/internal/tools"
+	"minimalharness/internal/turnbudget"
+	"minimalharness/internal/verification"
+)
+
+func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	c := budgetConfig(t, policy)
+	store, err := session.Open("parent", session.OpenOptions{Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	c.Session = store
+	return c
+}
+
+func subtaskReceipt(t *testing.T, history []llm.Message) session.SubtaskResult {
+	t.Helper()
+	var reports []session.SubtaskResult
+	for _, m := range history {
+		if m.Kind == session.SubtaskResultKind {
+			var r session.SubtaskResult
+			if err := json.Unmarshal([]byte(m.Content), &r); err != nil {
+				t.Fatal(err)
+			}
+			if m.Role != "tool" || m.InvocationID == "" || m.ToolCallID == "" || r.Transcript == "" {
+				t.Fatalf("missing child result identity: %+v", m)
+			}
+			reports = append(reports, r)
+		}
+	}
+	if len(reports) != 1 {
+		t.Fatalf("got %d child results, want one", len(reports))
+	}
+	return reports[0]
+}
+
+func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
+	const selected = "inspect the parser"
+	const observation = "child-only file observation"
+	const task = "locate the parser"
+	c := subtaskConfig(t, nil)
+	c.TraceRequests = true
+	c.Tools = slices.DeleteFunc(ToolsForMode(ToolModePlan, c.Tools), func(d llm.ToolDef) bool {
+		return d.Function.Name == "grep"
+	})
+	// A child read must go through the same policy hooks as a parent read.
+	c.Exec.Plugins = &fakePluginRunner{rewrite: map[string]string{"read": `{"path":"fixture"}`}}
+	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte(observation), 0600); err != nil {
+		t.Fatal(err)
+	}
+	long := "Found it. " + strings.Repeat("界", maxSubtaskResultBytes)
+	events, bodies, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": task, "context": selected}),
+		verificationTool("read", map[string]string{"path": "original"}), textSSE(long), textSSE("parent done"))
+	if err != nil || len(bodies) != 4 {
+		t.Fatalf("requests=%d err=%v", len(bodies), err)
+	}
+	var request struct {
+		Messages []llm.Message
+		Tools    []llm.ToolDef
+	}
+	if err := json.Unmarshal([]byte(bodies[1]), &request); err != nil {
+		t.Fatal(err)
+	}
+	if len(request.Messages) != 3 || request.Messages[0].Role != "system" || request.Messages[1].Content != task || request.Messages[2].Content != selected {
+		t.Fatalf("unexpected child input: %+v", request.Messages)
+	}
+	if !toolOffered(request.Tools, "read") || toolOffered(request.Tools, "grep") || toolOffered(request.Tools, "bash") || toolOffered(request.Tools, tools.DelegateTool) {
+		t.Fatalf("child tools did not respect parent scope: %v", request.Tools)
+	}
+	if !strings.Contains(bodies[2], observation) || strings.Contains(bodies[3], observation) || strings.Contains(bodies[3], long) {
+		t.Fatal("child and parent request histories leaked into each other")
+	}
+	if countKind(events, EventDone) != 1 || countKind(events, EventSubtaskStarted) != 1 || events[len(events)-1].Usage.TotalTokens != 76 {
+		t.Fatalf("unexpected parent events or usage: %+v", events)
+	}
+	var requests, usage []string
+	var transcript string
+	steps := map[string]bool{}
+	for _, e := range events {
+		if e.Kind == EventTextDelta && strings.Contains(e.Text, "Found it") || e.Kind == EventToolStart && e.ToolName == "read" {
+			t.Fatal("child activity appeared in the parent's answer")
+		}
+		switch e.Kind {
+		case EventSubtaskStarted:
+			transcript = e.ToolOutputFile
+		case EventLLMRequest:
+			requests = append(requests, e.StepID)
+			steps[e.StepID] = true
+		case EventStepUsage:
+			usage = append(usage, e.StepID)
+		}
+	}
+	if steps[""] || len(steps) != len(bodies) || !slices.Equal(requests, usage) {
+		t.Fatalf("model steps lost their identity: requests=%v usage=%v", requests, usage)
+	}
+	if err := c.Session.Rename("renamed-parent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := session.Open("renamed-parent", session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	totals, err := reopened.UsageTotals()
+	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 76 || c.LastTurnBudget.ToolCalls != 2 {
+		t.Fatalf("parent budget=%+v totals=%+v err=%v", c.LastTurnBudget, totals, err)
+	}
+	history, err := session.Load(reopened.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := subtaskReceipt(t, history)
+	if r.Transcript != transcript {
+		t.Fatalf("restored child transcript %q, live reference %q", r.Transcript, transcript)
+	}
+	if r.Status != "completed" || !r.Truncated || len(r.Result) > maxSubtaskResultBytes || len(r.Result) <= maxSubtaskResultBytes-utf8.UTFMax || !utf8.ValidString(r.Result) || !strings.HasPrefix(long, r.Result) {
+		t.Fatalf("invalid bounded result: status=%s, bytes=%d", r.Status, len(r.Result))
+	}
+	child, err := os.ReadFile(r.Transcript)
+	if err != nil || !strings.Contains(string(child), observation) || !strings.Contains(string(child), long) {
+		t.Fatalf("child transcript missing full observations or answer: %v", err)
+	}
+	parent, err := os.ReadFile(reopened.Path)
+	if err != nil || strings.Contains(string(parent), observation) || strings.Contains(string(parent), long) {
+		t.Fatalf("parent transcript leaked child history: %v", err)
+	}
+	state, _, _, err := c.compactState(history)
+	if err != nil || !slices.ContainsFunc(state.Artifacts, func(a checkpoint.Artifact) bool { return a.Kind == "transcript" && a.Path == r.Transcript }) {
+		t.Fatalf("checkpoint lost child reference: %v", err)
+	}
+}
+
+func TestDelegateReadWithVerificationAndRunningWorkspaceJob(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	c.Verification = &verification.Policy{Required: []verification.Check{{Name: "test", Command: "true"}}}
+	c.Exec.SwitchSession("other")
+	job, err := c.Exec.BashBackground(context.Background(), tools.BashArgs{Command: "sleep 30", Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { job.Cancel(); <-job.Done() }()
+	c.Exec.SwitchSession(c.Session.ID)
+	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte("found"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, bodies, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect fixture", "context": ""}),
+		verificationTool("read", map[string]string{"path": "fixture"}), textSSE("found"), textSSE("done"))
+	if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 4 {
+		t.Fatalf("read-only delegation: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
+	}
+}
+
+func TestDelegateEnforcesRemainingBudgetBeforeChildActions(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy *turnbudget.Policy
+	}{
+		{"turn tokens", &turnbudget.Policy{MaxTokens: capInt(20)}},
+		{"session tokens", &turnbudget.Policy{MaxSessionTokens: capInt(20)}},
+		{"turn cost", &turnbudget.Policy{MaxCostUSD: capUSD(2)}},
+		{"session cost", &turnbudget.Policy{MaxSessionCostUSD: capUSD(2)}},
+		{"tool calls", &turnbudget.Policy{MaxToolCalls: capInt(1)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := subtaskConfig(t, tc.policy)
+			c.UsageRates = llm.Rates{InputPerMTok: 100000, OutputPerMTok: 100000, CachedPerMTok: 100000, Configured: true, Complete: true}
+			events, bodies, err := runVerification(t, c,
+				verificationTool(tools.DelegateTool, map[string]string{"task": "find file", "context": ""}),
+				verificationTool("read", map[string]string{"path": "fixture"}))
+			requireBudgetStop(t, c, events, err, TerminalBudgetExceeded)
+			if len(bodies) != 2 || c.LastTurnBudget.ReportedTokens != 30 || c.LastTurnBudget.ToolCalls != 1 {
+				t.Fatalf("child bypassed parent budget: requests=%d, budget=%+v", len(bodies), c.LastTurnBudget)
+			}
+			history, err := session.Load(c.Session.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r := subtaskReceipt(t, history); r.Status != "failed" || r.Reason != string(TerminalBudgetExceeded) {
+				t.Fatalf("budget stop not retained: %+v", r)
+			}
+		})
+	}
+}
+
+func TestDelegateRefusesWritesAndOutsideWorkspaceReads(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	outside := filepath.Join(t.TempDir(), "private")
+	const secret = "outside-workspace-marker"
+	if err := os.WriteFile(outside, []byte(secret), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, bodies, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
+		verificationWrite("changed", "unexpected"), verificationTool("read", map[string]string{"path": outside}),
+		textSSE("no access"), textSSE("done"))
+	if err != nil || len(bodies) != 5 {
+		t.Fatalf("requests=%d err=%v", len(bodies), err)
+	}
+	if !strings.Contains(bodies[2], "write is not available") || strings.Contains(bodies[3], secret) || !strings.Contains(bodies[3], "Error:") {
+		t.Fatal("child failed to enforce its tool or workspace boundary")
+	}
+	if _, err := os.Stat(filepath.Join(c.Exec.Root, "changed")); !os.IsNotExist(err) {
+		t.Fatalf("child's rejected write changed the workspace: %v", err)
+	}
+}

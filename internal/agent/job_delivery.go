@@ -277,7 +277,7 @@ func (c *Config) reconcileJobDeliveries() error {
 	if !needsReconcile {
 		return nil
 	}
-	saved, err := session.Load(c.Session.ID)
+	saved, err := c.Session.Load()
 	if err != nil {
 		return fmt.Errorf("reconcile background deliveries: %w", err)
 	}

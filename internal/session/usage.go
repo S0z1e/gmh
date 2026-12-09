@@ -407,7 +407,7 @@ func (s *Store) loadUsageAfterRecoveryLocked() error {
 	if _, err := f.Seek(0, 0); err != nil {
 		return err
 	}
-	if err := recoverTail(f); err != nil {
+	if err := recoverTail(f, nil); err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			return s.damagedJournal("usage journal record exceeds 64 KiB limit")
 		}
