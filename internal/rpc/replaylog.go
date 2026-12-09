@@ -104,9 +104,12 @@ func openReplayFile(sessionID string, flags int) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("rpc replay log must be a regular, unaliased file")
 	}
-	if err := f.Chmod(0600); err != nil {
-		f.Close()
-		return nil, err
+	// A redundant chmod changes Unix ctime and invalidates cached summaries.
+	if actual.Mode() != 0600 {
+		if err := f.Chmod(0600); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	if err := checkReplayLinks(f); err != nil {
 		f.Close()
@@ -763,42 +766,39 @@ type replayConnState struct {
 	seen      bool
 }
 
-func readReplaySnapshot(sessionID string) ([]byte, bool, error) {
-	if err := session.ValidateSessionID(sessionID); err != nil {
-		return nil, false, err
-	}
-	if _, err := replayDirectory(); err != nil {
-		if os.IsNotExist(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	// O_RDWR: Windows sharing rules match the writers. The bytes are copied
-	// under the sidecar lock, then parsed after the lock is released so an
-	// append is not stuck behind JSON decoding.
+// openReplaySnapshot opens a validated log at offset zero and captures its
+// extent under the sidecar lock. Reading and decoding do not block appends.
+// A nil file with no error means the log does not exist.
+func openReplaySnapshot(sessionID string) (*os.File, os.FileInfo, error) {
+	// O_RDWR keeps the Windows sharing rules consistent with the writers.
 	f, err := openReplayFile(sessionID, os.O_RDWR)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, false, nil
+			return nil, nil, nil
 		}
+		return nil, nil, err
+	}
+	unlock, err := lockSidecar(sessionID)
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	unlock()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func readReplaySnapshot(sessionID string) ([]byte, bool, error) {
+	f, info, err := openReplaySnapshot(sessionID)
+	if err != nil || f == nil {
 		return nil, false, err
 	}
 	defer f.Close()
-	unlock, err := lockSidecar(sessionID)
-	if err != nil {
-		return nil, false, err
-	}
-	info, err := f.Stat()
-	if err != nil {
-		unlock()
-		return nil, false, err
-	}
-	size := info.Size()
-	unlock()
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return nil, false, err
-	}
-	snapshot, err := io.ReadAll(io.LimitReader(f, size))
+	snapshot, err := io.ReadAll(io.LimitReader(f, info.Size()))
 	if err != nil {
 		return nil, false, err
 	}
@@ -908,13 +908,8 @@ func loadReplayLog(sessionID, connectionID string) (events []replayEvent, evicte
 	return st.events, st.evicted, st.capAt, st.oversized, true, nil
 }
 
-// listReplayConnections returns the connections present in sessionID's durable
-// replay log in order of first appearance, along with their sequence bounds.
-func listReplayConnections(sessionID string) (conns []replayConnectionSummary, health string, exists bool, err error) {
-	snapshot, exists, err := readReplaySnapshot(sessionID)
-	if err != nil || !exists {
-		return nil, replayHealthOK, exists, err
-	}
+// summarizeReplayConnections reports connections in order of first appearance.
+func summarizeReplayConnections(snapshot []byte) ([]replayConnectionSummary, string, error) {
 	var order []string
 	states := map[string]*replayConnState{}
 	if err := scanReplaySnapshot(snapshot, func(line []byte, head replayHead) {
@@ -929,10 +924,10 @@ func listReplayConnections(sessionID string) (conns []replayConnectionSummary, h
 		}
 		applyReplayLine(st, line, head, false)
 	}); err != nil {
-		return nil, replayHealthFailed, true, err
+		return nil, replayHealthFailed, err
 	}
-	health = replayHealthOK
-	conns = make([]replayConnectionSummary, 0, len(order))
+	health := replayHealthOK
+	conns := make([]replayConnectionSummary, 0, len(order))
 	for _, id := range order {
 		st := states[id]
 		if !st.seen {
@@ -953,7 +948,7 @@ func listReplayConnections(sessionID string) (conns []replayConnectionSummary, h
 			Truncated:      st.evicted > 0 || st.capAt > 0,
 		})
 	}
-	return conns, health, true, nil
+	return conns, health, nil
 }
 
 func raiseEvicted(evicted *uint64, seq uint64) {

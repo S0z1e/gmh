@@ -346,7 +346,7 @@ func readSource(ctx context.Context, root *os.Root, rel string) ([]byte, error) 
 	if info.Size() > MaxSourceBytes {
 		return nil, fmt.Errorf("instruction source exceeds %d bytes", MaxSourceBytes)
 	}
-	change, err := changeTime(file, info)
+	change, err := fileguard.ChangeTime(file, info)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +373,7 @@ func readSource(ctx context.Context, root *os.Root, rel string) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	afterChange, err := changeTime(file, after)
+	afterChange, err := fileguard.ChangeTime(file, after)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +384,7 @@ func readSource(ctx context.Context, root *os.Root, rel string) ([]byte, error) 
 	if err != nil || !os.SameFile(after, current) || current.Mode() != after.Mode() || current.Size() != after.Size() || !current.ModTime().Equal(after.ModTime()) {
 		return nil, fmt.Errorf("instruction source path changed while reading")
 	}
-	currentChange, err := changeTime(file, current)
+	currentChange, err := fileguard.ChangeTime(file, current)
 	if err != nil {
 		return nil, err
 	}

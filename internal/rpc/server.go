@@ -164,6 +164,7 @@ type Server struct {
 	replayBytes       int
 	evictedSeq        uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
 	replayLog         *replayLog
+	connectionCache   replayConnectionCache
 	replayLogID       string
 	boundReplayID     string // last session this connection was bound to, even if the handle is closed
 	replayRename      bool   // the current rebind follows a rename, which moves one file
@@ -1509,7 +1510,7 @@ func (s *Server) handleListConnections(req Request) {
 	pendingFailed, pendingConns := s.pendingConnectionsLocked(sessionID)
 	s.writeMu.Unlock()
 
-	fileConns, fileHealth, fileExists, err := listReplayConnections(sessionID)
+	fileConns, fileHealth, fileExists, err := s.connectionCache.list(sessionID)
 	if err != nil {
 		s.respond(req, nil, err)
 		return
