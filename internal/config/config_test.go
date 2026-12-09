@@ -587,8 +587,16 @@ func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
 		t.Fatalf("merging null overwrote global MaxSteps = %v, want 0", pos.MaxSteps)
 	}
 
-	negPath := write(t, dir, "neg.json", `{"maxSteps": -1}`)
-	if _, err := LoadExplicit(negPath); err == nil || !strings.Contains(err.Error(), "maxSteps must be >= 0") {
-		t.Fatalf("negative maxSteps err = %v, want maxSteps must be >= 0", err)
+	for _, tc := range []struct{ literal, wantErr string }{
+		{"-1", "maxSteps must be >= 0"},
+		{"050", "invalid character"},
+		{"0x10", "invalid character"},
+	} {
+		t.Run(tc.literal, func(t *testing.T) {
+			path := write(t, t.TempDir(), "config.json", fmt.Sprintf(`{"maxSteps": %s}`, tc.literal))
+			if _, err := LoadExplicit(path); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("maxSteps %s error = %v, want %q", tc.literal, err, tc.wantErr)
+			}
+		})
 	}
 }

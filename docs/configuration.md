@@ -143,12 +143,7 @@ per file. Unknown fields are rejected, so a typo fails fast. A
 the `providers` map. The `mode` field accepts `ask-for-approval`,
 `approve-for-me`, `full-access`, and the legacy values `suggest` and
 `auto`. The `-mode` flag takes precedence. Other top-level knobs include
-`maxSteps` (per-turn agent step limit: omitting it or setting it to `null`
-in a trusted project file inherits the global `maxSteps` value, including
-global `0` for unlimited, and falls back to the default `50` when neither
-file sets it; `0` disables the cap for unlimited steps; negative values are
-rejected; `-max-steps` overrides both files, with omitted flag inheriting
-config or `50` and `-max-steps 0` opting into unlimited steps),
+[`maxSteps`](#per-turn-step-limit) (per-turn agent step limit),
 `bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by
@@ -181,3 +176,24 @@ Switch providers without editing the file:
 `harness -provider example-chat`. Switch models:
 `harness -model example-chat-model-2`. Point at one file
 explicitly: `harness -config /path/to/config.json`.
+
+## Per-turn step limit
+
+The CLI and TUI accept Go integer syntax for `-max-steps`. For example,
+`-max-steps 50` allows 50 steps, `-max-steps 050` allows 40 (octal), and
+`-max-steps 0x10` allows 16 (hexadecimal). The flag also accepts `0b`
+for binary, `0o` for octal, and underscores between digits. In a JSON
+configuration file, write an unquoted decimal integer such as
+`"maxSteps": 40` or `"maxSteps": 16`. The literals `050` and `0x10` are
+invalid JSON.
+
+An explicit flag overrides the file setting. When the flag is omitted,
+the trusted project setting takes precedence. A project file that omits
+`maxSteps` or sets it to `null` inherits the global value, including zero.
+If neither file sets a value, the limit is 50. An explicit `-max-steps 0`
+or `"maxSteps": 0` disables the step cap. Both the flag and file reject
+negative values.
+
+In Go, constructing an `agent.Config` with `MaxSteps` set to zero selects
+the default of 50. A positive value sets the cap and a negative value
+disables it.
