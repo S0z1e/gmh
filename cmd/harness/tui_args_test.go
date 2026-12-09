@@ -45,4 +45,15 @@ func TestTUIMaxStepsForwarding(t *testing.T) {
 	if !foundZero {
 		t.Fatalf("unlimited max-steps 0 not forwarded in tuiArgs: %v", unlimited)
 	}
+
+	positive := tuiArgs("harness-tui", "/project", "", "", "", "", "", 40, "", false, "", 0, false, 0, -1, -1, false, nil, nil, "", false)
+	foundPositive := false
+	for i := 0; i+1 < len(positive); i++ {
+		if positive[i] == "-max-steps" && positive[i+1] == "40" {
+			foundPositive = true
+		}
+	}
+	if !foundPositive {
+		t.Fatalf("positive max-steps 40 not forwarded in tuiArgs: %v", positive)
+	}
 }

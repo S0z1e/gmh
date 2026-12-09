@@ -108,9 +108,10 @@ type MaxStepsFlag struct {
 
 // RegisterMaxStepsFlag registers -max-steps on fs using the shared help text and
 // validation rules for omitted, zero, and negative step settings.
+// Values are parsed with Go base-zero integer syntax (e.g. 050 = 40, 0x10 = 16).
 func RegisterMaxStepsFlag(fs *flag.FlagSet) *MaxStepsFlag {
 	f := &MaxStepsFlag{}
-	fs.Var(f, "max-steps", "max agent steps per turn (omit to use config maxSteps or default 50; 0 = unlimited)")
+	fs.Var(f, "max-steps", "max agent steps per turn (omit to use config maxSteps or default 50; 0 = unlimited; Go base-0 integer syntax, e.g. 050=40, 0x10=16)")
 	return f
 }
 

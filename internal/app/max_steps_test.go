@@ -40,42 +40,77 @@ func TestMaxStepsFlag(t *testing.T) {
 	if !strings.Contains(help, "omit to use config maxSteps or default 50") {
 		t.Fatalf("help output missing policy summary: %s", help)
 	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "0"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != -1 || f.TUIFlagValue() != 0 {
-		t.Fatalf("zero = (%d, %d), want (-1, 0)", f.Param(), f.TUIFlagValue())
+	if !strings.Contains(help, "050=40") || !strings.Contains(help, "0x10=16") {
+		t.Fatalf("help output missing Go base-0 integer syntax examples: %s", help)
 	}
 
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "12"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 12 || f.TUIFlagValue() != 12 {
-		t.Fatalf("positive = (%d, %d), want (12, 12)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "0x10"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 16 || f.TUIFlagValue() != 16 {
-		t.Fatalf("hex = (%d, %d), want (16, 16)", f.Param(), f.TUIFlagValue())
-	}
-
-	fs, f, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "050"}); err != nil {
-		t.Fatal(err)
-	}
-	if f.Param() != 40 || f.TUIFlagValue() != 40 {
-		t.Fatalf("octal = (%d, %d), want (40, 40)", f.Param(), f.TUIFlagValue())
+	cases := []struct {
+		name        string
+		arg         string
+		wantParam   int
+		wantTUI     int
+		wantStr     string
+		wantErrText string
+	}{
+		{name: "zero_unlimited", arg: "0", wantParam: -1, wantTUI: 0, wantStr: "0"},
+		{name: "decimal_positive", arg: "12", wantParam: 12, wantTUI: 12, wantStr: "12"},
+		{name: "leading_zero_octal", arg: "050", wantParam: 40, wantTUI: 40, wantStr: "40"},
+		{name: "hexadecimal", arg: "0x10", wantParam: 16, wantTUI: 16, wantStr: "16"},
+		{name: "negative_rejected", arg: "-1", wantErrText: ">= 0"},
+		{name: "invalid_literal", arg: "notanumber", wantErrText: "invalid syntax"},
+		{name: "invalid_octal_literal", arg: "08", wantErrText: "invalid syntax"},
 	}
 
-	fs, _, _ = newFS()
-	if err := fs.Parse([]string{"-max-steps", "-1"}); err == nil || !strings.Contains(err.Error(), ">= 0") {
-		t.Fatalf("negative explicit err = %v, want >= 0 error", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, f, _ := newFS()
+			err := fs.Parse([]string{"-max-steps", tc.arg})
+			if tc.wantErrText != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrText) {
+					t.Fatalf("Parse(%q) err = %v, want substring %q", tc.arg, err, tc.wantErrText)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse(%q) unexpected err: %v", tc.arg, err)
+			}
+			if f.Param() != tc.wantParam || f.TUIFlagValue() != tc.wantTUI || f.String() != tc.wantStr {
+				t.Fatalf("Parse(%q) = (param=%d, tui=%d, str=%q), want (%d, %d, %q)",
+					tc.arg, f.Param(), f.TUIFlagValue(), f.String(), tc.wantParam, tc.wantTUI, tc.wantStr)
+			}
+		})
+	}
+}
+
+func TestMaxStepsCrossSurfaceMapping(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name        string
+		param       int
+		cfgVal      *int
+		wantAgent   int
+		wantLimit   int
+		wantLimited bool
+	}{
+		{name: "omitted_flag_and_nil_config", param: 0, cfgVal: nil, wantAgent: agent.DefaultMaxSteps, wantLimit: agent.DefaultMaxSteps, wantLimited: true},
+		{name: "omitted_flag_inherits_positive_config", param: 0, cfgVal: intPtr(25), wantAgent: 25, wantLimit: 25, wantLimited: true},
+		{name: "omitted_flag_inherits_zero_unlimited_config", param: 0, cfgVal: intPtr(0), wantAgent: -1, wantLimit: 0, wantLimited: false},
+		{name: "explicit_zero_flag_unlimited_overrides_config", param: -1, cfgVal: intPtr(25), wantAgent: -1, wantLimit: 0, wantLimited: false},
+		{name: "explicit_positive_flag_overrides_zero_config", param: 16, cfgVal: intPtr(0), wantAgent: 16, wantLimit: 16, wantLimited: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAgent := resolveMaxSteps(tc.param, tc.cfgVal)
+			if gotAgent != tc.wantAgent {
+				t.Fatalf("resolveMaxSteps(%d, %v) = %d, want %d", tc.param, tc.cfgVal, gotAgent, tc.wantAgent)
+			}
+			cfg := &agent.Config{MaxSteps: gotAgent}
+			limit, limited := cfg.EffectiveMaxSteps()
+			if limit != tc.wantLimit || limited != tc.wantLimited {
+				t.Fatalf("EffectiveMaxSteps() = (%d, %v), want (%d, %v)", limit, limited, tc.wantLimit, tc.wantLimited)
+			}
+		})
 	}
 }
 

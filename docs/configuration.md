@@ -148,7 +148,14 @@ in a trusted project file inherits the global `maxSteps` value, including
 global `0` for unlimited, and falls back to the default `50` when neither
 file sets it; `0` disables the cap for unlimited steps; negative values are
 rejected; `-max-steps` overrides both files, with omitted flag inheriting
-config or `50` and `-max-steps 0` opting into unlimited steps),
+config or `50` and `-max-steps 0` opting into unlimited steps. The CLI
+`-max-steps` flag uses Go base-zero integer parsing (`strconv.ParseInt`
+with base `0`), so prefixes select the base—for example `050` parses as
+octal `40` and `0x10` parses as hexadecimal `16`—whereas JSON `maxSteps`
+uses standard JSON numeric syntax (decimal only; leading-zero or `0x`
+literals are invalid JSON). Internally in Go, `app.Params.MaxSteps` and
+`agent.Config.MaxSteps` use `0` to select the default (`50`) and a
+negative value (e.g. `-1`) to represent unlimited steps),
 `bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by

@@ -382,7 +382,11 @@
     file that omits `maxSteps` or sets `null` inherits the global config value
     (including global `0` for unlimited), falling back to `50` steps when
     neither file sets it.
-  - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
+  - Positive (`N > 0`): sets a hard limit of `N` model steps per turn. On the
+    CLI, `-max-steps` uses Go base-zero integer syntax (`strconv.ParseInt`
+    with base `0`), so `050` parses as `40` (octal) and `0x10` parses as
+    `16` (hexadecimal). Config files use standard JSON numbers (decimal only;
+    leading-zero and `0x` literals are rejected).
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
     Turn and session resource budgets (`turnBudget`), auto-compaction at 70%

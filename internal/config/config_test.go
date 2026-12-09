@@ -591,4 +591,17 @@ func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
 	if _, err := LoadExplicit(negPath); err == nil || !strings.Contains(err.Error(), "maxSteps must be >= 0") {
 		t.Fatalf("negative maxSteps err = %v, want maxSteps must be >= 0", err)
 	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "leading_zero", body: `{"maxSteps": 050}`},
+		{name: "hexadecimal", body: `{"maxSteps": 0x10}`},
+	} {
+		p := write(t, dir, tc.name+".json", tc.body)
+		if _, err := LoadExplicit(p); err == nil {
+			t.Fatalf("%s maxSteps should be rejected by JSON parser", tc.name)
+		}
+	}
 }
