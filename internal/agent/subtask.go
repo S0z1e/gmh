@@ -16,7 +16,6 @@ import (
 )
 
 const maxSubtaskSteps = 8
-const maxSubtaskResultBytes = 4096
 
 var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
 
@@ -148,7 +147,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	answer, usage, runErr := child.runTask(childCtx, history, intent)
 	c.addObservedUsage(total, usage)
 
-	report := session.SubtaskResult{Status: "completed", Transcript: store.Path, Reason: string(child.LastTerminalReason)}
+	report := session.SubtaskResult{InvocationID: inv.ID, Status: "completed", Transcript: store.Path, Reason: string(child.LastTerminalReason)}
 	switch {
 	case errors.Is(runErr, ErrApprovalDetached):
 		report.Status, report.Reason = "cancelled", "approval_detached"
@@ -165,7 +164,14 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	if c.Exec.Plugins != nil {
 		answer = c.Exec.Plugins.RunToolResultHooks(ctx, inv.ToolName, inv.Arguments, answer, runErr)
 	}
-	report.Result = textutil.Prefix(answer, maxSubtaskResultBytes)
+	answer = strings.ToValidUTF8(answer, "\uFFFD")
+	report.Result = textutil.Prefix(answer, session.MaxSubtaskResultBytes)
 	report.Truncated = len(report.Result) < len(answer)
+	if err := store.FinalizeSubtask(report); err != nil {
+		// Leave the start outstanding so reopen can settle it from durable evidence.
+		err = fmt.Errorf("finalize subtask: %w", err)
+		c.noteStorageErr(err)
+		return tools.ToolResult{OutputFile: store.Path}, err, err
+	}
 	return tools.ToolResult{Text: report.Text(), OutputFile: store.Path, Truncated: report.Truncated}, child.persistErr, nil
 }

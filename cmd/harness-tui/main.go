@@ -58,7 +58,8 @@ func main() {
 		fatal(fmt.Errorf("steal of session %q was not confirmed", *resume))
 	}
 
-	a, err := app.Setup(app.Params{
+	startupCtx, stopStartup := app.StartupInterruptContext()
+	a, err := app.SetupContext(startupCtx, app.Params{
 		Root:                         *root,
 		WorkspaceTrust:               *workspaceTrust,
 		Mode:                         *mode,
@@ -80,6 +81,7 @@ func main() {
 		Images:                       images,
 		Files:                        files,
 	})
+	stopStartup()
 	if err != nil {
 		fatal(err)
 	}

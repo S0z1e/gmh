@@ -63,7 +63,7 @@ func TestBindingHeaderPersistsWithoutEnteringHistory(t *testing.T) {
 func TestBindingLegacyRequiresExplicitAdoptionAndKeepsRecords(t *testing.T) {
 	setTestHome(t, t.TempDir())
 	root := t.TempDir()
-	s, err := newStore("legacy", false, nil)
+	s, err := newStore("legacy", false, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
