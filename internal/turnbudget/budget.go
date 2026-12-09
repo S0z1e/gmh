@@ -369,7 +369,9 @@ func (b *Tracker) seedSessionUsage(tokens int64, costUSD *big.Rat, tokensComplet
 	b.state.SessionTokensComplete = tokensComplete
 	b.sessionCost.Set(costUSD)
 	b.state.SessionRecordedCostUSD = amount
-	b.state.SessionCostComplete = b.state.SessionCostComplete && costComplete
+	// Current model rates govern new attempts. Historical coverage comes
+	// from the estimates saved with the attempts that made up the baseline.
+	b.state.SessionCostComplete = costComplete
 	if (b.state.Limits.SessionTokens > 0 && !tokensComplete) || (b.state.Limits.SessionCostUSD > 0 && !b.state.SessionCostComplete) {
 		b.state.BaselineIncomplete = true
 		b.state.LowerBound = true

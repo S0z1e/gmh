@@ -252,6 +252,32 @@ func TestBudgetMetersFailedAttemptsAndStopsRetryAtCap(t *testing.T) {
 	}
 }
 
+func TestUnpricedTurnCapPreservesCompleteSessionBaseline(t *testing.T) {
+	for _, sessionTokens := range []int64{0, 100} {
+		t.Run(fmt.Sprint(sessionTokens), func(t *testing.T) {
+			c := subtaskConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(1), MaxSessionTokens: capInt(sessionTokens)})
+			var notices []string
+			c.OnEvent = func(e Event) {
+				if e.Kind == EventNotice {
+					notices = append(notices, e.Text)
+				}
+			}
+			_, cancel, err := c.startBudget(t.Context())
+			defer cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := c.resources.tracker.State()
+			if !state.SessionCostComplete || state.CostCap != turnbudget.CostCapUnenforced {
+				t.Fatalf("empty journal with unpriced turn cap: %+v", state)
+			}
+			if len(notices) != 1 || !strings.Contains(notices[0], "cost cap is not enforced") {
+				t.Fatalf("expected only the current pricing warning, got %q", notices)
+			}
+		})
+	}
+}
+
 func TestActiveCostCapWithoutRatesIsVisibleAndNotEnforced(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	c := budgetConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(1), MaxSessionCostUSD: capUSD(1)})

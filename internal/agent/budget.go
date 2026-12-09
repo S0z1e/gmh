@@ -103,6 +103,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 				}
 			}
 			tokensComplete := totals.TokenCountsComplete()
+			incompleteBaseline := (limits.SessionTokens > 0 && !tokensComplete) || (limits.SessionCostUSD > 0 && !costComplete)
 			seed := b.SeedSessionUsage
 			if limits.StrictMetering {
 				needTokensBlock := limits.SessionTokens > 0 && !tokensComplete && !totals.LowerBoundTokensAccepted()
@@ -123,7 +124,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 					c.resources.failure = unavail
 					return parent, func() {}, unavail
 				}
-				if (limits.SessionTokens > 0 && !tokensComplete) || (limits.SessionCostUSD > 0 && !costComplete) {
+				if incompleteBaseline {
 					seed = b.SeedSessionLowerBound
 				}
 			}
@@ -131,7 +132,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 				c.resources.failure = err
 				return parent, func() {}, err
 			}
-			if b.State().BaselineIncomplete {
+			if incompleteBaseline {
 				c.emit(Event{Kind: EventNotice, SessionID: c.Session.ID, Text: fmt.Sprintf("session %s metering baseline is incomplete; enforcing budgets against recorded lower-bound usage", c.Session.ID)})
 			}
 		}
