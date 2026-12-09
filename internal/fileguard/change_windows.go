@@ -1,4 +1,4 @@
-package guidance
+package fileguard
 
 import (
 	"os"
@@ -9,7 +9,7 @@ import (
 
 // FILE_BASIC_INFO includes NTFS/ReFS metadata ChangeTime; Win32FileAttributeData
 // returned by os.Stat carries only creation/access/write time.
-func changeTime(f *os.File, _ os.FileInfo) (int64, error) {
+func ChangeTime(f *os.File, _ os.FileInfo) (int64, error) {
 	var info struct {
 		CreationTime   int64
 		LastAccessTime int64
