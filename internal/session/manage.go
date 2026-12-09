@@ -651,7 +651,7 @@ func (s *Store) Rename(newID string) error {
 	}
 	s.writer.Close()
 	s.writer = target
-	s.stopHeartbeat = startWriterHeartbeat(target)
+	s.stopHeartbeat = startWriterHeartbeat(target, newID, s.heartbeatWarnings)
 	keep = true
 	newPath := filepath.Join(Dir(), newID+".jsonl")
 	s.ID, s.Path = newID, newPath
