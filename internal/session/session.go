@@ -312,8 +312,7 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 		f.Close()
 		return nil, err
 	}
-	s := &Store{ID: id, Path: path, file: f, writer: writer}
-	return s, nil
+	return &Store{ID: id, Path: path, file: f, writer: writer}, nil
 }
 
 func (s *Store) Append(m llm.Message) error {
