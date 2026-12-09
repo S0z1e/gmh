@@ -394,8 +394,8 @@
     (three failed attempts without proven progress), the stop-hook veto cap
     (8), and background job lifetimes (`DefaultBackgroundMaxLifetime`) still
     apply.
-  - Negative (`-max-steps < 0` or `"maxSteps": < 0` in config): rejected at
-    startup or config validation.
+  - The flag rejects negative values. A negative `maxSteps` in the merged
+    configuration also fails validation before the flag override applies.
   The effective limit is surfaced in the CLI banner (`max-steps=50` or
   `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
   RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).

@@ -187,12 +187,13 @@ configuration file, write an unquoted decimal integer such as
 `"maxSteps": 40` or `"maxSteps": 16`. The literals `050` and `0x10` are
 invalid JSON.
 
-An explicit flag overrides the file setting. When the flag is omitted,
-the trusted project setting takes precedence. A project file that omits
-`maxSteps` or sets it to `null` inherits the global value, including zero.
-If neither file sets a value, the limit is 50. An explicit `-max-steps 0`
-or `"maxSteps": 0` disables the step cap. Both the flag and file reject
-negative values.
+When the flag is omitted, the trusted project setting takes precedence.
+A project file that omits `maxSteps` or sets it to `null` inherits the
+global value, including zero. If neither file sets a value, the limit is
+50. The merged configuration (or the single file named by `-config`)
+must pass validation before a flag can override it. A negative `maxSteps`
+at that point is an error. The flag rejects negative values during parsing.
+An explicit `-max-steps 0` or `"maxSteps": 0` disables the step cap.
 
 In Go, constructing an `agent.Config` with `MaxSteps` set to zero selects
 the default of 50. A positive value sets the cap and a negative value
