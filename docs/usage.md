@@ -227,7 +227,7 @@
   - Existing `suggest` and `auto` settings are accepted. `suggest` has
     the same policy as `ask-for-approval`. `auto` skips routine prompts and
     still asks for protected writes and host Git status under `--sandbox`.
-- Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, the system prompt and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
+- Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, a read-only system prompt listing its available tools, and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
   The parent waits for one child at a time. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus one tool-free final attempt if its allowance permits.
 
   Each child has dispatch limits of 64,000 reported tokens, 32 tool calls and two minutes. At delegation, each limit is reduced to at most half the corresponding remaining allowance. Active turn and session dollar caps also give the child half the remaining priced spend. The earliest caller or turn deadline bounds the time calculation. Whole tokens and slots round down. The calculation includes recorded session usage and tool slots already reserved for the parent's batch. If the share has no whole token or tool slot, or an active dollar cap lacks configured rates, the child returns a reason before its first provider call.
@@ -382,11 +382,11 @@
   steps per turn) across CLI, TUI, and RPC. Set `maxSteps` in config
   (global or trusted project) or pass `-max-steps N` at startup to override
   it:
-  - Omitted (`maxSteps` omitted or `null` in config, `-max-steps` omitted on
-    CLI/TUI/RPC, or `0` in Go `app.Params` / `agent.Config`): a trusted project
-    file that omits `maxSteps` or sets `null` inherits the global config value
-    (including global `0` for unlimited), falling back to `50` steps when
-    neither file sets it.
+  - Omitting `-max-steps` (or setting `app.Params.MaxSteps` to `0` in Go)
+    uses the configured limit. A trusted project file that omits `maxSteps`
+    or sets it to `null` inherits the global value, including `0` for
+    unlimited. If neither file sets a value, the limit is `50`. A directly
+    constructed `agent.Config` with `MaxSteps` set to `0` selects `50`.
   - Positive (`N > 0`): sets a hard limit of `N` model steps per turn.
   - Zero (`-max-steps 0` or `"maxSteps": 0` in config): explicitly disables
     the step cap (unlimited steps; `< 0` in Go `app.Params` / `agent.Config`).
@@ -399,8 +399,8 @@
     (three failed attempts without proven progress), the stop-hook veto cap
     (8), and background job lifetimes (`DefaultBackgroundMaxLifetime`) still
     apply.
-  - Negative (`-max-steps < 0` or `"maxSteps": < 0` in config): rejected at
-    startup or config validation.
+  - The flag rejects negative values. A negative `maxSteps` in the merged
+    configuration also fails validation before the flag override applies.
   The effective limit is surfaced in the CLI banner (`max-steps=50` or
   `unlimited`), the TUI startup header (`max steps 50` or `unlimited`), and
   RPC `ready` / `get_state` (`max_steps: 50`, `N`, or `0` for unlimited).
