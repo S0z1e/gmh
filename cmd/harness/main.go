@@ -137,6 +137,7 @@ func main() {
 		SessionID:                    *sessionID,
 		DenyInsteadOfPrompt:          *deny,
 		Headless:                     *printMode != "",
+		HeartbeatWarningsToStderr:    !*rpcMode,
 		Sandbox:                      *sandbox,
 		BashTimeoutSeconds:           *bashTO,
 		BackgroundThresholdSeconds:   *bgThresh,

@@ -15,12 +15,6 @@ import (
 	"minimalharness/internal/workspace"
 )
 
-// heartbeatFailureReport receives a visible warning when the writer cannot
-// refresh its lock heartbeat. Tests replace it; the default writes stderr.
-var heartbeatFailureReport = func(msg string) {
-	fmt.Fprintln(os.Stderr, msg)
-}
-
 // ErrSessionBusy reports a transcript already owned by another Store/process.
 var ErrSessionBusy = fmt.Errorf("session is already open for writing")
 
@@ -31,14 +25,13 @@ var errWriterExited = fmt.Errorf("writer process has exited")
 const (
 	lockStaleTTL            = 90 * time.Second
 	lockHeartbeatBackoffMax = 30 * time.Second
-	heartbeatFailureMessage = "harness: writer lock heartbeat failed; retrying. This session can look stalled and become eligible for steal."
+	lockHeartbeatInterval   = 15 * time.Second
+	lockHeartbeatBackoffMin = time.Second
 )
 
 var (
-	lockHeartbeatInterval   = 15 * time.Second
-	lockHeartbeatBackoffMin = time.Second
-	lockStealTermWait       = 2 * time.Second
-	lockStealKillWait       = 2 * time.Second
+	lockStealTermWait = 2 * time.Second
+	lockStealKillWait = 2 * time.Second
 )
 
 // LockOwner describes the process holding a session writer lock.
@@ -143,20 +136,18 @@ func openWriterLease(path string, flags int) (*os.File, error) {
 // startWriterHeartbeat periodically refreshes the lock owner's heartbeat until
 // the returned stop function is called. The stop function waits for the
 // goroutine to exit before returning so the caller can safely close f.
-func startWriterHeartbeat(f *os.File) func() {
-	if f == nil {
-		return func() {}
-	}
+func startWriterHeartbeat(f *os.File, id string, warnings *HeartbeatWarnings) func() {
 	owner, ok := parseLockOwner(f)
 	if !ok || owner.PID != os.Getpid() {
 		owner = newLockOwner()
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	write := writeLockOwnerFn
 	var once sync.Once
 	go func() {
 		defer close(done)
-		runWriterHeartbeat(stop, f, owner)
+		runWriterHeartbeat(stop, id, warnings, func() error { return write(f, owner) })
 	}()
 	return func() {
 		once.Do(func() {
@@ -169,47 +160,31 @@ func startWriterHeartbeat(f *os.File) func() {
 // runWriterHeartbeat keeps refreshing until stop is closed. A write error is
 // retried with backoff instead of ending the goroutine: one failed refresh
 // must not make a live writer look stale after the TTL.
-func runWriterHeartbeat(stop <-chan struct{}, f *os.File, owner LockOwner) {
-	var (
-		reported   bool
-		failures   int
-		retrying   bool
-		backoff    = lockHeartbeatBackoffMin
-		wait       = lockHeartbeatInterval
-		refreshing = true
-	)
+func runWriterHeartbeat(stop <-chan struct{}, id string, warnings *HeartbeatWarnings, refresh func() error) {
+	wait := lockHeartbeatInterval
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	var failures int
 	for {
-		timer := time.NewTimer(wait)
 		select {
 		case <-stop:
-			timer.Stop()
 			return
 		case <-timer.C:
 		}
-		err := writeLockOwnerFn(f, owner)
-		if err == nil {
+		if err := refresh(); err != nil {
+			failures++
+			if failures == 1 {
+				if warnings == nil {
+					warnings = stderrHeartbeatWarnings()
+				}
+				warnings.publish(HeartbeatWarning{SessionID: id, Err: err})
+			}
+			wait = heartbeatBackoff(failures, wait)
+		} else {
 			failures = 0
-			reported = false
-			retrying = false
-			backoff = lockHeartbeatBackoffMin
 			wait = lockHeartbeatInterval
-			refreshing = true
-			continue
 		}
-		failures++
-		if refreshing {
-			retrying = true
-			refreshing = false
-		}
-		if !reported {
-			reported = true
-			heartbeatFailureReport(heartbeatFailureMessage + ": " + err.Error())
-		}
-		if !retrying {
-			continue
-		}
-		wait = heartbeatBackoff(failures, backoff)
-		backoff = wait
+		timer.Reset(wait)
 	}
 }
 
@@ -229,7 +204,11 @@ func heartbeatBackoff(failures int, current time.Duration) time.Duration {
 // between the steal and the resume. A live owner must be proven on this host
 // and have a stale heartbeat before it is terminated.
 func StealSession(id, root string, rebind bool) (*Store, error) {
-	id, unlock, err := beginSteal(id, root, rebind)
+	return stealSession(id, OpenOptions{Workspace: root, Rebind: rebind, Existing: true})
+}
+
+func stealSession(id string, opts OpenOptions) (*Store, error) {
+	id, unlock, err := beginSteal(id, opts.Workspace, opts.Rebind)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +219,8 @@ func StealSession(id, root string, rebind bool) (*Store, error) {
 	}
 	// openLocked closes lease if it cannot finish the store. On success the
 	// store owns it, so this function must not close it again.
-	return openLocked(id, OpenOptions{Workspace: root, Existing: true, Rebind: rebind}, (*Store).replaceHeader, lease)
+	opts.Existing = true
+	return openLocked(id, opts, (*Store).replaceHeader, lease)
 }
 
 // StealWriterLock claims a busy lease and releases it again. It does not open
@@ -478,8 +458,7 @@ func newLockOwner() LockOwner {
 	}
 }
 
-// writeLockOwnerFn is the heartbeat's write. Tests replace it to inject
-// one failure without stopping later refreshes.
+// Tests inject refresh failures without changing the initial owner write.
 var writeLockOwnerFn = writeLockOwner
 
 func writeLockOwner(f *os.File, owner LockOwner) error {
