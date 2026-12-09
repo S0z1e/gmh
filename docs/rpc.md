@@ -418,6 +418,9 @@ Events (stdout):
 - `step_discard` `{"text":"LLM stream cut off after partial output (...); discarding the partial reply"}` — the stream was cut off after showing partial text/thinking, and the call is being replayed from scratch. The GUI must drop everything it showed for the current step (text and thinking deltas since the last `step_usage`) before the replay's deltas arrive, or the half-reply will be duplicated.
 - `output_gap` `{"count":N,"text":"output skipped streaming deltas while the client was behind"}` — the server dropped `text_delta` or `thinking_delta` bytes because stdout was behind. `count` is the omitted byte count. The turn is still running. Treat the following text as incomplete until the next `step_usage` or `agent_settled`, and use `replay` if the GUI needs the retained record. A gap is not a turn failure.
 - `notice` `{"text":"...","job":"bg-1","error":"..."}` — non-fatal operational warning (for example a background-job record persistence failure, a damaged job record quarantined/skipped during recovery, or checkpoint eviction/compaction counts). `job` and `error` are present when applicable; the GUI should show it as a notice without treating it as a turn failure.
+  A failed writer lock heartbeat emits one notice per outage, even while idle.
+  Its `session` names the affected writer. Refreshes continue with backoff, and
+  a failure after a successful refresh starts a new outage.
 
 Transient LLM failures are retried, not fatal: a failed LLM call is
 retried up to 4 attempts in total (the first attempt plus up to 3

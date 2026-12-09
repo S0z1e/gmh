@@ -59,6 +59,9 @@ type Params struct {
 	DenyInsteadOfPrompt bool
 	// Headless disables interactive approval prompts in -p mode.
 	Headless bool
+	// HeartbeatWarningsToStderr keeps writer diagnostics on stderr for plain
+	// command-line consumers. RPC and TUI forward them through their event sinks.
+	HeartbeatWarningsToStderr bool
 	// Sandbox runs bash calls under bwrap (opt-in): the workspace
 	// root is the only writable directory. The flag, HARNESS_SANDBOX
 	// or the config sandbox field turn it on; Setup fails fast when
@@ -273,6 +276,7 @@ type App struct {
 	noticesMu            sync.Mutex
 	onEventFn            func(agent.Event)
 	pendingNotices       []tools.JobNotice
+	heartbeatWarnings    chan session.HeartbeatWarning
 	RecoveryNotices      []string
 	// CostCapNotice is a one-time, non-error notice for this session when
 	// the active model has rates and at least one dollar cap is disabled.
@@ -396,12 +400,14 @@ func Setup(p Params) (*App, error) {
 	if p.Resume != "" {
 		id = p.Resume
 	}
-	var store *session.Store
-	if p.Steal {
-		store, err = session.StealSession(id, absRoot, p.RebindSession)
-	} else {
-		store, err = session.Open(id, session.OpenOptions{Workspace: absRoot, Rebind: p.RebindSession, Existing: p.Resume != ""})
+	a := &App{Root: absRoot, WorkspaceTrusted: trusted}
+	if !p.HeartbeatWarningsToStderr {
+		a.heartbeatWarnings = make(chan session.HeartbeatWarning, 16)
 	}
+	store, err := session.Open(id, session.OpenOptions{
+		Workspace: absRoot, Rebind: p.RebindSession, Existing: p.Resume != "", Steal: p.Steal,
+		HeartbeatWarnings: a.heartbeatWarnings,
+	})
 	if err != nil {
 		if p.Resume != "" {
 			return nil, fmt.Errorf("cannot resume session %q: %w", p.Resume, err)
@@ -415,7 +421,7 @@ func Setup(p Params) (*App, error) {
 			_ = store.Close()
 		}
 	}()
-	a := &App{Store: store, Root: absRoot, WorkspaceTrusted: trusted}
+	a.Store = store
 	if p.Resume != "" {
 		history, err := session.Load(store.ID)
 		if err != nil {
@@ -670,6 +676,27 @@ func (a *App) SetOnEvent(fn func(agent.Event)) {
 		a.Cfg.OnEvent = fn
 	}
 	a.noticesMu.Unlock()
+}
+
+// StartHeartbeatNotices forwards warnings from current and retained writers.
+// Stop the relay before tearing down the event sink.
+func (a *App) StartHeartbeatNotices(emit func(agent.Event)) func() {
+	stop := make(chan struct{})
+	var relay sync.WaitGroup
+	relay.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case w := <-a.heartbeatWarnings:
+				emit(agent.Event{Kind: agent.EventNotice, SessionID: w.SessionID, Text: w.String(), Err: w.Err})
+			}
+		}
+	})
+	return func() {
+		close(stop)
+		relay.Wait()
+	}
 }
 
 func (a *App) handleJobNotice(n tools.JobNotice) {
@@ -1265,7 +1292,7 @@ func (a *App) NewSession() (*session.Store, error) {
 // newSession makes a fresh session current. ResetSession suppresses the
 // lifecycle notifications, while NewSession delivers them to plugins.
 func (a *App) newSession(fire bool) (*session.Store, error) {
-	store, err := session.Open("", session.OpenOptions{Workspace: a.Root})
+	store, err := session.Open("", session.OpenOptions{Workspace: a.Root, HeartbeatWarnings: a.heartbeatWarnings})
 	if err != nil {
 		return nil, err
 	}
@@ -1351,11 +1378,9 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 	}
 	if !reuse {
 		var err error
-		if steal {
-			store, err = session.StealSession(id, a.Root, rebind)
-		} else {
-			store, err = session.Open(id, session.OpenOptions{Workspace: a.Root, Existing: true})
-		}
+		store, err = session.Open(id, session.OpenOptions{
+			Workspace: a.Root, Existing: true, Steal: steal, Rebind: rebind, HeartbeatWarnings: a.heartbeatWarnings,
+		})
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("unknown session %q (see /sessions): %w", id, err)
 		}
