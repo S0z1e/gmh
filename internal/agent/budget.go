@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"minimalharness/internal/llm"
@@ -14,9 +15,13 @@ import (
 	"minimalharness/internal/turnbudget"
 )
 
-// A foreground child uses the same meter, including its first refusal and
+// Delegated children share one meter, including its first refusal and
 // cumulative session baseline. Each loop settles its own terminal outcome.
 type turnMeter struct {
+	mu             sync.Mutex // protects the tracker, attempt charges and shared failure
+	recordMu       sync.Mutex // keep the ledger and meter in the same completion order
+	changed        chan struct{}
+	admissionCtx   context.Context
 	attempts       int64
 	api            string
 	rates          llm.Rates
@@ -26,8 +31,34 @@ type turnMeter struct {
 	countPriceGaps bool
 }
 
+func (m *turnMeter) budgetState() turnbudget.State {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.tracker.State()
+}
+
+func (m *turnMeter) meterFailure() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.failure
+}
+
+func (m *turnMeter) checkJobLaunch(running int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.tracker.CheckJobLaunch(running); err != nil {
+		m.failure = err
+		return err
+	}
+	return nil
+}
+
 type turnResources struct {
 	*turnMeter
+	child             *turnbudget.ChildAllowance
+	childCtx          context.Context
+	childFailure      error
+	emittedErr        error
 	recorded, emitted bool
 	warned            bool
 	settled           bool
@@ -36,8 +67,7 @@ type turnResources struct {
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
 	if c.parent != nil {
-		c.resources = &turnResources{turnMeter: c.parent.resources.turnMeter}
-		return parent, func() {}, c.budgetError()
+		return parent, func() {}, c.budgetRequest()
 	}
 	return c.startRequestBudget(parent, false)
 }
@@ -48,7 +78,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 	if c.Client != nil {
 		api = c.Client.Mode()
 	}
-	c.resources = &turnResources{turnMeter: &turnMeter{parent: parent, rates: c.UsageRates, api: api}}
+	c.resources = &turnResources{turnMeter: &turnMeter{parent: parent, admissionCtx: parent, rates: c.UsageRates, api: api}}
 	ratesReady := c.UsageRates.BudgetReady() && (api != "anthropic" || c.UsageRates.CacheWriteConfigured)
 	policy := c.TurnBudget
 	if manualCompaction {
@@ -144,6 +174,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 	c.resources.tracker = b
 	if deadline, ok := b.Deadline(); ok {
 		ctx, cancel := context.WithDeadline(parent, deadline)
+		c.resources.admissionCtx = ctx
 		return ctx, cancel, nil
 	}
 	return parent, func() {}, nil
@@ -178,25 +209,83 @@ func (c *Config) budgetError() error {
 	if r == nil || r.parent.Err() != nil {
 		return nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.checkUsageLocked()
+}
+
+func (r *turnResources) checkUsageLocked() error {
 	if r.tracker != nil {
 		if err := r.tracker.CheckDuration(time.Now()); err != nil {
 			r.failure = err
 		}
 	}
+	if r.failure == nil && r.child != nil && r.childCtx.Err() != context.Canceled {
+		if r.childFailure == nil {
+			r.childFailure = r.child.CheckUsage(time.Now())
+		}
+		return r.childFailure
+	}
 	return r.failure
 }
 
-func (c *Config) budgetRequest() error {
-	if err := c.budgetError(); err != nil {
-		return err
+func (m *turnMeter) wakeLocked() {
+	if m.changed != nil {
+		close(m.changed)
+		m.changed = nil
 	}
-	if r := c.resources; r != nil && r.tracker != nil {
-		if err := r.tracker.CheckRequest(time.Now()); err != nil {
-			r.failure = err
+}
+
+// A parent waiting on a child's outstanding grant wakes on reconciliation or
+// release. Neither requires the parent to receive the child's result first.
+func (r *turnResources) admitLocked(n int64) error {
+	for {
+		if err := r.checkUsageLocked(); err != nil {
+			return err
+		}
+		if n == 0 {
+			if err := r.tracker.CheckRequest(time.Now()); err != nil {
+				r.failure = err
+				return err
+			}
+		}
+		if r.child != nil {
+			if err := r.childCtx.Err(); err != nil {
+				return err
+			}
+			r.childFailure = r.child.CheckDispatch(time.Now(), n)
+			return r.childFailure
+		}
+		if !r.tracker.ParentWaits(n) {
+			return nil
+		}
+		if r.changed == nil {
+			r.changed = make(chan struct{})
+		}
+		changed := r.changed
+		r.mu.Unlock()
+		select {
+		case <-r.admissionCtx.Done():
+		case <-changed:
+		}
+		r.mu.Lock()
+		if err := r.admissionCtx.Err(); err != nil {
+			if budgetErr := r.checkUsageLocked(); budgetErr != nil {
+				return budgetErr
+			}
 			return err
 		}
 	}
-	return nil
+}
+
+func (c *Config) budgetRequest() error {
+	r := c.resources
+	if r == nil || r.tracker == nil {
+		return c.budgetError()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.admitLocked(0)
 }
 
 // canRequestForSteering checks whether a follow-up can reach the model. A
@@ -206,7 +295,9 @@ func (c *Config) canRequestForSteering() bool {
 	if r == nil {
 		return true
 	}
-	return r.failure == nil && (r.tracker == nil || r.tracker.CheckRequest(time.Now()) == nil)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.failure == nil && (r.tracker == nil || r.tracker.CheckRequest(time.Now()) == nil && !r.tracker.ParentWaits(0))
 }
 
 func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete, failed bool) {
@@ -214,6 +305,8 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 	if r == nil || r.tracker == nil {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.attempts++
 	var measured turnbudget.Usage
 	measured.FailedAttempt = failed
@@ -244,9 +337,10 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 	if !r.countPriceGaps && measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) {
 		measured.CostNotMetered = true
 	}
-	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {
+	if err := r.tracker.RecordAdmittedUsage(r.child, measured); err != nil && r.failure == nil {
 		r.failure = err
 	}
+	r.wakeLocked()
 }
 
 // lockTerminalOutcome freezes the budget settlement gate before cleanup waits
@@ -279,17 +373,21 @@ func (c *Config) budgetTerminal(e Event) Event {
 	reason := TerminalError
 	var exceeded *turnbudget.Exceeded
 	var unavailable *turnbudget.Unavailable
+	var childStop *turnbudget.ChildStop
 	if errors.As(err, &exceeded) {
 		reason = TerminalBudgetExceeded
 	}
 	if errors.As(err, &unavailable) {
 		reason = TerminalBudgetUnavailable
 	}
+	if errors.As(err, &childStop) {
+		reason = TerminalReason(childStop.Reason)
+	}
 	if !r.recorded {
 		r.recorded = true
 		var state *turnbudget.State
 		if r.tracker != nil {
-			s := r.tracker.State()
+			s := r.budgetState()
 			state = &s
 		}
 		data, marshalErr := json.Marshal(struct {
@@ -311,7 +409,7 @@ func (c *Config) budgetTerminal(e Event) Event {
 	if strings.TrimSpace(e.Text) != "" {
 		text += "\n\nLast response:\n" + e.Text
 	}
-	r.emitted, r.text = true, text
+	r.emitted, r.text, r.emittedErr = true, text, err
 	c.LastTerminalReason = reason
 	e.Kind, e.Err, e.Text, e.TerminalReason, e.TaskOutcome = EventError, err, text, reason, OutcomeIncomplete
 	return e
@@ -329,20 +427,27 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 		}
 	}
 	if r.emitted {
-		*text, *runErr = r.text, r.failure
+		*text, *runErr = r.text, r.emittedErr
 	}
 	if r.tracker != nil {
-		s := r.tracker.State()
+		s := r.budgetState()
 		c.LastTurnBudget = &s
 	}
 }
 
 func (c *Config) reserveBudgetTools(calls []llm.ToolCall) error {
 	if r := c.resources; r != nil && r.tracker != nil {
-		if err := r.tracker.ReserveTools(int64(len(calls))); err != nil {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		n := int64(len(calls))
+		if err := r.admitLocked(n); err != nil {
+			return err
+		}
+		if err := r.tracker.ReserveAdmittedTools(r.child, n); err != nil {
 			r.failure = err
 			return err
 		}
+		return nil
 	}
 	return c.budgetError()
 }

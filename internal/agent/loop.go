@@ -31,8 +31,10 @@ import (
 const DefaultMaxSteps = 50
 
 type Config struct {
-	parent         *Config // set only on a foreground delegated investigation
-	activeSubtask  activeSubtask
+	parent         *Config // set only on a delegated investigation
+	activeSubtasks activeSubtasks
+	background     *backgroundSubtasks
+	eventMu        sync.Mutex
 	Client         *llm.Client
 	Exec           *tools.Executor
 	Tools          []llm.ToolDef
@@ -153,6 +155,10 @@ func (c *Config) EffectiveMaxSteps() (limit int, limited bool) {
 func (c *Config) emit(e Event) {
 	e.StepID = c.stepID
 	if e.Kind == EventDone || e.Kind == EventError {
+		if c.background != nil {
+			c.settleBackgroundSubtasks()
+			c.addObservedUsage(&e.Usage, c.background.usage)
+		}
 		e = c.budgetTerminal(e)
 		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
 			// A storage failure takes priority and is published once, even when
@@ -177,6 +183,14 @@ func (c *Config) emit(e Event) {
 			e.ToolStatus = tools.ResultSuccess
 		}
 	}
+	c.publishEvent(e)
+}
+
+// Child steps keep their original step IDs. Renderers receive one callback at
+// a time, even when multiple provider streams finish together.
+func (c *Config) publishEvent(e Event) {
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
 	if c.OnEvent != nil {
 		c.OnEvent(e)
 	}
@@ -366,8 +380,7 @@ func (c *Config) execBash(ctx context.Context, tc llm.ToolCall) (tools.ToolResul
 		return res, nil, err
 	}
 	if (args.Background || c.Exec.BackgroundThreshold > 0) && c.resources != nil {
-		if err := c.resources.tracker.CheckJobLaunch(c.Exec.RunningWorkspaceJobs()); err != nil {
-			c.resources.failure = err
+		if err := c.resources.checkJobLaunch(c.Exec.RunningWorkspaceJobs()); err != nil {
 			return tools.ToolResult{}, nil, err
 		}
 	}
@@ -895,6 +908,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 }
 
 func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewIntent approvalIntent) (text string, runUsage llm.Usage, runErr error) {
+	defer func() { c.background = nil }()
 	c.stepID = ""
 	c.persistErr = nil
 	c.persistErrEmitted = false
@@ -932,6 +946,12 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	budgetCtx, cancelBudget, budgetErr := c.startBudget(ctx)
 	defer cancelBudget()
 	defer c.finishBudget(&text, &runErr)
+	defer func() {
+		if c.background != nil {
+			c.settleBackgroundSubtasks()
+			c.addObservedUsage(&runUsage, c.background.usage)
+		}
+	}()
 	ctx = budgetCtx
 	if budgetErr != nil {
 		c.LastTerminalReason = TerminalError
@@ -1059,6 +1079,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	for step := 0; !hasCap || step < steps; step++ {
 		canContinue := !hasCap || step+1 < steps
 		receiveSteering(false, nil)
+		msgs = c.collectBackgroundSubtasks(msgs)
 		// Finished background jobs report in at the next step,
 		// in completion order — the model sees results as soon
 		// as they are ready, not only when the turn would end.
@@ -1164,6 +1185,19 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			return lastText, total, c.persistErr
 		}
 		if len(assistant.ToolCalls) == 0 {
+			if c.background != nil && c.background.pending > 0 {
+				// This candidate answer has not seen the next finding. Wait
+				// for any child so a slow sibling cannot hide a ready result.
+				select {
+				case done := <-c.background.done:
+					msgs = c.deliverSubtask(msgs, done)
+					continue
+				case <-ctx.Done():
+					c.LastTerminalReason = TerminalAbort
+					c.emit(Event{Kind: EventError, Err: ctx.Err(), Text: lastText, Usage: total, TerminalReason: TerminalAbort})
+					return lastText, total, ctx.Err()
+				}
+			}
 			if collectedAfterResponse {
 				if c.progress.failures >= MaxFailedFixAttempts && len(pending) > 0 {
 					var err error
@@ -1803,9 +1837,10 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			var job *tools.Job
 			var humanAnswer *string
 			var subtaskStop error
+			var background *delegation
 			switch tc.Function.Name {
 			case tools.DelegateTool:
-				res, subtaskStop, err = c.delegate(toolCtx, inv, reviewIntent, &total)
+				res, background, subtaskStop, err = c.delegate(toolCtx, inv, reviewIntent, &total)
 			case "ask_user":
 				res.Text, humanAnswer, err = c.askUser(ctx, argsJSON)
 				if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
@@ -1912,7 +1947,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				deliveries = c.stoppedJobDeliveries()
 			}
 			result := llm.Message{Role: "tool", Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: err != nil, Observation: observation}
-			if childReceipt {
+			if background != nil {
+				result.Kind = session.SubtaskStartedKind
+			} else if childReceipt {
 				result.Kind = session.SubtaskResultKind
 			}
 			if notExecuted {
@@ -1954,7 +1991,13 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			// replay groups tool replies first regardless of disk ordering.
 			c.persist(result)
 			if c.persistErr != nil {
+				if background != nil {
+					c.noteStorageErr(background.child.Session.Close())
+				}
 				return lastText, total, c.persistErr
+			}
+			if background != nil {
+				c.startBackground(background)
 			}
 			if isStop || childReceipt {
 				c.emit(endEvent)

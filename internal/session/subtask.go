@@ -197,9 +197,13 @@ func unsettledSubtask(start llm.Message, interrupted bool) llm.Message {
 
 // A child runs in the foreground of one assistant batch. Only an open call in
 // the last batch can still accept a result when the writer lease is acquired.
-type pendingSubtask struct{ start llm.Message }
+type pendingSubtask struct {
+	start      llm.Message // foreground
+	background pendingBackgroundSubtasks
+}
 
 func (p *pendingSubtask) observe(_ []byte, m llm.Message) {
+	p.background.observe(m)
 	switch {
 	case m.Role == subtaskStartRole:
 		p.start = m

@@ -21,6 +21,10 @@ func (c *Config) usageStore() *session.Store {
 // Accounting runs even when request diagnostics are disabled. Persist exactly
 // the observed attempt before another request or tool action can begin.
 func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace) {
+	if c.resources != nil {
+		c.resources.recordMu.Lock()
+		defer c.resources.recordMu.Unlock()
+	}
 	c.usageAttempts++
 	invalid := trace.Usage != nil && !trace.Usage.Valid()
 	failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
@@ -77,7 +81,7 @@ func (c *Config) meteringGapStopsTurn() bool {
 		return true
 	}
 	r := c.resources
-	return r != nil && r.failure != nil
+	return r != nil && r.meterFailure() != nil
 }
 
 // invalidUsageStopsTurn reports whether a malformed provider report ends
@@ -89,7 +93,7 @@ func (c *Config) invalidUsageStopsTurn() bool {
 	if c.resources == nil || c.resources.tracker == nil {
 		return true
 	}
-	return c.resources.tracker.State().Limits.StrictMetering
+	return c.resources.budgetState().Limits.StrictMetering
 }
 
 // errInvalidTurnUsage is an overflow while folding a valid provider report

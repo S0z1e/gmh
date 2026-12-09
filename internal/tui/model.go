@@ -484,6 +484,9 @@ func (m Model) handleEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Println(toolEndBlock(name, args, ev.ToolOutput, ev.ToolDetail, ev.ToolCount, ev.ToolCountLowerBound, ev.ToolErr))
 	case agent.EventStepUsage:
+		if ev.SubtaskID != "" {
+			return m, nil // a child call does not end the parent's stream
+		}
 		// Usage lines are printed by the runner via PrintMsg, through
 		// the same queue, so they land after the reply text.
 		// This also marks the end of a completed LLM call: any
@@ -529,6 +532,8 @@ func (m Model) handleEvent(ev agent.Event) (tea.Model, tea.Cmd) {
 		return m, tea.Println(styleWarning.Render(fmt.Sprintf("… bash running in background (%s)", ev.JobID)))
 	case agent.EventBackgroundWait:
 		return m, tea.Println(styleWarning.Render(fmt.Sprintf("waiting for background jobs: %s", ev.Text)))
+	case agent.EventSubtaskDone:
+		return m, tea.Println(styleBase.Render(fmt.Sprintf("Investigation %s %s", ev.InvocationID, ev.Text)))
 	case agent.EventStopBlocked:
 		return m, tea.Println(styleWarning.Render(fmt.Sprintf("stop hook blocked the turn end: %s", ev.Text)))
 	case agent.EventToolBackgroundDone:

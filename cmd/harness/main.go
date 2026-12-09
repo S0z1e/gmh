@@ -252,6 +252,9 @@ func newCLIEventRenderer(out io.Writer, interactiveNotices bool) func(agent.Even
 	return func(ev agent.Event) {
 		mu.Lock()
 		defer mu.Unlock()
+		if ev.SubtaskID != "" && (ev.Kind == agent.EventLLMRequest || ev.Kind == agent.EventStepUsage) {
+			return
+		}
 		if ev.Kind == agent.EventTextDelta {
 			fmt.Fprint(out, ev.Text)
 			textPending = true
@@ -282,6 +285,12 @@ func newCLIEventRenderer(out io.Writer, interactiveNotices bool) func(agent.Even
 			fmt.Fprintf(out, "… bash running in background (%s)\n", ev.JobID)
 		case agent.EventBackgroundWait:
 			fmt.Fprintf(out, "waiting for background jobs: %s\n", ev.Text)
+		case agent.EventSubtaskStarted:
+			if ev.Background {
+				fmt.Fprintf(out, "background investigation %s started\n", ev.InvocationID)
+			}
+		case agent.EventSubtaskDone:
+			fmt.Fprintf(out, "background investigation %s %s\n", ev.InvocationID, ev.Text)
 		case agent.EventToolBackgroundDone:
 			if ev.ToolErr != nil {
 				fmt.Fprintf(out, "background job %s finished with error: %v\n", ev.JobID, ev.ToolErr)

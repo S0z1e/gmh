@@ -191,8 +191,20 @@ echoed in the response):
   continuation callback is available), the first trip ends the turn
   immediately. When an RPC continuation prompt times out, the turn ends with
   `continuation_timed_out`.
-- `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. The parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
-- `abort` → `{"aborted":true|false}`. Cancels the running turn and its foreground child, cancels
+- `subtasks` returns `{"subtasks":[...]}` for the current session. Each live row
+  contains `invocation_id`, `tool_call_id`, `transcript`, `background` and
+  `status` (`running`, `cancelling` or `settling`).
+- With `"background":true`, a `delegate` call emits `subtask_started` and a
+  `tool_end` launch acknowledgement with status `background`. Its later
+  `subtask_done` event includes the same invocation and tool-call IDs,
+  `status`, `output_file` and the terminal receipt in `output`. The parent
+  transcript contains one tool reply for the launch and a turn-internal user
+  message of kind `subtask_result` for the finding. On resume, each previously
+  committed finding is restored once. An unfinished invocation gets its own
+  `interrupted` receipt. Child `step_usage` and `llm_request` events carry
+  `subtask_id` and the child's own `step_id`.
+- `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. In foreground mode, the parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
+- `abort` → `{"aborted":true|false}`. Cancels the running turn and all its delegated children, cancels
   running background jobs belonging to the active session, and
   fails any approval, continuation, or question waiting on a dialog,
   so a turn blocked on approval can still be stopped.
