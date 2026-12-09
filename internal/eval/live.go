@@ -382,7 +382,7 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	if task.image {
 		params.Images = []string{filepath.Join(root, "origin.png")}
 	}
-	a, err := app.Setup(params)
+	a, err := app.SetupContext(ctx, params)
 	if err != nil {
 		return result, totals, err
 	}

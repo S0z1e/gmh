@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -283,9 +284,40 @@ type App struct {
 	CostCapNotice string
 }
 
+// StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
+// interrupt restores normal signal handling before cancelling startup, so a
+// second can terminate the process even if setup is blocked in synchronous I/O.
+// The caller must stop the handler when setup returns normally as well.
+func StartupInterruptContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	stop := sync.OnceFunc(func() {
+		signal.Stop(interrupts)
+		cancel()
+	})
+	go func() {
+		select {
+		case <-interrupts:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, stop
+}
+
 // Setup builds the client, session and agent config. The caller sets
 // Cfg.OnEvent (the event renderer) before running anything.
 func Setup(p Params) (*App, error) {
+	return SetupContext(context.Background(), p)
+}
+
+// SetupContext uses the caller's context for plugin discovery. Cancelling
+// startup releases the session writer and returns the caller's error.
+func SetupContext(ctx context.Context, p Params) (*App, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if p.RebindSession && p.Resume == "" {
 		return nil, fmt.Errorf("--rebind-session requires --resume")
 	}
@@ -447,13 +479,12 @@ func Setup(p Params) (*App, error) {
 	if cfg.Plugins != nil {
 		disabled = cfg.Plugins.Disabled
 	}
-	pluginReg := plugins.Untrusted(absRoot)
-	var pluginErrs []error
-	if trusted {
-		pluginReg, pluginErrs = plugins.Load(absRoot, disabled)
-	}
+	pluginReg, pluginErrs := plugins.Discover(ctx, absRoot, disabled, trusted)
 	for _, err := range pluginErrs {
 		fmt.Fprintf(os.Stderr, "warning: plugin: %v\n", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	a.Plugins = pluginReg
 	pluginTools := pluginReg.ToolDefs()
@@ -645,6 +676,9 @@ func Setup(p Params) (*App, error) {
 	}
 	a.noteDisabledCostCap()
 	setupComplete = true
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, a.Close())
+	}
 	return a, nil
 }
 
