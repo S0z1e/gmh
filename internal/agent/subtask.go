@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
@@ -20,25 +21,24 @@ const maxSubtaskResultBytes = 4096
 type activeSubtask struct {
 	mu     sync.Mutex
 	id     string
+	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-func (s *activeSubtask) start(parent context.Context, id string) context.Context {
+func (s *activeSubtask) start(parent context.Context, id string, deadline time.Time) (context.Context, context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ctx, cancel := context.WithCancel(parent)
-	s.id, s.cancel = id, cancel
-	return ctx
+	ctx, cancel := context.WithDeadline(parent, deadline)
+	s.id, s.ctx, s.cancel = id, ctx, cancel
+	return ctx, cancel
 }
 
-// finish settles a racing cancellation before making the child unavailable.
-func (s *activeSubtask) finish(ctx context.Context) error {
+// Close cancellation before choosing the reason saved in the child transcript
+// and parent receipt. The delegate still owns the context during settlement.
+func (s *activeSubtask) finish() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := ctx.Err()
-	s.cancel()
-	s.id, s.cancel = "", nil
-	return err
+	s.id, s.ctx, s.cancel = "", nil, nil
 }
 
 // CancelSubtask cancels the matching foreground child and leaves the parent
@@ -47,11 +47,11 @@ func (c *Config) CancelSubtask(invocationID string) bool {
 	s := &c.activeSubtask
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cancel == nil || s.id != invocationID {
+	if s.id != invocationID || s.ctx == nil || s.ctx.Err() != nil {
 		return false
 	}
 	s.cancel()
-	return true
+	return s.ctx.Err() == context.Canceled
 }
 
 func (c *Config) investigation(store *session.Store) *Config {
@@ -123,17 +123,21 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 		return res, err, fmt.Errorf("save subtask reference: %w", err)
 	}
 	child := c.investigation(store)
-	childCtx := c.activeSubtask.start(ctx, inv.ID)
+	deadline, _ := ctx.Deadline() // includes the caller's and the turn's deadline
+	allowance := c.resources.tracker.ChildAllowance(time.Now(), deadline)
+	childCtx, cancel := c.activeSubtask.start(ctx, inv.ID, allowance.Deadline())
+	defer cancel()
+	defer c.activeSubtask.finish()
+	child.resources = &turnResources{turnMeter: c.resources.turnMeter, child: allowance, childCtx: childCtx}
 	c.emit(Event{Kind: EventSubtaskStarted, ToolName: inv.ToolName, ToolCallID: inv.ToolCallID, InvocationID: inv.ID, ToolOutputFile: store.Path})
 	answer, usage, runErr := child.runTask(childCtx, history, intent)
-	cancelErr := c.activeSubtask.finish(childCtx)
 	c.addObservedUsage(total, usage)
 
 	report := session.SubtaskResult{Status: "completed", Transcript: store.Path, Reason: string(child.LastTerminalReason)}
 	switch {
-	case errors.Is(cancelErr, context.Canceled), errors.Is(runErr, ErrApprovalDetached):
+	case child.LastTerminalReason == TerminalAbort, errors.Is(runErr, ErrApprovalDetached):
 		report.Status, report.Reason = "cancelled", string(TerminalAbort)
-	case runErr != nil || cancelErr != nil:
+	case runErr != nil:
 		report.Status = "failed"
 		if answer == "" && runErr != nil {
 			answer = runErr.Error()

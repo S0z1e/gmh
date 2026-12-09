@@ -28,16 +28,19 @@ type turnMeter struct {
 
 type turnResources struct {
 	*turnMeter
-	recorded, emitted bool
-	warned            bool
-	settled           bool
-	text              string
+	child        *turnbudget.ChildAllowance
+	childCtx     context.Context // the active foreground child's cancellation and deadline
+	childFailure error
+	emittedErr   error
+	recorded     bool
+	warned       bool
+	settled      bool
+	text         string
 }
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
 	if c.parent != nil {
-		c.resources = &turnResources{turnMeter: c.parent.resources.turnMeter}
-		return parent, func() {}, c.budgetError()
+		return parent, func() {}, c.budgetRequest()
 	}
 	return c.startRequestBudget(parent, false)
 }
@@ -178,12 +181,32 @@ func (c *Config) budgetError() error {
 	if r == nil || r.parent.Err() != nil {
 		return nil
 	}
+	now := time.Now()
 	if r.tracker != nil {
-		if err := r.tracker.CheckDuration(time.Now()); err != nil {
+		if err := r.tracker.CheckDuration(now); err != nil {
 			r.failure = err
 		}
 	}
-	return r.failure
+	if r.failure != nil || r.child == nil || r.childCtx.Err() == context.Canceled {
+		return r.failure
+	}
+	if r.childFailure == nil {
+		r.childFailure = r.child.CheckUsage(now)
+	}
+	return r.childFailure
+}
+
+func (r *turnResources) checkChildDispatch(toolCalls int64) error {
+	if r.child == nil {
+		return nil
+	}
+	if err := r.childCtx.Err(); err != nil {
+		return err
+	}
+	if r.childFailure == nil {
+		r.childFailure = r.child.CheckDispatch(time.Now(), toolCalls)
+	}
+	return r.childFailure
 }
 
 func (c *Config) budgetRequest() error {
@@ -195,6 +218,7 @@ func (c *Config) budgetRequest() error {
 			r.failure = err
 			return err
 		}
+		return r.checkChildDispatch(0)
 	}
 	return nil
 }
@@ -254,36 +278,55 @@ func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensCo
 // so a turn deadline expiring during cleanup cannot overwrite an already
 // chosen terminal outcome like a dialog timeout.
 func (c *Config) lockTerminalOutcome() {
-	if c.resources != nil && !c.resources.settled && c.budgetError() == nil {
-		c.resources.settled = true
+	r := c.resources
+	if r == nil || r.settled {
+		return
 	}
+	if r.child != nil {
+		c.parent.activeSubtask.finish()
+		if r.childCtx.Err() != nil {
+			return
+		}
+	}
+	r.settled = c.budgetError() == nil
 }
 
 func (c *Config) budgetTerminal(e Event) Event {
-	if c.resources != nil && c.resources.settled {
+	r := c.resources
+	if r == nil || r.settled {
 		return e
 	}
-	err := c.budgetError()
-	if c.resources != nil {
-		// Settlement precedes persistence and the synchronous event callback.
-		// Time spent publishing this outcome cannot change the settled result.
-		c.resources.settled = true
+	// Freeze cancellation and select the outcome before persistence and the
+	// synchronous event callback. A metered deadline or charge can still
+	// explain why the child's context stopped.
+	if r.child != nil {
+		c.parent.activeSubtask.finish()
+		if err := r.childCtx.Err(); err != nil && e.TerminalReason != TerminalAbort {
+			r.emittedErr, r.text = err, e.Text
+			c.LastTerminalReason = TerminalAbort
+			e.Kind, e.Err, e.TerminalReason, e.TaskOutcome = EventError, err, TerminalAbort, OutcomeAborted
+		}
 	}
+	err := c.budgetError()
+	r.settled = true
 	if err == nil {
 		return e
 	}
 	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
 		return e
 	}
-	r := c.resources
 	reason := TerminalError
 	var exceeded *turnbudget.Exceeded
 	var unavailable *turnbudget.Unavailable
+	var childStop *turnbudget.ChildStop
 	if errors.As(err, &exceeded) {
 		reason = TerminalBudgetExceeded
 	}
 	if errors.As(err, &unavailable) {
 		reason = TerminalBudgetUnavailable
+	}
+	if errors.As(err, &childStop) {
+		reason = TerminalReason(childStop.Reason)
 	}
 	if !r.recorded {
 		r.recorded = true
@@ -311,7 +354,7 @@ func (c *Config) budgetTerminal(e Event) Event {
 	if strings.TrimSpace(e.Text) != "" {
 		text += "\n\nLast response:\n" + e.Text
 	}
-	r.emitted, r.text = true, text
+	r.emittedErr, r.text = err, text
 	c.LastTerminalReason = reason
 	e.Kind, e.Err, e.Text, e.TerminalReason, e.TaskOutcome = EventError, err, text, reason, OutcomeIncomplete
 	return e
@@ -324,12 +367,18 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 	}
 	defer func() { c.resources = nil }()
 	if !r.settled {
-		if err := c.budgetError(); err != nil {
+		err := c.budgetError()
+		if err == nil && r.child != nil {
+			// Cancellation can race a pre-dispatch refusal on a return path
+			// that has yet to publish a terminal event.
+			err = *runErr
+		}
+		if err != nil {
 			c.emit(Event{Kind: EventError, Err: err, Text: *text, TerminalReason: TerminalError})
 		}
 	}
-	if r.emitted {
-		*text, *runErr = r.text, r.failure
+	if r.emittedErr != nil {
+		*text, *runErr = r.text, r.emittedErr
 	}
 	if r.tracker != nil {
 		s := r.tracker.State()
@@ -339,7 +388,11 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 
 func (c *Config) reserveBudgetTools(calls []llm.ToolCall) error {
 	if r := c.resources; r != nil && r.tracker != nil {
-		if err := r.tracker.ReserveTools(int64(len(calls))); err != nil {
+		n := int64(len(calls))
+		if err := r.checkChildDispatch(n); err != nil {
+			return err
+		}
+		if err := r.tracker.ReserveTools(n); err != nil {
 			r.failure = err
 			return err
 		}
