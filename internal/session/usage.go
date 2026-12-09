@@ -994,6 +994,12 @@ func (t UsageTotals) TokenCountsComplete() bool {
 	return !t.LegacyHistory && !t.RecoveryGap && !t.LowerBound && t.UnreportedAttempts == 0 && t.PartialAttempts == 0 && t.InvalidAttempts == 0
 }
 
+// CostComplete reports whether the journal accounts for the cost of every
+// attempt in the session. Accepting a lower bound only affects enforcement.
+func (t UsageTotals) CostComplete() bool {
+	return !t.LegacyHistory && !t.RecoveryGap && !t.LowerBound && t.UnpricedAttempts() == 0
+}
+
 // noteCoverage keeps the trailing runs used to seed the next turn's bound.
 // A rejection, a transient failure, and a retryable rate-limit or gateway
 // refusal are skipped, so none of them extends or resets a run of incomplete
