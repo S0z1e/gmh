@@ -53,13 +53,13 @@ func scanRecords(f io.Reader, visit func([]byte, llm.Message)) (end int64, newli
 	return end, newline, false, sc.Err()
 }
 
-func recoverTail(f *os.File) error {
+func recoverTail(f *os.File, visit func([]byte, llm.Message)) error {
 	unlock, err := lockTranscript(f)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	end, newline, torn, err := scanRecords(f, nil)
+	end, newline, torn, err := scanRecords(f, visit)
 	if err != nil {
 		return err
 	}

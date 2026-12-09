@@ -307,11 +307,26 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 			return nil, err
 		}
 	}
-	if err := recoverTail(f); err != nil {
+	var pending pendingSubtask
+	if err := recoverTail(f, pending.observe); err != nil {
 		f.Close()
 		return nil, err
 	}
-	return &Store{ID: id, Path: path, file: f, writer: writer, stopHeartbeat: startWriterHeartbeat(writer)}, nil
+	s := &Store{ID: id, Path: path, file: f, writer: writer}
+	if pending.start.Role != "" {
+		// We hold the writer lease. The original parent can no longer publish
+		// this result, even if its child transcript contains a draft answer.
+		data, err := json.Marshal(unsettledSubtask(pending.start, true))
+		if err == nil {
+			err = s.writeRecord(data)
+		}
+		if err != nil {
+			f.Close()
+			return nil, fmt.Errorf("recover interrupted subtask: %w", err)
+		}
+	}
+	s.stopHeartbeat = startWriterHeartbeat(writer)
+	return s, nil
 }
 
 func (s *Store) Append(m llm.Message) error {
@@ -835,7 +850,7 @@ func RepairToolBatches(msgs []llm.Message) []llm.Message {
 				break
 			}
 			i++
-			if next.Role == "tool" {
+			if next.Role == "tool" || next.Role == subtaskStartRole {
 				results[next.ToolCallID] = next
 			} else {
 				deferred = append(deferred, next)
@@ -843,6 +858,9 @@ func RepairToolBatches(msgs []llm.Message) []llm.Message {
 		}
 		for _, call := range m.ToolCalls {
 			result, ok := results[call.ID]
+			if result.Role == subtaskStartRole {
+				result = unsettledSubtask(result, i < len(msgs))
+			}
 			if !ok {
 				result = llm.Message{Role: "tool", ToolCallID: call.ID, ToolError: true, Kind: "interrupted", Content: "Error: execution was interrupted before this result was recorded. The outcome is unknown; inspect the current state before retrying any action."}
 			}

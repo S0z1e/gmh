@@ -14,21 +14,31 @@ import (
 	"minimalharness/internal/turnbudget"
 )
 
+// A foreground child uses the same meter, including its first refusal and
+// cumulative session baseline. Each loop settles its own terminal outcome.
+type turnMeter struct {
+	attempts       int64
+	api            string
+	rates          llm.Rates
+	tracker        *turnbudget.Tracker
+	parent         context.Context
+	failure        error
+	countPriceGaps bool
+}
+
 type turnResources struct {
-	attempts          int64
-	api               string
-	rates             llm.Rates
-	tracker           *turnbudget.Tracker
-	parent            context.Context
-	failure           error
+	*turnMeter
 	recorded, emitted bool
 	warned            bool
 	settled           bool
-	countPriceGaps    bool
 	text              string
 }
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
+	if c.parent != nil {
+		c.resources = &turnResources{turnMeter: c.parent.resources.turnMeter}
+		return parent, func() {}, c.budgetError()
+	}
 	return c.startRequestBudget(parent, false)
 }
 
@@ -38,7 +48,7 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 	if c.Client != nil {
 		api = c.Client.Mode()
 	}
-	c.resources = &turnResources{parent: parent, rates: c.UsageRates, api: api}
+	c.resources = &turnResources{turnMeter: &turnMeter{parent: parent, rates: c.UsageRates, api: api}}
 	ratesReady := c.UsageRates.BudgetReady() && (api != "anthropic" || c.UsageRates.CacheWriteConfigured)
 	policy := c.TurnBudget
 	if manualCompaction {

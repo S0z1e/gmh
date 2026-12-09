@@ -471,6 +471,12 @@ func (s *Server) handleLine(line string) {
 		s.handleQuestionResponse(req)
 	case "abort":
 		s.handleAbort(req)
+	case "cancel_subtask":
+		if req.InvocationID == "" {
+			s.respond(req, nil, fmt.Errorf("cancel_subtask requires invocation_id"))
+			return
+		}
+		s.respond(req, map[string]any{"cancelled": s.app.Cfg.CancelSubtask(req.InvocationID)}, nil)
 	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
 	case "list_connections":
@@ -2467,6 +2473,8 @@ func (s *Server) onEvent(ev agent.Event) {
 		s.writeEvent(Event{Type: "llm_request", Request: ev.Request, Operation: ev.Operation, Attempt: ev.Attempt})
 	case agent.EventToolStart:
 		s.writeEvent(Event{Type: "tool_start", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Args: parseToolArgs(ev.ToolArgs)})
+	case agent.EventSubtaskStarted:
+		s.writeEvent(Event{Type: "subtask_started", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, OutputFile: ev.ToolOutputFile})
 	case agent.EventToolEnd:
 		out, trunc := capOutput(ev.ToolOutput, maxToolOutputChars)
 		e := Event{Type: "tool_end", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Output: out, Truncated: trunc || ev.ToolTruncated, CountLowerBound: ev.ToolCountLowerBound, Status: string(ev.ToolStatus), ExitCode: ev.ToolExitCode, OutputFile: ev.ToolOutputFile}

@@ -96,6 +96,8 @@ type Request struct {
 	ResumeSession string `json:"resume_session,omitempty"`
 	// JobID identifies a background job for stop_job.
 	JobID string `json:"job_id,omitempty"`
+	// InvocationID selects the delegate call for cancel_subtask.
+	InvocationID string `json:"invocation_id,omitempty"`
 }
 
 // Response is the reply to one request, correlated by ID. Type is "response"

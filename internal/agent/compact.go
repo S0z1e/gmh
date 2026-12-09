@@ -440,7 +440,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		for _, completed := range view[i].Observation.JobCompletions() {
 			stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
 		}
-		if view[i].Role != "tool" || view[i].ToolError || stoppedFailure || callNames[view[i].ToolCallID] == "ask_user" || len(view[i].Content) <= len(prunedToolResultPlaceholder) {
+		if view[i].Role != "tool" || view[i].ToolError || view[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[view[i].ToolCallID] == "ask_user" || len(view[i].Content) <= len(prunedToolResultPlaceholder) {
 			continue
 		}
 		view[i].Content = prunedToolResultPlaceholder
