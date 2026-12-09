@@ -334,3 +334,68 @@ func TestDelegateRefusesWritesAndOutsideWorkspaceReads(t *testing.T) {
 		t.Fatalf("child's rejected write changed the workspace: %v", err)
 	}
 }
+
+func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantNote string
+		headless, deny bool
+	}{
+		{"print mode", "unavailable in print mode", true, false},
+		{"deny instead of prompt", "policy denied", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := subtaskConfig(t, nil)
+			// Host Git metadata requires approval even in sandboxed auto mode.
+			c.Exec.Sandbox, c.Headless, c.DenyInsteadOfPrompt = true, tc.headless, tc.deny
+			c.Ask = func(ApprovalRequest) (bool, error) {
+				t.Fatal("policy-disabled approval prompted the user")
+				return false, nil
+			}
+			const observation = "parent follow-up content"
+			if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte(observation), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, bodies, err := runVerification(t, c,
+				verificationTool(tools.DelegateTool, map[string]string{"task": "inspect Git status", "context": ""}),
+				verificationTool(tools.GitStatusTool, map[string]string{}),
+				verificationTool("read", map[string]string{"path": "fixture"}), textSSE("parent done"))
+			if err != nil || c.LastTerminalReason != TerminalEndTurn || len(bodies) != 4 ||
+				!strings.Contains(bodies[2], "approval_unavailable") || !strings.Contains(bodies[3], observation) {
+				t.Fatalf("parent follow-up: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
+			}
+			history, err := c.Session.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := subtaskReceipt(t, history)
+			if r.Status != "cancelled" || r.Reason != "approval_unavailable" {
+				t.Fatalf("child receipt = %+v", r)
+			}
+			child := &session.Store{Path: r.Transcript}
+			data, err := os.ReadFile(child.AuditPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision := decodeSingleAuditEntry(t, data)
+			if decision.Tool != tools.GitStatusTool || decision.OutcomeSource != tools.AuditSourcePolicy ||
+				decision.Disposition != tools.AuditDispositionDenied || !strings.Contains(decision.Reason, tc.wantNote) {
+				t.Fatalf("child approval = %+v", decision)
+			}
+		})
+	}
+}
+
+func TestDelegateTranscriptCreationFailureStopsParent(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	family := filepath.Join(session.Dir(), c.Session.OutputID())
+	if err := os.MkdirAll(family, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(family, "subtasks"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, bodies, err := runVerification(t, c, verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}))
+	if err == nil || !strings.Contains(err.Error(), "create subtask transcript") || c.LastTerminalReason != TerminalError || len(bodies) != 1 {
+		t.Fatalf("transcript failure: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
+	}
+}
