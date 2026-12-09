@@ -171,20 +171,26 @@ func TestRPCDisconnectDuringChildApproval(t *testing.T) {
 	for _, tc := range []struct {
 		name, detachCancel, childReason, parentReason string
 		parentReads                                   int
+		gatedFollowUp                                 bool
 	}{
-		{"detach", "0", "approval_detached", "end_turn", 1},
-		{"cancel on detach", "1", "approval_detached", "abort", 0},
-		{"stdin shutdown", "0", "abort", "abort", 0},
+		{"detach", "0", "approval_detached", "end_turn", 1, false},
+		{"parent needs approval", "0", "approval_detached", "abort", 1, true},
+		{"cancel on detach", "1", "approval_detached", "abort", 0, false},
+		{"stdin shutdown", "0", "abort", "abort", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const timeout = 10 * time.Second
 			t.Setenv("HARNESS_RPC_DETACH_CANCEL", tc.detachCancel)
 			t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "0")
+			read := fakeStep{kind: "tool", tool: "read", args: map[string]any{"path": "t.txt"}}
+			follow := fakeStep{kind: "text", text: "Done"}
+			if tc.gatedFollowUp {
+				follow = fakeStep{kind: "tool", tool: "write", args: map[string]any{"path": "unapproved", "content": "blocked"}, additionalTools: []fakeStep{read}}
+			}
 			a, runner, root := setupTestApp(t, "suggest", []fakeStep{
-				{kind: "tool", tool: "delegate", args: map[string]any{"task": "inspect Git status", "context": ""}},
+				{kind: "tool", tool: "delegate", args: map[string]any{"task": "inspect Git status", "context": ""}, additionalTools: []fakeStep{read}},
 				{kind: "tool", tool: "git_status", args: map[string]any{}},
-				{kind: "tool", tool: "read", args: map[string]any{"path": "t.txt"}},
-				{kind: "text", text: "Done"},
+				follow,
 			})
 			// git_status runs git in the workspace. Detect even a dispatch
 			// whose output never made it to the transcript.
@@ -226,7 +232,17 @@ func TestRPCDisconnectDuringChildApproval(t *testing.T) {
 			}
 			invocation, ref := start["invocation_id"].(string), start["output_file"].(string)
 			var reports, reads int
+			var writeID string
+			var skipped []llm.Message
 			for _, m := range readSubtaskRecords[llm.Message](t, a.Store.Path) {
+				for _, inv := range m.ToolInvocations {
+					if inv.ToolName == "write" {
+						writeID = inv.ID
+					}
+				}
+				if m.Role == "tool" && m.Kind == "not_executed" {
+					skipped = append(skipped, m)
+				}
 				if m.Kind == session.SubtaskResultKind {
 					reports++
 					var r session.SubtaskResult
@@ -244,6 +260,22 @@ func TestRPCDisconnectDuringChildApproval(t *testing.T) {
 			}
 			if reports != 1 || reads != tc.parentReads {
 				t.Fatalf("child reports = %d, parent reads = %d", reports, reads)
+			}
+			if tc.gatedFollowUp {
+				if writeID == "" || len(skipped) == 0 || skipped[0].InvocationID != writeID || skipped[0].ToolCallID != "call_mock1" || !skipped[0].ToolError {
+					t.Fatalf("missing blocked write receipt for %q: %+v", writeID, skipped)
+				}
+				skipped = skipped[1:]
+				if _, err := os.Stat(filepath.Join(root, "unapproved")); !os.IsNotExist(err) {
+					t.Fatalf("parent write ran without approval: %v", err)
+				}
+			}
+			if tc.parentReason == "abort" {
+				if len(skipped) != 1 || skipped[0].InvocationID != "" || skipped[0].ToolCallID != "call_mock2" || !skipped[0].ToolError {
+					t.Fatalf("unstarted sibling receipt = %+v", skipped)
+				}
+			} else if len(skipped) != 0 {
+				t.Fatalf("unexpected skipped calls: %+v", skipped)
 			}
 			audit := checkChildApprovalReceipt(t, ref, invocation, req)
 			if !shutdown && audit.OutcomeSource != tools.AuditSourceDetached {

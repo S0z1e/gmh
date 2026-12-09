@@ -1365,9 +1365,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				return lastText, total, c.persistErr
 			}
 			if err := ctx.Err(); err != nil {
-				if c.budgetError() != nil {
-					c.rejectBudgetTools(assistant.ToolCalls[i:], err)
-				}
+				c.rejectBudgetTools(assistant.ToolCalls[i:], err)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1725,9 +1723,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
 				}
 				if err != nil && !timedOut {
-					if c.parent != nil || approver == tools.AuditSourceReviewer || c.budgetError() != nil {
-						c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
-					}
+					c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
 					if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
 						c.LastTerminalReason = TerminalAbort
 					} else {
