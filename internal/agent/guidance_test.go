@@ -598,7 +598,7 @@ func TestCompactionCanPruneAfterRetiringEarlierGuidance(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	g := newGuidanceTurn(cfg.Exec)
+	g := cfg.newGuidanceTurn()
 	visible := g.refreshRoot(ctx, cfg, WithoutHistoricalGuidance(history))
 	if !cfg.needsCompact(visible) {
 		t.Fatal("fixture does not reach the compaction budget")
@@ -641,7 +641,7 @@ func TestGuidanceCheckpointRechecksToolsChangedBySummary(t *testing.T) {
 	commits := 0
 	cfg.OnCompact = func([]llm.Message, llm.Usage, string) { commits++ }
 	ctx := context.Background()
-	g := newGuidanceTurn(cfg.Exec)
+	g := cfg.newGuidanceTurn()
 	_, _, err = cfg.compactInLoop(ctx, []llm.Message{task}, &checkpointPreparation{guidance: g})
 	if err == nil || !strings.Contains(err.Error(), "context input budget") {
 		t.Errorf("expected expanded schemas to exceed the current prompt budget, got %v", err)

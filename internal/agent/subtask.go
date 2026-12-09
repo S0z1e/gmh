@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"minimalharness/internal/llm"
@@ -54,6 +55,18 @@ func (c *Config) CancelSubtask(invocationID string) bool {
 	return true
 }
 
+func investigationPrompt(defs []llm.ToolDef) string {
+	const scope = "Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent."
+	if len(defs) == 0 {
+		return scope + "\nNo tools are available. Answer from the supplied context."
+	}
+	names := make([]string, len(defs))
+	for i, def := range defs {
+		names[i] = def.Function.Name
+	}
+	return scope + "\nThe available tools are " + strings.Join(names, ", ") + "."
+}
+
 func (c *Config) investigation(store *session.Store) *Config {
 	var defs []llm.ToolDef
 	for _, def := range c.Tools {
@@ -74,7 +87,7 @@ func (c *Config) investigation(store *session.Store) *Config {
 	}
 	return &Config{
 		parent: c, Client: c.Client, Exec: exec, Tools: defs, Session: store,
-		System:   c.System + "\nInvestigate the delegated task using the available read-only tools. Return a concise finding to the parent.",
+		System:   investigationPrompt(defs),
 		MaxSteps: steps, ContextLimit: c.ContextLimit, MaxLLMAttempts: c.MaxLLMAttempts,
 		UsageRates: c.UsageRates, TraceRequests: c.TraceRequests,
 		Headless: c.Headless, DenyInsteadOfPrompt: c.DenyInsteadOfPrompt, Ask: c.Ask,
