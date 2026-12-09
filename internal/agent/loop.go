@@ -34,6 +34,7 @@ type Config struct {
 	worker         *investigationPeer
 	activeSubtasks activeSubtasks
 	background     *backgroundSubtasks
+	providerRelays providerRelaySlots
 	eventMu        sync.Mutex
 	Client         *llm.Client
 	Exec           *tools.Executor

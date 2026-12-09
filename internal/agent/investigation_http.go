@@ -7,9 +7,52 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/turnbudget"
 )
+
+// The parent loop owns these channels across turns and session switches.
+// Calls that outlive a cancelled worker retain their slot until they return.
+type providerRelaySlots struct{ foreground, background chan struct{} }
+
+func (s *providerRelaySlots) slots(background bool) chan struct{} {
+	if s.foreground == nil {
+		s.foreground = make(chan struct{}, 1)
+		s.background = make(chan struct{}, maxBackgroundSubtasks)
+	}
+	if background {
+		return s.background
+	}
+	return s.foreground
+}
+
+// Reserve before creating a pending usage marker. A previous stream gets
+// the cooperative stop interval to finish closing its response body.
+func (h *investigationHost) reservePost(ctx context.Context) error {
+	if h.posts == nil {
+		return nil
+	}
+	timer := time.NewTimer(investigationStopGrace)
+	defer timer.Stop()
+	select {
+	case h.posts <- struct{}{}:
+		h.postReserved = true
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return &turnbudget.ChildStop{Reason: "child_transport_limit", Detail: "configured provider transport calls are still running"}
+	}
+}
+
+func (h *investigationHost) releaseUnusedPost() {
+	if h.postReserved {
+		<-h.posts
+		h.postReserved = false
+	}
+}
 
 // The private worker pipe carries one provider POST per admitted attempt.
 // The supervisor chooses the destination from its configured model client.
@@ -27,9 +70,10 @@ type providerFrame struct {
 	Header     http.Header `json:",omitempty"`
 	Data       []byte      `json:",omitempty"`
 	Error      string      `json:",omitempty"`
+	Retryable  bool        `json:",omitempty"`
 }
 
-func relayProviderPost(ctx context.Context, client *llm.Client, id string, post *providerPost) <-chan *providerFrame {
+func relayProviderPost(ctx context.Context, client *llm.Client, id string, post *providerPost, slots chan struct{}) <-chan *providerFrame {
 	out := make(chan *providerFrame)
 	send := func(frame *providerFrame) bool {
 		frame.ID = id
@@ -41,6 +85,10 @@ func relayProviderPost(ctx context.Context, client *llm.Client, id string, post 
 		}
 	}
 	go func() {
+		defer func() { <-slots }()
+		if ctx.Err() != nil {
+			return
+		}
 		resp, err := client.PostProvider(ctx, post.Header, post.Body)
 		if err == nil {
 			closeBody := sync.OnceFunc(func() { _ = resp.Body.Close() })
@@ -67,6 +115,7 @@ func relayProviderPost(ctx context.Context, client *llm.Client, id string, post 
 			end.Error = context.Canceled.Error()
 		case err != nil && err != io.EOF:
 			end.Error = err.Error()
+			end.Retryable = llm.IsRetryable(err)
 		}
 		send(end)
 	}()
@@ -139,6 +188,9 @@ func (x *providerExchange) next() (*providerFrame, error) {
 		case io.ErrUnexpectedEOF.Error():
 			return nil, io.ErrUnexpectedEOF
 		default:
+			if f.Retryable {
+				return nil, llm.RetryableTransportError(f.Error)
+			}
 			return nil, errors.New(f.Error)
 		}
 	}

@@ -29,6 +29,12 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("LLM API %s: %s", e.Status, e.Body)
 }
 
+// RetryableTransportError retains a supervisor transport's retry decision
+// when its concrete network error cannot cross the investigation pipe.
+type RetryableTransportError string
+
+func (e RetryableTransportError) Error() string { return string(e) }
+
 // parseRetryAfter reads a Retry-After header as either delta-seconds or an
 // RFC 7231 HTTP-date. Past dates and unparsable values return zero duration.
 func parseRetryAfter(h string) time.Duration {
@@ -65,6 +71,10 @@ func IsRetryable(err error) bool {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
+	}
+	var transport RetryableTransportError
+	if errors.As(err, &transport) {
+		return true
 	}
 	// An idle stream is a cut-off, not a cancellation: the model
 	// stopped sending data, and replaying the call may succeed (a

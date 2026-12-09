@@ -20,10 +20,12 @@ import (
 const investigationStopGrace = 250 * time.Millisecond
 
 type investigationHost struct {
-	parent     *Config
-	accounting Config
-	spent      llm.Usage
-	pending    string // durable dispatch permission, awaiting usage or proof of non-dispatch
+	parent       *Config
+	accounting   Config
+	spent        llm.Usage
+	pending      string // durable dispatch permission, awaiting usage or proof of non-dispatch
+	posts        chan struct{}
+	postReserved bool // ownership transfers to the relay goroutine on dispatch
 }
 
 func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
@@ -118,6 +120,7 @@ type investigationInput struct {
 }
 
 func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer *json.Encoder) investigationResult {
+	defer h.releaseUnusedPost()
 	done := make(chan struct{})
 	defer close(done)
 	input := make(chan investigationInput)
@@ -143,7 +146,6 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 	// separate reply channel so cancellation never waits on a transport call.
 	var frames <-chan *providerFrame
 	var cancelPost context.CancelFunc
-	var relayedAttempt string
 	defer func() {
 		if cancelPost != nil {
 			cancelPost()
@@ -173,14 +175,14 @@ func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer 
 			}
 			switch req.Kind {
 			case "provider_post":
-				if req.ID == "" || req.ID != h.pending || req.ID == relayedAttempt || req.Post == nil || h.parent.Client.HTTP == nil {
+				if req.ID == "" || req.ID != h.pending || req.Post == nil || !h.postReserved {
 					reply.Provider = &providerFrame{ID: req.ID, Error: "provider dispatch was not admitted"}
 					break
 				}
-				relayedAttempt = req.ID
+				h.postReserved = false
 				postCtx, cancel := context.WithCancel(ctx)
 				cancelPost = cancel
-				frames = relayProviderPost(postCtx, h.parent.Client, req.ID, req.Post)
+				frames = relayProviderPost(postCtx, h.parent.Client, req.ID, req.Post, h.posts)
 				continue
 			case "finished":
 				if req.Result == nil || h.pending != "" {
@@ -260,7 +262,10 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		if h.pending != "" || req.ID == "" {
 			return r, errors.New("invalid investigation dispatch")
 		}
-		if err = ctx.Err(); err == nil {
+		if err = h.reservePost(ctx); err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
 			err = c.budgetRequestWithChildSlots(req.Count)
 		}
 		if err == nil {
@@ -270,8 +275,12 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 				h.pending = req.ID
 			}
 		}
+		if err != nil {
+			h.releaseUnusedPost()
+		}
 	case "undispatched":
 		if req.ID != "" && req.ID == h.pending {
+			h.releaseUnusedPost()
 			c.abortAttempt(req.ID)
 			h.pending = ""
 		}
@@ -279,6 +288,7 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		if req.Trace == nil || h.pending == "" || req.Trace.ID != h.pending {
 			return r, errors.New("usage does not match investigation dispatch")
 		}
+		h.releaseUnusedPost()
 		trace := *req.Trace
 		c.recordAttempt(req.Operation, req.Attempt, trace)
 		if trace.Usage != nil && trace.Usage.Valid() {
@@ -289,12 +299,12 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		return r, fmt.Errorf("unknown investigation request %q", req.Kind)
 	}
 	if failure := c.budgetError(); failure != nil {
-		errors.As(failure, &r.ChildStop)
-		errors.As(failure, &r.Exceeded)
-		errors.As(failure, &r.Unavailable)
 		err = failure
 	}
 	if err != nil {
+		errors.As(err, &r.ChildStop)
+		errors.As(err, &r.Exceeded)
+		errors.As(err, &r.Unavailable)
 		r.Error = err.Error()
 	}
 	if c.persistErr != nil {

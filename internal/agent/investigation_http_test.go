@@ -2,16 +2,22 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/session"
 )
 
 func TestDelegateUsesConfiguredProviderTransport(t *testing.T) {
@@ -120,5 +126,114 @@ func TestCancelChildWhileConfiguredTransportIsStuck(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("parent waited for an unresponsive provider transport")
+	}
+}
+
+func TestBackgroundTransportCallsStayBoundedAcrossTurns(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var childCalls, wireCalls atomic.Int32
+	c.Client = fakeBudgetClient(func(r *http.Request) (*http.Response, error) {
+		wireCalls.Add(1)
+		var req subtaskRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			return nil, err
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == "user" && last.Content == "launch" {
+			call := budgetCall("bg", "delegate", `{"task":"hold transport","context":"","background":true}`)
+			return budgetResponse(budgetSSE("", []llm.ToolCall{call}, newInt(1), true)), nil
+		}
+		if last.Role == "user" && last.Content == "hold transport" {
+			if childCalls.Add(1) <= maxBackgroundSubtasks {
+				live := c.Subtasks()
+				if len(live) != 1 || !c.CancelSubtask(live[0].InvocationID) {
+					return nil, fmt.Errorf("could not cancel the background investigation: %v", live)
+				}
+				<-release // the callback deliberately outlives its worker
+				return nil, context.Canceled
+			}
+			return budgetResponse(textSSE("finding")), nil
+		}
+		return budgetResponse(textSSE("parent ready")), nil
+	})
+	var report session.SubtaskResult
+	c.OnEvent = func(e Event) {
+		if e.Kind == EventSubtaskDone {
+			if err := json.Unmarshal([]byte(e.ToolOutput), &report); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for i := range maxBackgroundSubtasks + 2 {
+		if i == maxBackgroundSubtasks+1 {
+			unblock()
+		}
+		report = session.SubtaskResult{}
+		before, err := c.Session.UsageTotals()
+		if err != nil {
+			t.Fatal(err)
+		}
+		requests := wireCalls.Load()
+		answer, _, err := c.Run(ctx, []llm.Message{{Role: "user", Content: "launch"}})
+		if err != nil || answer != "parent ready" || len(c.Subtasks()) != 0 {
+			t.Fatalf("turn %d: answer=%q live=%v err=%v", i, answer, c.Subtasks(), err)
+		}
+		switch {
+		case i < maxBackgroundSubtasks:
+			if report.Status != "cancelled" {
+				t.Fatalf("turn %d: %+v", i, report)
+			}
+		case i == maxBackgroundSubtasks:
+			if report.Reason != "child_transport_limit" || childCalls.Load() != maxBackgroundSubtasks {
+				t.Fatalf("transport capacity exceeded: child calls=%d report=%+v", childCalls.Load(), report)
+			}
+			after, err := c.Session.UsageTotals()
+			if err != nil || after.Attempts-before.Attempts != int(wireCalls.Load()-requests) {
+				t.Fatalf("refused dispatch changed accounting: before=%+v after=%+v err=%v", before, after, err)
+			}
+		default:
+			if report.Status != "completed" || report.Result != "finding" || childCalls.Load() != maxBackgroundSubtasks+1 {
+				t.Fatalf("returned transport capacity was not reused: %+v", report)
+			}
+		}
+	}
+}
+
+func TestChildRetriesRelayedTCPResetAfterPartialUsage(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	c.MaxLLMAttempts = 3
+	var calls atomic.Int32
+	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
+		switch calls.Add(1) {
+		case 1:
+			return budgetResponse(delegateSSE()), nil
+		case 2:
+			partial := budgetSSE("draft", nil, newInt(5), false)
+			reset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+			body := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(reset))
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(body)}, nil
+		case 3:
+			return budgetResponse(textSSE("finding after retry")), nil
+		default:
+			return budgetResponse(textSSE("parent done")), nil
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	answer, usage, err := c.Run(ctx, []llm.Message{{Role: "user", Content: "work"}})
+	if err != nil || answer != "parent done" || calls.Load() != 4 {
+		t.Fatalf("requests=%d answer=%q err=%v", calls.Load(), answer, err)
+	}
+	if report := savedSubtask(t, c); report.Status != "completed" || report.Result != "finding after retry" {
+		t.Fatalf("wrong child receipt: %+v", report)
+	}
+	totals, err := c.Session.UsageTotals()
+	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 66 || usage.TotalTokens != 66 {
+		t.Fatalf("usage=%+v totals=%+v err=%v", usage, totals, err)
 	}
 }

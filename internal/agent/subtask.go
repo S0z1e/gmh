@@ -89,6 +89,7 @@ type delegation struct {
 	spec    *investigationSpec
 	specErr error
 	budget  *turnResources
+	posts   chan struct{}
 	inv     llm.ToolInvocation
 	ctx     context.Context
 }
@@ -144,6 +145,9 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 
 func (d *delegation) start(background bool) {
 	inv := d.inv
+	if d.spec != nil && d.spec.HTTPTimeout != nil {
+		d.posts = d.parent.providerRelays.slots(background)
+	}
 	meter := d.parent.resources.turnMeter
 	deadline, _ := d.ctx.Deadline()
 	meter.mu.Lock()
@@ -164,7 +168,7 @@ func (d *delegation) run() subtaskCompletion {
 		budget.wakeLocked()
 		budget.mu.Unlock()
 	}()
-	host := investigationHost{parent: d.parent, accounting: Config{Session: d.parent.Session, UsageRates: d.parent.UsageRates, resources: budget}}
+	host := investigationHost{parent: d.parent, posts: d.posts, accounting: Config{Session: d.parent.Session, UsageRates: d.parent.UsageRates, resources: budget}}
 	var result investigationResult
 	if d.specErr != nil {
 		result = failedInvestigation("error", d.specErr)
