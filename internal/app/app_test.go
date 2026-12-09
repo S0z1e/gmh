@@ -660,7 +660,7 @@ func TestSwitchModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Store.Close()
-	if a.Model.ID != "a1" || a.Cfg.Client.API != "chat" || a.ContextLimit != 1000 {
+	if a.Model.ID != "a1" || a.Cfg.Client.Provider != "prov-a" || a.Cfg.Client.API != "chat" || a.ContextLimit != 1000 {
 		t.Fatalf("initial model = %s/%s limit %d", a.Model.ID, a.Cfg.Client.API, a.ContextLimit)
 	}
 	// Same provider, different api: the client is rebuilt, the
@@ -686,7 +686,7 @@ func TestSwitchModel(t *testing.T) {
 	if prov != "prov-b" || model != "b1" || api != "responses" {
 		t.Fatalf("switch = %s/%s/%s", prov, model, api)
 	}
-	if a.Cfg.Client.BaseURL != "http://127.0.0.1:12/v1" || a.Cfg.Client.APIKey != "key-b" {
+	if a.Cfg.Client.Provider != "prov-b" || a.Cfg.Client.BaseURL != "http://127.0.0.1:12/v1" || a.Cfg.Client.APIKey != "key-b" {
 		t.Fatalf("client = %+v", a.Cfg.Client)
 	}
 	if a.ContextLimit != 3000 || a.Cfg.Exec.ImageInput {
@@ -711,6 +711,13 @@ func TestSwitchModel(t *testing.T) {
 	if _, _, _, err := a.SwitchModel("prov-nokey", "n1"); err == nil || !strings.Contains(err.Error(), "KEY_MISSING") {
 		t.Fatalf("missing key err = %v", err)
 	}
+	t.Run("invalid rate override", func(t *testing.T) {
+		t.Setenv("OPENAI_PRICE_OUTPUT_PER_MTOK", "invalid")
+		client := a.Cfg.Client
+		if _, _, _, err := a.SwitchModel("prov-b", "b1"); err == nil || a.Cfg.Client != client {
+			t.Fatalf("switched client with invalid rates: %v", err)
+		}
+	})
 	if a.Model.ID != "a1" || a.Provider != "prov-a" {
 		t.Fatalf("failed switches moved the model to %s/%s", a.Provider, a.Model.ID)
 	}

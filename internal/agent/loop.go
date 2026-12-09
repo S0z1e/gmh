@@ -792,7 +792,7 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 		if err := c.budgetRequest(); err != nil {
 			return attempt - 1, spent, err
 		}
-		requestCtx := c.requestContext(ctx, operation, attempt, &spent)
+		requestCtx := c.requestContext(ctx, operation, attempt, &spent, c.ratesForAttempt())
 		outputSeen := false
 		doneSeen := false
 		wrappedText := func(s string) {
