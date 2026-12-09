@@ -73,7 +73,9 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	if strings.TrimSpace(intent.Task) == "" {
 		return false, "Automatic review denied this call because the user task is missing.", nil
 	}
-	if err := c.budgetRequest(); err != nil {
+	// The batch already reserved this tool's slot. The review still needs
+	// provider budget and can run even when it approves the last child slot.
+	if err := c.budgetRequestWithChildSlots(0); err != nil {
 		return false, "", err
 	}
 	input := struct {
@@ -110,7 +112,7 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	// Approval is a billed request between reserving a batch and dispatching
 	// its tool. It can use the exact remaining child token or cost allowance.
 	if c.worker != nil {
-		if err := c.budgetRequest(); err != nil {
+		if err := c.budgetRequestWithChildSlots(0); err != nil {
 			return false, "", err
 		}
 	}

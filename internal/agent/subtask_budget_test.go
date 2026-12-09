@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -148,7 +149,7 @@ func TestDelegateChargesRetryAndToolFreeFinalAttempt(t *testing.T) {
 func TestDelegateApprovalSpendsLastChildTokens(t *testing.T) {
 	// Delegation costs 15. The 15-token tool request and the 23-token
 	// approval response together use the child's exact 38-token share.
-	c := subtaskConfig(t, &turnbudget.Policy{MaxTokens: capInt(91)})
+	c := subtaskConfig(t, &turnbudget.Policy{MaxToolCalls: capInt(3), MaxTokens: capInt(91)})
 	c.SetApprovalMode(approvalmode.ApproveForMe)
 	_, bodies, err := runVerification(t, c, delegateSSE(),
 		toolCallSSE("status", tools.GitStatusTool, "{}"), textSSE("APPROVE"), textSSE("parent done"))
@@ -163,6 +164,39 @@ func TestDelegateApprovalSpendsLastChildTokens(t *testing.T) {
 	totals, err := c.Session.UsageTotals()
 	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 76 || c.LastTurnBudget.ReportedTokens != 76 {
 		t.Fatalf("approval accounting: %+v %v", totals, err)
+	}
+}
+
+func TestDelegateApprovesLastReservedToolSlot(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	c := budgetConfig(t, &turnbudget.Policy{MaxToolCalls: capInt(3)})
+	c.SetApprovalMode(approvalmode.ApproveForMe)
+	const branch = "child-status-fixture"
+	if out, err := exec.Command("git", "-C", c.Exec.Root, "init", "-b", branch).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, out)
+	}
+	openSubtaskTestSession(t, c)
+	// One slot for delegate, one for the child, one for the parent. The
+	// automatic review bills a provider request against the reserved call.
+	_, bodies, err := runVerification(t, c, delegateSSE(),
+		toolCallSSE("status", tools.GitStatusTool, "{}"), textSSE("APPROVE"),
+		toolCallSSE("parent-read", "read", `{"path":".git/HEAD"}`), textSSE("parent done"))
+	if err != nil || len(bodies) != 5 || c.LastTerminalReason != TerminalEndTurn ||
+		!strings.Contains(bodies[2], "arguments_json") || !strings.Contains(bodies[3], "child_tool_limit") ||
+		!strings.Contains(bodies[4], "refs/heads/"+branch) {
+		t.Fatalf("expected one approval and a parent follow-up: requests=%d reason=%s err=%v", len(bodies), c.LastTerminalReason, err)
+	}
+	r := savedSubtask(t, c)
+	transcript, err := os.ReadFile(r.Transcript)
+	if err != nil || r.Reason != "child_tool_limit" || !strings.Contains(string(transcript), branch) {
+		t.Fatalf("approved git_status result missing from child transcript: receipt=%+v err=%v", r, err)
+	}
+	totals, err := c.Session.UsageTotals()
+	if err != nil || totals.Attempts != 5 || totals.Usage.TotalTokens != 91 ||
+		c.LastTurnBudget.ReportedTokens != 91 || c.LastTurnBudget.ToolCalls != 3 {
+		t.Fatalf("last-slot approval accounting: ledger=%+v turn=%+v err=%v", totals, c.LastTurnBudget, err)
 	}
 }
 

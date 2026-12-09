@@ -251,7 +251,7 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			h.parent.publishEvent(*req.Event)
 		}
 	case "admit":
-		err = c.budgetRequest()
+		err = c.budgetRequestWithChildSlots(req.Count)
 	case "reserve":
 		if err = ctx.Err(); err == nil {
 			err = c.reserveToolCount(req.Count)
@@ -261,7 +261,7 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			return r, errors.New("invalid investigation dispatch")
 		}
 		if err = ctx.Err(); err == nil {
-			err = c.budgetRequest()
+			err = c.budgetRequestWithChildSlots(req.Count)
 		}
 		if err == nil {
 			err = c.beginAttempt(req.ID)

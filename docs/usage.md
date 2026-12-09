@@ -254,7 +254,9 @@
   insufficient headroom or an unpriced active dollar cap returns a reason
   before sending its first provider request.
 - Requests, retries, approval reviews and tool-free final attempts count once
-  toward the shared meter. Each tool batch must fit in full. An exact-cap
+  toward the shared meter. Each tool batch must fit in full. Automatic approval
+  can review the last reserved slot. If the review spends the last child token
+  or its remaining priced allowance, the tool stays unexecuted. An exact-cap
   final answer can succeed. When a child's local limit, deadline or incomplete
   usage stops it, the parent can use its remaining capacity. If some of that
   capacity is reserved for other investigations, the parent waits for them to

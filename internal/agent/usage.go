@@ -174,7 +174,11 @@ func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
 }
 
 func (c *Config) requestContext(ctx context.Context, operation string, attempt int, spent *llm.Usage) context.Context {
+	requiredSlots := int64(1)
 	if c.worker != nil {
+		if operation == "approval_review" {
+			requiredSlots = 0 // the tool batch already holds its slot
+		}
 		operation = "Subtask " + operation
 	}
 	requestCtx := llm.WithRequestObserver(ctx, func(trace llm.RequestTrace) {
@@ -201,7 +205,7 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 	})
 	requestCtx = llm.WithRequestStart(requestCtx, func(trace llm.RequestTrace) error {
 		if c.worker != nil {
-			return c.worker.meter(c, investigationRequest{Kind: "begin", ID: trace.ID})
+			return c.worker.meter(c, investigationRequest{Kind: "begin", ID: trace.ID, Count: requiredSlots})
 		}
 		return c.beginAttempt(trace.ID)
 	})

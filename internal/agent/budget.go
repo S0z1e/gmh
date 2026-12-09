@@ -241,7 +241,7 @@ func (m *turnMeter) wakeLocked() {
 
 // A parent waiting on a child's outstanding grant wakes on reconciliation or
 // release. Neither requires the parent to receive the child's result first.
-func (r *turnResources) admitLocked(n int64) error {
+func (r *turnResources) admitLocked(n, requiredChildSlots int64) error {
 	for {
 		if err := r.checkUsageLocked(); err != nil {
 			return err
@@ -256,7 +256,7 @@ func (r *turnResources) admitLocked(n int64) error {
 			if err := r.childCtx.Err(); err != nil {
 				return err
 			}
-			r.childFailure = r.child.CheckDispatch(time.Now(), n)
+			r.childFailure = r.child.CheckDispatch(time.Now(), requiredChildSlots)
 			return r.childFailure
 		}
 		if !r.tracker.ParentWaits(n) {
@@ -282,8 +282,12 @@ func (r *turnResources) admitLocked(n int64) error {
 }
 
 func (c *Config) budgetRequest() error {
+	return c.budgetRequestWithChildSlots(1)
+}
+
+func (c *Config) budgetRequestWithChildSlots(requiredSlots int64) error {
 	if c.worker != nil {
-		return c.worker.meter(c, investigationRequest{Kind: "admit"})
+		return c.worker.meter(c, investigationRequest{Kind: "admit", Count: requiredSlots})
 	}
 	r := c.resources
 	if r == nil || r.tracker == nil {
@@ -291,7 +295,7 @@ func (c *Config) budgetRequest() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.admitLocked(0)
+	return r.admitLocked(0, requiredSlots)
 }
 
 // canRequestForSteering checks whether a follow-up can reach the model. A
@@ -452,7 +456,7 @@ func (c *Config) reserveToolCount(count int64) error {
 	if r := c.resources; r != nil && r.tracker != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if err := r.admitLocked(count); err != nil {
+		if err := r.admitLocked(count, count); err != nil {
 			return err
 		}
 		if err := r.tracker.ReserveAdmittedTools(r.child, count); err != nil {

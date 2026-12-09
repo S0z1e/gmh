@@ -27,17 +27,22 @@ import (
 
 func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
 	t.Helper()
+	c := budgetConfig(t, policy)
+	openSubtaskTestSession(t, c)
+	return c
+}
+
+func openSubtaskTestSession(t *testing.T, c *Config) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	c := budgetConfig(t, policy)
 	store, err := session.Open("parent", session.OpenOptions{Workspace: c.Exec.Root})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	c.Session = store
-	return c
 }
 
 type subtaskRequest struct {

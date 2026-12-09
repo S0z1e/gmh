@@ -139,8 +139,8 @@ func (a *ChildAllowance) CheckUsage(now time.Time) error {
 	return nil
 }
 
-// A zero count requests a provider attempt; positive counts admit an entire
-// tool batch. A final answer may use the last token without a further dispatch.
+// CheckDispatch checks the headroom for a new step or an entire tool batch.
+// An approval for an already-reserved tool needs zero additional slots.
 func (a *ChildAllowance) CheckDispatch(now time.Time, n int64) error {
 	if err := a.CheckUsage(now); err != nil {
 		return err
@@ -156,7 +156,7 @@ func (a *ChildAllowance) CheckDispatch(now time.Time, n int64) error {
 		return &ChildStop{"child_cost_limit", "no unreserved child spend remains"}
 	}
 	slots := min(a.left.tools, room.tools)
-	if slots <= 0 || n > slots {
+	if n > slots {
 		return &ChildStop{"child_tool_limit", fmt.Sprintf("requested %d tool calls with %d child slots remaining", n, slots)}
 	}
 	return nil
