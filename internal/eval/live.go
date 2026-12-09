@@ -375,11 +375,14 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	if err := writeFixture(root, before); err != nil {
 		return result, totals, err
 	}
-	params := app.Params{Root: root, ConfigPath: options.Config, Model: options.Model, Mode: "suggest", WorkspaceTrust: "trust", MaxSteps: 30, BackgroundThresholdSeconds: 0, BashTimeoutSeconds: 30}
+	params := app.Params{
+		Root: root, ConfigPath: options.Config, Model: options.Model, Mode: "suggest", WorkspaceTrust: "trust",
+		MaxSteps: 30, BackgroundThresholdSeconds: 0, BashTimeoutSeconds: 30, HeartbeatWarningsToStderr: true,
+	}
 	if task.image {
 		params.Images = []string{filepath.Join(root, "origin.png")}
 	}
-	a, err := app.Setup(params)
+	a, err := app.SetupContext(ctx, params)
 	if err != nil {
 		return result, totals, err
 	}

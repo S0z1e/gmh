@@ -59,11 +59,21 @@ permanent unavailability. At most four abandoned calls or stuck loads
 may be unwinding at once, and that cap lifts as soon as one of them
 finishes, even after the ten-minute window has elapsed.
 
-At startup, each enabled plugin has five seconds to read its manifest and
-entry, compile, and finish initialization. If it times out, discovery
-continues with the next plugin. The warning on stderr and the skipped-plugin
-listing show the plugin name and timeout. Registrations from a skipped
-plugin are discarded even if its initializer finishes later.
+At startup, plugin discovery has a **15-second total deadline**. Within
+that budget, each enabled plugin gets up to five seconds to read its
+manifest and entry, compile, and finish initialization. A per-plugin timeout
+lets discovery continue in directory order. When the total deadline expires,
+setup keeps the tools, commands, and hooks already loaded. It reports the
+remaining enabled plugins as skipped, with their names and reasons on
+stderr and in the plugin listing. Cancelling startup interrupts discovery
+and returns the caller's cancellation error. In the CLI and TUI, Ctrl-C
+cancels startup. A second Ctrl-C can terminate the process if setup is
+still waiting on a synchronous read.
+
+Up to four plugin initializations can run at once across setups in the same
+process. A timed-out or cancelled initializer blocked in a host call keeps
+its slot until it returns and its candidate is discarded. If all four slots
+are occupied, discovery skips the next candidate and reports the limit.
 
 Other load errors also skip the plugin with a warning on stderr. A missing
 plugins directory loads nothing. Set `HARNESS_PLUGINS=0` (or `false`) to

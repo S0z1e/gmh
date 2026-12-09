@@ -41,7 +41,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -280,18 +279,6 @@ func (r *Registry) Has(name string) bool {
 	return ok
 }
 
-// Untrusted discovers names for display without reading or executing plugins.
-func Untrusted(root string) *Registry {
-	r := &Registry{byTool: map[string]*Tool{}, byCommand: map[string]*Command{}, dir: filepath.Join(root, ".agents", "plugins")}
-	entries, _ := os.ReadDir(r.dir)
-	for _, entry := range entries {
-		if entry.IsDir() {
-			r.infos = append(r.infos, Info{Name: entry.Name(), State: "disabled", Reason: "workspace is untrusted"})
-		}
-	}
-	return r
-}
-
 // Load discovers and loads plugins from <root>/.agents/plugins/.
 // HARNESS_PLUGINS=0 (or false) disables loading. A missing plugins
 // directory loads nothing. Each failure is reported, one error per
@@ -307,51 +294,55 @@ func Untrusted(root string) *Registry {
 // reported as an error (a visible warning at load, so a typo is
 // caught), not a load failure.
 func Load(root string, disabled []string) (*Registry, []error) {
-	reg := &Registry{byTool: map[string]*Tool{}, byCommand: map[string]*Command{}}
+	return Discover(context.Background(), root, disabled, true)
+}
+
+// Discover lists plugins in directory order. In a trusted workspace it
+// initializes candidates until the caller cancels or the startup budget runs out.
+// In an untrusted workspace it reads only the directory names.
+func Discover(ctx context.Context, root string, disabled []string, trusted bool) (*Registry, []error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, discoveryTimeout, errDiscoveryTimeout)
+	defer cancel()
 	dir := filepath.Join(root, ".agents", "plugins")
-	reg.dir = dir
-	disabledSet := map[string]bool{}
-	for _, d := range disabled {
-		disabledSet[d] = true
-	}
-	if v := os.Getenv("HARNESS_PLUGINS"); v == "0" || strings.EqualFold(v, "false") {
-		// Loading is off, but the listing still shows what was
-		// found, as disabled.
-		if entries, err := os.ReadDir(dir); err == nil {
-			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-			for _, en := range entries {
-				if !en.IsDir() {
-					continue
-				}
-				reg.infos = append(reg.infos, describeDisabled(filepath.Join(dir, en.Name()), en.Name(), "plugin loading disabled (HARNESS_PLUGINS=0)"))
-			}
-		}
-		return reg, nil
-	}
-	entries, err := os.ReadDir(dir)
+	reg := &Registry{dir: dir, byTool: map[string]*Tool{}, byCommand: map[string]*Command{}}
+	v := os.Getenv("HARNESS_PLUGINS")
+	loadingOff := v == "0" || strings.EqualFold(v, "false")
+	entries, err := readStartupDir(ctx, dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || ((!trusted || loadingOff) && ctx.Err() == nil) {
 			return reg, nil
 		}
 		return reg, []error{fmt.Errorf("read plugins dir %s: %w", dir, err)}
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	disabledSet := map[string]bool{}
+	for _, d := range disabled {
+		disabledSet[d] = true
+	}
 	var errs []error
 	seen := map[string]bool{}
 	for _, en := range entries {
 		if !en.IsDir() {
 			continue
 		}
-		seen[en.Name()] = true
-		pdir := filepath.Join(dir, en.Name())
-		if disabledSet[en.Name()] {
-			reg.infos = append(reg.infos, describeDisabled(pdir, en.Name(), ""))
+		name := en.Name()
+		if !trusted {
+			reg.infos = append(reg.infos, Info{Name: name, State: "disabled", Reason: "workspace is untrusted"})
 			continue
 		}
-		result := loadInitial(pdir)
+		seen[name] = true
+		disabled := loadingOff || disabledSet[name]
+		result := loadInitial(ctx, filepath.Join(dir, name), disabled)
+		if disabled {
+			reason := ""
+			if loadingOff {
+				reason = "plugin loading disabled (HARNESS_PLUGINS=0)"
+			}
+			reg.infos = append(reg.infos, result.manifest.info(name, "disabled", reason))
+			continue
+		}
 		if result.err != nil {
-			errs = append(errs, fmt.Errorf("plugin %s: %w", en.Name(), result.err))
-			reg.infos = append(reg.infos, result.manifest.info(en.Name(), "skipped", result.err.Error()))
+			errs = append(errs, fmt.Errorf("plugin %s: %w", name, result.err))
+			reg.infos = append(reg.infos, result.manifest.info(name, "skipped", result.err.Error()))
 			continue
 		}
 		p := result.plugin
@@ -371,7 +362,7 @@ func Load(root string, disabled []string) (*Registry, []error) {
 			reg.byCommand[c.Name] = c
 		}
 		reg.plugins = append(reg.plugins, p)
-		info := result.manifest.info(en.Name(), "loaded", "")
+		info := result.manifest.info(name, "loaded", "")
 		for _, t := range p.tools {
 			if reg.byTool[t.Name] == t {
 				info.Tools = append(info.Tools, t.Name)
@@ -379,17 +370,15 @@ func Load(root string, disabled []string) (*Registry, []error) {
 		}
 		reg.infos = append(reg.infos, info)
 	}
+	if !trusted || loadingOff {
+		return reg, errs
+	}
 	for _, d := range disabled {
 		if !seen[d] {
 			errs = append(errs, fmt.Errorf("plugin %q is listed in plugins.disabled but no such plugin was found", d))
 		}
 	}
 	return reg, errs
-}
-
-func describeDisabled(dir, dirName, reason string) Info {
-	m, _ := readManifest(dir)
-	return m.info(dirName, "disabled", reason)
 }
 
 func (m Manifest) info(dirName, state, reason string) Info {
@@ -416,37 +405,6 @@ type loadResult struct {
 	plugin   *Plugin
 	manifest Manifest
 	err      error
-}
-
-// Tests can hold a completed initial load before it hands back its registrations.
-var initializeAtStartup = loadOne
-
-func loadInitial(dir string) loadResult {
-	deadline := time.Now().Add(initialLoadTimeout)
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	defer cancel()
-	done := make(chan loadResult)
-	go func() {
-		// A blocked host call may outlive Setup. Keep the live registry out
-		// of reach until this candidate is accepted by the discovery loop.
-		result := initializeAtStartup(ctx, nil, dir)
-		if time.Now().Before(deadline) {
-			select {
-			case done <- result:
-				return
-			case <-ctx.Done():
-			}
-		}
-		if result.plugin != nil {
-			closeRuntime(result.plugin.rt)
-		}
-	}()
-	select {
-	case result := <-done:
-		return result
-	case <-ctx.Done():
-		return loadResult{err: fmt.Errorf("initial load timed out after %s: %w", initialLoadTimeout, ctx.Err())}
-	}
 }
 
 func loadOne(ctx context.Context, reg *Registry, dir string) loadResult {

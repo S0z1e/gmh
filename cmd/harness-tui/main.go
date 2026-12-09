@@ -58,7 +58,8 @@ func main() {
 		fatal(fmt.Errorf("steal of session %q was not confirmed", *resume))
 	}
 
-	a, err := app.Setup(app.Params{
+	startupCtx, stopStartup := app.StartupInterruptContext()
+	a, err := app.SetupContext(startupCtx, app.Params{
 		Root:                         *root,
 		WorkspaceTrust:               *workspaceTrust,
 		Mode:                         *mode,
@@ -80,6 +81,7 @@ func main() {
 		Images:                       images,
 		Files:                        files,
 	})
+	stopStartup()
 	if err != nil {
 		fatal(err)
 	}
@@ -124,9 +126,12 @@ func main() {
 
 	// The agent loop runs in a goroutine and feeds events into the
 	// program; Bubble Tea owns the main goroutine and stdin.
-	a.SetOnEvent(func(ev agent.Event) {
+	sendEvent := func(ev agent.Event) {
 		prog.Send(tui.EventMsg{Event: ev})
-	})
+	}
+	a.SetOnEvent(sendEvent)
+	stopHeartbeatNotices := a.StartHeartbeatNotices(sendEvent)
+	defer stopHeartbeatNotices()
 	// Keep the dialog available when /permissions changes the approval mode.
 	a.Cfg.Ask = approver.Ask
 	a.Cfg.ConfirmContinuation = approver.ConfirmContinuation

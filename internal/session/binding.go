@@ -38,6 +38,11 @@ type OpenOptions struct {
 	Workspace string
 	// Existing requires a transcript after interrupted operations are recovered.
 	Existing bool
+	// Steal requests an explicitly confirmed takeover when resuming.
+	Steal bool
+	// HeartbeatWarnings receives outage notices for the lifetime of the writer,
+	// including after a rename. A nil queue routes them to stderr.
+	HeartbeatWarnings *HeartbeatWarnings
 	// Rebind is a direct user choice to adopt legacy history or move a session to
 	// this workspace. Never set it from project config or an automatic resume.
 	Rebind bool
@@ -52,6 +57,9 @@ type OpenOptions struct {
 func New(id string) (*Store, error) { return Open(id, OpenOptions{}) }
 
 func Open(id string, opts OpenOptions) (*Store, error) {
+	if opts.Steal {
+		return stealSession(id, opts)
+	}
 	unlock, err := lockManagement()
 	if err != nil {
 		return nil, err
@@ -156,6 +164,8 @@ func openLocked(id string, opts OpenOptions, replaceHeader func(*Store, *Header,
 			return nil, err
 		}
 	}
+	s.heartbeatWarnings = opts.HeartbeatWarnings
+	s.stopHeartbeat = startWriterHeartbeat(s.writer, s.ID, s.heartbeatWarnings)
 	headerless := header == nil
 	if replace {
 		created := time.Now().UTC()

@@ -1,21 +1,26 @@
 package plugins
 
-import (
-	"context"
-	"testing"
-)
+import "context"
 
 var WriteTestPlugin = writePlugin
 
-// AfterInitialLoad lets the startup test control when a candidate returns.
-func AfterInitialLoad(t *testing.T, after func(name string)) {
-	original := initializeAtStartup
+type afterInitialLoadKey struct{}
+
+// Install the seam once for the test binary. Each setup controls only its
+// own candidates, including those still unwinding after it returns.
+func init() {
 	initializeAtStartup = func(ctx context.Context, reg *Registry, dir string) loadResult {
-		result := original(ctx, reg, dir)
-		if result.err == nil {
-			after(result.plugin.Name)
+		result := loadOne(ctx, reg, dir)
+		after, _ := ctx.Value(afterInitialLoadKey{}).(func(context.Context, string))
+		if result.err == nil && after != nil {
+			after(ctx, result.plugin.Name)
 		}
 		return result
 	}
-	t.Cleanup(func() { initializeAtStartup = original })
 }
+
+func AfterInitialLoad(ctx context.Context, after func(context.Context, string)) context.Context {
+	return context.WithValue(ctx, afterInitialLoadKey{}, after)
+}
+
+func ActiveInitialLoads() int { return len(initialSlots) }

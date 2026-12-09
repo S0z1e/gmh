@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
@@ -44,8 +45,8 @@ type Params struct {
 	Resume        string
 	RebindSession bool // direct startup consent, only valid with Resume
 	// Steal takes over a busy writer before opening Resume. It is a direct
-	// user choice (CLI --steal or an answered TUI/REPL prompt) and is refused
-	// when the owner's process identity cannot be proven.
+	// user choice (CLI --steal or an answered TUI/REPL prompt). Terminating
+	// a live writer requires proof of identity and a stale heartbeat.
 	Steal     bool
 	SessionID string
 	// Provider selects a provider entry from the config file
@@ -59,6 +60,9 @@ type Params struct {
 	DenyInsteadOfPrompt bool
 	// Headless disables interactive approval prompts in -p mode.
 	Headless bool
+	// HeartbeatWarningsToStderr keeps writer diagnostics on stderr for plain
+	// command-line consumers. RPC and TUI forward them through their event sinks.
+	HeartbeatWarningsToStderr bool
 	// Sandbox runs bash calls under bwrap (opt-in): the workspace
 	// root is the only writable directory. The flag, HARNESS_SANDBOX
 	// or the config sandbox field turn it on; Setup fails fast when
@@ -273,15 +277,47 @@ type App struct {
 	noticesMu            sync.Mutex
 	onEventFn            func(agent.Event)
 	pendingNotices       []tools.JobNotice
+	heartbeatWarnings    *session.HeartbeatWarnings
 	RecoveryNotices      []string
 	// CostCapNotice is a one-time, non-error notice for this session when
 	// the active model has rates and at least one dollar cap is disabled.
 	CostCapNotice string
 }
 
+// StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
+// interrupt restores normal signal handling before cancelling startup, so a
+// second can terminate the process even if setup is blocked in synchronous I/O.
+// The caller must stop the handler when setup returns normally as well.
+func StartupInterruptContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	stop := sync.OnceFunc(func() {
+		signal.Stop(interrupts)
+		cancel()
+	})
+	go func() {
+		select {
+		case <-interrupts:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, stop
+}
+
 // Setup builds the client, session and agent config. The caller sets
 // Cfg.OnEvent (the event renderer) before running anything.
 func Setup(p Params) (*App, error) {
+	return SetupContext(context.Background(), p)
+}
+
+// SetupContext uses the caller's context for plugin discovery. Cancelling
+// startup releases the session writer and returns the caller's error.
+func SetupContext(ctx context.Context, p Params) (*App, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if p.RebindSession && p.Resume == "" {
 		return nil, fmt.Errorf("--rebind-session requires --resume")
 	}
@@ -396,12 +432,14 @@ func Setup(p Params) (*App, error) {
 	if p.Resume != "" {
 		id = p.Resume
 	}
-	var store *session.Store
-	if p.Steal {
-		store, err = session.StealSession(id, absRoot, p.RebindSession)
-	} else {
-		store, err = session.Open(id, session.OpenOptions{Workspace: absRoot, Rebind: p.RebindSession, Existing: p.Resume != ""})
+	a := &App{Root: absRoot, WorkspaceTrusted: trusted}
+	if !p.HeartbeatWarningsToStderr {
+		a.heartbeatWarnings = session.NewHeartbeatWarnings()
 	}
+	store, err := session.Open(id, session.OpenOptions{
+		Workspace: absRoot, Rebind: p.RebindSession, Existing: p.Resume != "", Steal: p.Steal,
+		HeartbeatWarnings: a.heartbeatWarnings,
+	})
 	if err != nil {
 		if p.Resume != "" {
 			return nil, fmt.Errorf("cannot resume session %q: %w", p.Resume, err)
@@ -415,7 +453,7 @@ func Setup(p Params) (*App, error) {
 			_ = store.Close()
 		}
 	}()
-	a := &App{Store: store, Root: absRoot, WorkspaceTrusted: trusted}
+	a.Store = store
 	if p.Resume != "" {
 		history, err := session.Load(store.ID)
 		if err != nil {
@@ -441,13 +479,12 @@ func Setup(p Params) (*App, error) {
 	if cfg.Plugins != nil {
 		disabled = cfg.Plugins.Disabled
 	}
-	pluginReg := plugins.Untrusted(absRoot)
-	var pluginErrs []error
-	if trusted {
-		pluginReg, pluginErrs = plugins.Load(absRoot, disabled)
-	}
+	pluginReg, pluginErrs := plugins.Discover(ctx, absRoot, disabled, trusted)
 	for _, err := range pluginErrs {
 		fmt.Fprintf(os.Stderr, "warning: plugin: %v\n", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	a.Plugins = pluginReg
 	pluginTools := pluginReg.ToolDefs()
@@ -639,6 +676,9 @@ func Setup(p Params) (*App, error) {
 	}
 	a.noteDisabledCostCap()
 	setupComplete = true
+	if err := ctx.Err(); err != nil {
+		return nil, errors.Join(err, a.Close())
+	}
 	return a, nil
 }
 
@@ -670,6 +710,17 @@ func (a *App) SetOnEvent(fn func(agent.Event)) {
 		a.Cfg.OnEvent = fn
 	}
 	a.noticesMu.Unlock()
+}
+
+// StartHeartbeatNotices forwards warnings from current and retained writers.
+// Stop the relay before tearing down the event sink.
+func (a *App) StartHeartbeatNotices(emit func(agent.Event)) func() {
+	if a.heartbeatWarnings == nil {
+		return func() {}
+	}
+	return a.heartbeatWarnings.Start(func(w session.HeartbeatWarning) {
+		emit(agent.Event{Kind: agent.EventNotice, SessionID: w.SessionID, Text: w.String(), Err: w.Err})
+	})
 }
 
 func (a *App) handleJobNotice(n tools.JobNotice) {
@@ -1265,7 +1316,7 @@ func (a *App) NewSession() (*session.Store, error) {
 // newSession makes a fresh session current. ResetSession suppresses the
 // lifecycle notifications, while NewSession delivers them to plugins.
 func (a *App) newSession(fire bool) (*session.Store, error) {
-	store, err := session.Open("", session.OpenOptions{Workspace: a.Root})
+	store, err := session.Open("", session.OpenOptions{Workspace: a.Root, HeartbeatWarnings: a.heartbeatWarnings})
 	if err != nil {
 		return nil, err
 	}
@@ -1317,7 +1368,7 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 // name a session file; a missing one is an error, not a new session.
 // A session another process is writing returns ErrSessionBusy. Pass steal
 // only after the user confirms: the lock is taken and the session reopened
-// as one handoff, or the steal is refused when ownership cannot be proven.
+// as one handoff. A live owner must be proven before it may be signalled.
 func (a *App) LoadSession(id string) ([]llm.Message, error) {
 	return a.loadSession(id, false, false)
 }
@@ -1351,11 +1402,9 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 	}
 	if !reuse {
 		var err error
-		if steal {
-			store, err = session.StealSession(id, a.Root, rebind)
-		} else {
-			store, err = session.Open(id, session.OpenOptions{Workspace: a.Root, Existing: true})
-		}
+		store, err = session.Open(id, session.OpenOptions{
+			Workspace: a.Root, Existing: true, Steal: steal, Rebind: rebind, HeartbeatWarnings: a.heartbeatWarnings,
+		})
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("unknown session %q (see /sessions): %w", id, err)
 		}
@@ -1707,7 +1756,7 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		if err != nil {
 			r.Print("[error] %v", err)
 			if errors.Is(err, session.ErrSessionBusy) {
-				r.Print("Session %s is open for writing. /resume does not take it. Use /steal %s and confirm to take a proven stalled or dead owner.", id, id)
+				r.Print("Use /steal %s to confirm a writer handoff. This may terminate a verified stalled owner.", id)
 			}
 			return false
 		}
@@ -1717,7 +1766,7 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 	if line == "/steal" || strings.HasPrefix(line, "/steal ") {
 		id := strings.TrimSpace(strings.TrimPrefix(line, "/steal"))
 		if id == "" {
-			r.Print("Usage: /steal <id> (confirms, then takes a busy session whose owner is proven stalled or dead).")
+			r.Print("Usage: /steal <id> (confirm a writer handoff, which may terminate a verified stalled owner).")
 			return false
 		}
 		if r.ConfirmSteal == nil {
