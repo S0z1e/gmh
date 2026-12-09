@@ -11,4 +11,5 @@ Detail moved out of the README, one topic per file.
 | [images.md](images.md) | Sending images to a model that accepts them |
 | [plugins.md](plugins.md) | JavaScript plugins: tools, commands, hooks, lifecycle hooks, plan mode |
 | [architecture.md](architecture.md) | Source layout: which file does what |
+| [Delegated investigations](adr/0001-delegated-investigations.md) | Decision on child models, tool access, approvals and accounting |
 | [rpc.md](rpc.md) | `--rpc`: JSONL over stdio for a GUI, requests and events |
