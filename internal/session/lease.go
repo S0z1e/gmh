@@ -14,31 +14,6 @@ import (
 	"minimalharness/internal/workspace"
 )
 
-// HeartbeatWarning identifies the writer whose refresh is being retried.
-type HeartbeatWarning struct {
-	SessionID string
-	Err       error
-}
-
-func (w HeartbeatWarning) String() string {
-	text := fmt.Sprintf("Writer lock heartbeat failed for session %q", w.SessionID)
-	if w.Err != nil {
-		text += " (" + w.Err.Error() + ")"
-	}
-	return text + ". The writer is retrying the refresh. This session can look stalled and become eligible for steal."
-}
-
-// Share one stderr writer so even a blocked CLI pipe cannot stall a lease.
-var stderrHeartbeatWarnings = sync.OnceValue(func() chan<- HeartbeatWarning {
-	warnings := make(chan HeartbeatWarning, 16)
-	go func() {
-		for w := range warnings {
-			fmt.Fprintln(os.Stderr, "harness:", w.String())
-		}
-	}()
-	return warnings
-})
-
 // ErrSessionBusy reports a transcript already owned by another Store/process.
 var ErrSessionBusy = fmt.Errorf("session is already open for writing")
 
@@ -153,7 +128,7 @@ func openWriterLease(path string, flags int) (*os.File, error) {
 // startWriterHeartbeat periodically refreshes the lock owner's heartbeat until
 // the returned stop function is called. The stop function waits for the
 // goroutine to exit before returning so the caller can safely close f.
-func startWriterHeartbeat(f *os.File, id string, warnings chan<- HeartbeatWarning) func() {
+func startWriterHeartbeat(f *os.File, id string, warnings *HeartbeatWarnings) func() {
 	owner, ok := parseLockOwner(f)
 	if !ok || owner.PID != os.Getpid() {
 		owner = newLockOwner()
@@ -177,51 +152,31 @@ func startWriterHeartbeat(f *os.File, id string, warnings chan<- HeartbeatWarnin
 // runWriterHeartbeat keeps refreshing until stop is closed. A write error is
 // retried with backoff instead of ending the goroutine: one failed refresh
 // must not make a live writer look stale after the TTL.
-func runWriterHeartbeat(stop <-chan struct{}, id string, warnings chan<- HeartbeatWarning, refresh func() error) {
+func runWriterHeartbeat(stop <-chan struct{}, id string, warnings *HeartbeatWarnings, refresh func() error) {
 	wait := lockHeartbeatInterval
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
-	var failures, pending int
-	var latestErr error
+	var failures int
 	for {
-		var send chan<- HeartbeatWarning
-		warning := HeartbeatWarning{SessionID: id}
-		if pending > 0 {
-			send = warnings
-			// Keep one notice per outage under backpressure, with bounded
-			// memory. Only the newest pending outage has a known cause.
-			if pending == 1 {
-				warning.Err = latestErr
-			}
-		}
 		select {
 		case <-stop:
-			// A close or rename may race the first failed write. Hand off
-			// its notice if the frontend still has room.
-			select {
-			case send <- warning:
-			default:
-			}
 			return
-		case send <- warning:
-			pending--
 		case <-timer.C:
-			if err := refresh(); err != nil {
-				failures++
-				if failures == 1 {
-					if warnings == nil {
-						warnings = stderrHeartbeatWarnings()
-					}
-					pending++
-					latestErr = err
-				}
-				wait = heartbeatBackoff(failures, wait)
-			} else {
-				failures = 0
-				wait = lockHeartbeatInterval
-			}
-			timer.Reset(wait)
 		}
+		if err := refresh(); err != nil {
+			failures++
+			if failures == 1 {
+				if warnings == nil {
+					warnings = stderrHeartbeatWarnings()
+				}
+				warnings.publish(HeartbeatWarning{SessionID: id, Err: err})
+			}
+			wait = heartbeatBackoff(failures, wait)
+		} else {
+			failures = 0
+			wait = lockHeartbeatInterval
+		}
+		timer.Reset(wait)
 	}
 }
 

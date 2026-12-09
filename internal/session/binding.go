@@ -41,8 +41,8 @@ type OpenOptions struct {
 	// Steal requests an explicitly confirmed takeover when resuming.
 	Steal bool
 	// HeartbeatWarnings receives outage notices for the lifetime of the writer,
-	// including after a rename. A nil channel routes them to stderr.
-	HeartbeatWarnings chan<- HeartbeatWarning
+	// including after a rename. A nil queue routes them to stderr.
+	HeartbeatWarnings *HeartbeatWarnings
 	// Rebind is a direct user choice to adopt legacy history or move a session to
 	// this workspace. Never set it from project config or an automatic resume.
 	Rebind bool

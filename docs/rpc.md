@@ -421,6 +421,8 @@ Events (stdout):
   A failed writer lock heartbeat emits one notice per outage, even while idle.
   Its `session` names the affected writer. Refreshes continue with backoff, and
   a failure after a successful refresh starts a new outage.
+  If notices accumulate, older ones may omit the underlying I/O error. Each
+  outage still has its own notice with the session ID it had at the time.
 
 Transient LLM failures are retried, not fatal: a failed LLM call is
 retried up to 4 attempts in total (the first attempt plus up to 3

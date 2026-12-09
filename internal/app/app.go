@@ -276,7 +276,7 @@ type App struct {
 	noticesMu            sync.Mutex
 	onEventFn            func(agent.Event)
 	pendingNotices       []tools.JobNotice
-	heartbeatWarnings    chan session.HeartbeatWarning
+	heartbeatWarnings    *session.HeartbeatWarnings
 	RecoveryNotices      []string
 	// CostCapNotice is a one-time, non-error notice for this session when
 	// the active model has rates and at least one dollar cap is disabled.
@@ -402,7 +402,7 @@ func Setup(p Params) (*App, error) {
 	}
 	a := &App{Root: absRoot, WorkspaceTrusted: trusted}
 	if !p.HeartbeatWarningsToStderr {
-		a.heartbeatWarnings = make(chan session.HeartbeatWarning, 16)
+		a.heartbeatWarnings = session.NewHeartbeatWarnings()
 	}
 	store, err := session.Open(id, session.OpenOptions{
 		Workspace: absRoot, Rebind: p.RebindSession, Existing: p.Resume != "", Steal: p.Steal,
@@ -681,22 +681,12 @@ func (a *App) SetOnEvent(fn func(agent.Event)) {
 // StartHeartbeatNotices forwards warnings from current and retained writers.
 // Stop the relay before tearing down the event sink.
 func (a *App) StartHeartbeatNotices(emit func(agent.Event)) func() {
-	stop := make(chan struct{})
-	var relay sync.WaitGroup
-	relay.Go(func() {
-		for {
-			select {
-			case <-stop:
-				return
-			case w := <-a.heartbeatWarnings:
-				emit(agent.Event{Kind: agent.EventNotice, SessionID: w.SessionID, Text: w.String(), Err: w.Err})
-			}
-		}
-	})
-	return func() {
-		close(stop)
-		relay.Wait()
+	if a.heartbeatWarnings == nil {
+		return func() {}
 	}
+	return a.heartbeatWarnings.Start(func(w session.HeartbeatWarning) {
+		emit(agent.Event{Kind: agent.EventNotice, SessionID: w.SessionID, Text: w.String(), Err: w.Err})
+	})
 }
 
 func (a *App) handleJobNotice(n tools.JobNotice) {

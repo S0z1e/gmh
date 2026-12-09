@@ -24,7 +24,7 @@ type Store struct {
 	rollbackTo        *int64   // prefix to restore if undoing a failed append also failed
 	writer            *os.File // lifetime lease, independent of rewritten transcript inode
 	stopHeartbeat     func()
-	heartbeatWarnings chan<- HeartbeatWarning
+	heartbeatWarnings *HeartbeatWarnings
 	outputWriter      *os.File // output identity lease, independent of session name
 	header            *Header
 	auditFile         *os.File // lazily opened sidecar for audit records

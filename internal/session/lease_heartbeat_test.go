@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,8 +36,11 @@ func TestHeartbeatRetriesOneWriteFailure(t *testing.T) {
 			}
 			return nil
 		})
-		warnings := make(chan HeartbeatWarning, 2)
-		s, err := Open("retry", OpenOptions{HeartbeatWarnings: warnings})
+		queue := NewHeartbeatWarnings()
+		var warnings []HeartbeatWarning
+		stop := queue.Start(func(w HeartbeatWarning) { warnings = append(warnings, w) })
+		defer stop()
+		s, err := Open("retry", OpenOptions{HeartbeatWarnings: queue})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -55,7 +59,7 @@ func TestHeartbeatRetriesOneWriteFailure(t *testing.T) {
 		if len(warnings) != 1 {
 			t.Fatalf("got %d warnings, want 1", len(warnings))
 		}
-		w := <-warnings
+		w := warnings[0]
 		if w.SessionID != s.ID || w.Err != injected || !strings.Contains(w.String(), "retrying") {
 			t.Fatalf("unexpected warning: %+v", w)
 		}
@@ -77,8 +81,17 @@ func TestHeartbeatBlockedConsumerCanCatchUpOrDisconnect(t *testing.T) {
 			}
 			return nil
 		})
-		warnings := make(chan HeartbeatWarning) // No reader during either outage.
-		s, err := Open("idle", OpenOptions{HeartbeatWarnings: warnings})
+		queue := NewHeartbeatWarnings()
+		blocked := make(chan struct{})
+		release := sync.OnceFunc(func() { close(blocked) })
+		var got []HeartbeatWarning
+		stop := queue.Start(func(w HeartbeatWarning) {
+			<-blocked
+			got = append(got, w)
+		})
+		defer stop()
+		defer release()
+		s, err := Open("idle", OpenOptions{HeartbeatWarnings: queue})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -89,24 +102,8 @@ func TestHeartbeatBlockedConsumerCanCatchUpOrDisconnect(t *testing.T) {
 			t.Fatal("writer stopped refreshing while the reader was blocked")
 		}
 		synctest.Wait()
-		for range 2 {
-			select {
-			case w := <-warnings:
-				if w.SessionID != "idle" {
-					t.Fatalf("wrong writer: %+v", w)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("missing outage warning")
-			}
-		}
-		select {
-		case w := <-warnings:
-			t.Fatalf("duplicate warning: %+v", w)
-		default:
-		}
-
-		// Disconnect again before the third outage. Close must release the
-		// lease even with a warning that nobody will ever receive.
+		// The consumer is still blocked in its first callback when the third
+		// outage begins and the lease is closed.
 		time.Sleep(lockHeartbeatInterval)
 		synctest.Wait()
 		if calls != 8 {
@@ -114,6 +111,29 @@ func TestHeartbeatBlockedConsumerCanCatchUpOrDisconnect(t *testing.T) {
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
+		}
+		stopped := make(chan struct{})
+		go func() {
+			stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		queue.publish(HeartbeatWarning{SessionID: "after-cutoff"})
+		release()
+		<-stopped
+		if len(got) != 3 {
+			t.Fatalf("received %d outage notices, want 3", len(got))
+		}
+		for _, w := range got {
+			if w.SessionID != "idle" {
+				t.Fatalf("wrong writer: %+v", w)
+			}
+		}
+		var later []HeartbeatWarning
+		next := queue.Start(func(w HeartbeatWarning) { later = append(later, w) })
+		next()
+		if len(later) != 1 || later[0].SessionID != "after-cutoff" {
+			t.Fatalf("notices after cutoff: %+v", later)
 		}
 	})
 }

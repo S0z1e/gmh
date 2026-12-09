@@ -18,7 +18,8 @@ import (
 	"minimalharness/internal/session"
 )
 
-func TestIdleRPCReceivesOneHeartbeatNoticePerOutage(t *testing.T) {
+func heartbeatAppParams(t *testing.T) app.Params {
+	t.Helper()
 	home, root := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -27,6 +28,11 @@ func TestIdleRPCReceivesOneHeartbeatNoticePerOutage(t *testing.T) {
 	if err := os.WriteFile(config, []byte(`{"providers":{"mock":{"apiKey":"test","baseUrl":"https://example.invalid","api":"chat","model":"mock"}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
+	return app.Params{Root: root, SessionID: "editor", ConfigPath: config}
+}
+
+func TestIdleRPCReceivesOneHeartbeatNoticePerOutage(t *testing.T) {
+	params := heartbeatAppParams(t)
 	diagnostics, err := os.CreateTemp(t.TempDir(), "stderr")
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +63,7 @@ func TestIdleRPCReceivesOneHeartbeatNoticePerOutage(t *testing.T) {
 			}
 			return nil
 		})
-		a, err := app.Setup(app.Params{Root: root, SessionID: "editor", ConfigPath: config})
+		a, err := app.Setup(params)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,4 +130,77 @@ func TestIdleRPCReceivesOneHeartbeatNoticePerOutage(t *testing.T) {
 	if bytes.Contains(log, []byte("heartbeat failed")) {
 		t.Fatalf("RPC warning also delivered to stderr: %s", log)
 	}
+}
+
+func TestRPCDrainsHeartbeatBacklogAcrossWriterHandoffs(t *testing.T) {
+	params := heartbeatAppParams(t)
+	synctest.Test(t, func(t *testing.T) {
+		const outages = 18
+		beforeRename, beforeSwitch := make(chan struct{}), make(chan struct{})
+		calls := 0
+		session.BeforeHeartbeatRefresh(t, func(*os.File) error {
+			calls++
+			if calls <= 4*outages && calls%2 == 1 {
+				return errors.New("injected outage")
+			}
+			if calls == 2*outages {
+				close(beforeRename)
+			}
+			if calls == 4*outages {
+				close(beforeSwitch)
+			}
+			return nil
+		})
+		a, err := app.Setup(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer a.Close()
+		waitForOutages := func(done <-chan struct{}) {
+			t.Helper()
+			select {
+			case <-done:
+			case <-time.After(10 * time.Minute):
+				t.Fatal("writer stopped refreshing while the backlog grew")
+			}
+		}
+		waitForOutages(beforeRename)
+		if err := a.RenameSession("editor", "renamed"); err != nil {
+			t.Fatal(err)
+		}
+		waitForOutages(beforeSwitch)
+		current, err := a.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// EOF arrives immediately, while stdout remains writable. Every
+		// accepted warning must go through both live output and replay.
+		var out bytes.Buffer
+		if err := rpc.Run(a, &app.Runner{App: a}, strings.NewReader(""), &out); err != nil {
+			t.Fatal(err)
+		}
+		replay, err := os.ReadFile(filepath.Join(session.Dir(), "rpc-replay", current.ID+".jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string][]byte{"stdout": out.Bytes(), "replay": replay} {
+			counts := make(map[string]int)
+			dec := json.NewDecoder(bytes.NewReader(data))
+			for {
+				var ev rpc.Event
+				if err := dec.Decode(&ev); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if ev.Type == "notice" && strings.Contains(ev.Text, "heartbeat failed") {
+					counts[ev.Session]++
+				}
+			}
+			if len(counts) != 2 || counts["editor"] != outages || counts["renamed"] != outages {
+				t.Fatalf("%s warning counts = %v, want %d per writer", name, counts, outages)
+			}
+		}
+	})
 }
