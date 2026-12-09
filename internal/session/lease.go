@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,13 @@ type LockOwner struct {
 	Heartbeat      string `json:"heartbeat,omitempty"`
 	Host           string `json:"host,omitempty"`
 	ProcessStarted string `json:"process_started,omitempty"`
+}
+
+// A heartbeat update can belong to the same lease. A new Started value
+// identifies a new lease even if the same process reacquired it.
+func (owner LockOwner) sameWriter(other LockOwner) bool {
+	return owner.PID == other.PID && owner.Host == other.Host &&
+		owner.ProcessStarted == other.ProcessStarted && owner.Started == other.Started
 }
 
 // Keep these files after Close/delete: unlinking a lock would let a second
@@ -219,8 +227,7 @@ func heartbeatBackoff(failures int, current time.Duration) time.Duration {
 // StealSession takes a session's writer lease and reopens it as one handoff.
 // The returned store already owns the lock, so another writer cannot enter
 // between the steal and the resume. A live owner must be proven on this host
-// and have a stale heartbeat before it is terminated. When process identity
-// cannot be proven the steal is refused.
+// and have a stale heartbeat before it is terminated.
 func StealSession(id, root string, rebind bool) (*Store, error) {
 	id, unlock, err := beginSteal(id, root, rebind)
 	if err != nil {
@@ -307,7 +314,7 @@ func prepareSteal(id string, identity workspace.Identity, rebind bool) (string, 
 
 // claimWriterLease returns an open writer lease held by this process. The
 // caller must keep it (or close it) ; dropping the file would release the lock.
-func claimWriterLease(id string) (*os.File, error) {
+func claimWriterLease(id string) (lease *os.File, err error) {
 	path := filepath.Join(Dir(), ".writers", id+".lock")
 	f, err := openWriterLease(path, os.O_RDWR)
 	if os.IsNotExist(err) {
@@ -320,9 +327,8 @@ func claimWriterLease(id string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	keep := false
 	defer func() {
-		if !keep {
+		if lease == nil {
 			f.Close()
 		}
 	}()
@@ -330,7 +336,6 @@ func claimWriterLease(id string) (*os.File, error) {
 		if err := keepWriterLease(f); err != nil {
 			return nil, err
 		}
-		keep = true
 		return f, nil
 	} else if !errors.Is(err, ErrSessionBusy) {
 		return nil, err
@@ -348,7 +353,7 @@ func claimWriterLease(id string) (*os.File, error) {
 	}
 	alive, proven, err := writerOwnership(owner)
 	if err != nil {
-		return nil, fmt.Errorf("session %q: %w (cannot verify identity of owner pid=%d: %v)", id, ErrSessionBusy, owner.PID, err)
+		return afterWriterProcessError(f, id, owner, fmt.Errorf("cannot verify identity of recorded owner pid=%d: %w", owner.PID, err))
 	}
 	if !proven {
 		return nil, fmt.Errorf("session %q: %w (cannot prove process identity of owner pid=%d; refusing to steal)", id, ErrSessionBusy, owner.PID)
@@ -364,7 +369,6 @@ func claimWriterLease(id string) (*os.File, error) {
 			if err := keepWriterLease(f); err != nil {
 				return nil, err
 			}
-			keep = true
 			return f, nil
 		} else if !errors.Is(err, ErrSessionBusy) {
 			return nil, err
@@ -373,12 +377,11 @@ func claimWriterLease(id string) (*os.File, error) {
 			return nil, fmt.Errorf("session %q: %w (lock owner or heartbeat changed)", id, ErrSessionBusy)
 		}
 		if err := terminateWriterProcess(owner); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, errWriterExited) {
-			return nil, fmt.Errorf("session %q: %w (cannot terminate stalled owner pid=%d: %v)", id, ErrSessionBusy, owner.PID, err)
+			return afterWriterProcessError(f, id, owner, fmt.Errorf("cannot terminate verified stalled owner pid=%d: %w", owner.PID, err))
 		}
 		if lease, ok, err := waitForWriterLease(f, lockStealTermWait); err != nil {
 			return nil, err
 		} else if ok {
-			keep = true
 			return lease, nil
 		}
 		// A stopped process ignores SIGTERM. Re-read the lease before SIGKILL:
@@ -387,13 +390,12 @@ func claimWriterLease(id string) (*os.File, error) {
 			if err := keepWriterLease(f); err != nil {
 				return nil, err
 			}
-			keep = true
 			return f, nil
 		} else if !errors.Is(err, ErrSessionBusy) {
 			return nil, err
 		}
 		latest, ok := parseLockOwner(f)
-		if !ok || latest.PID != owner.PID || latest.Host != owner.Host || latest.ProcessStarted != owner.ProcessStarted || latest.Started != owner.Started {
+		if !ok || !owner.sameWriter(latest) {
 			return nil, fmt.Errorf("session %q: %w (lock owner or heartbeat changed)", id, ErrSessionBusy)
 		}
 		if !lockOwnerStale(latest, time.Now()) {
@@ -406,10 +408,29 @@ func claimWriterLease(id string) (*os.File, error) {
 	if lease, ok, err := waitForWriterLease(f, lockStealKillWait); err != nil {
 		return nil, err
 	} else if ok {
-		keep = true
 		return lease, nil
 	}
-	return nil, fmt.Errorf("session %q: %w (stalled owner pid=%d did not release lock in time)", id, ErrSessionBusy, owner.PID)
+	return nil, fmt.Errorf("session %q: %w (timed out waiting for the kernel writer lock). Retry resume after the current writer closes", id, ErrSessionBusy)
+}
+
+// After a Windows access denial the recorded process may independently exit.
+// Only retry the kernel lock: the denial never authorizes another signal.
+func afterWriterProcessError(f *os.File, id string, owner LockOwner, cause error) (*os.File, error) {
+	if runtime.GOOS != "windows" || !errors.Is(cause, os.ErrPermission) {
+		return nil, fmt.Errorf("session %q: %w (%v)", id, ErrSessionBusy, cause)
+	}
+	lease, acquired, err := waitForWriterLease(f, lockStealTermWait)
+	if err != nil {
+		return nil, fmt.Errorf("session %q: %v (waiting for the kernel writer lock: %w)", id, cause, err)
+	}
+	if acquired {
+		return lease, nil
+	}
+	refusal := fmt.Errorf("session %q: %w (%w)", id, ErrSessionBusy, cause)
+	if latest, ok := parseLockOwner(f); ok && !owner.sameWriter(latest) {
+		return nil, fmt.Errorf("%w. The writer record changed to pid=%d while waiting for the kernel lock. Retry resume after the current writer closes", refusal, latest.PID)
+	}
+	return nil, fmt.Errorf("%w. The kernel writer lock is still held. Close the session from the owning Windows account, then retry resume", refusal)
 }
 
 // waitForWriterLease polls until the OS lock is free or the deadline passes.

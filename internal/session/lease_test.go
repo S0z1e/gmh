@@ -102,6 +102,19 @@ func TestWriterLeaseProcessHelper(t *testing.T) {
 	if mode == "" {
 		return
 	}
+	if mode == "lease-only" {
+		// Ordinary opens serialize on the management lock. Grab just the
+		// writer lease to test a competing holder during a confirmed steal.
+		f, err := acquireWriterFile("shared")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		fmt.Println("ready")
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		return
+	}
 	// An empty GMH_LEASE_ROOT keeps the historical helper binding: older
 	// tests open "shared" with New, which records the helper's own directory.
 	workspace := os.Getenv("GMH_LEASE_ROOT")

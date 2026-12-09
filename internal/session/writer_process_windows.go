@@ -38,14 +38,14 @@ func writerProcessIdentity(pid int) (string, error) {
 func identityFromHandle(h syscall.Handle) (string, error) {
 	created, err := processCreationFiletime(h)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read process creation time: %w", err)
 	}
 	if created == 0 {
 		return "", fmt.Errorf("process creation time is unset")
 	}
 	image, err := processImagePath(h)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read process image path: %w", err)
 	}
 	if image == "" {
 		return "", fmt.Errorf("process image path is empty")
@@ -56,8 +56,8 @@ func identityFromHandle(h syscall.Handle) (string, error) {
 // writerOwnership reports whether the recorded process is still the owner.
 // proven is false when the PID cannot be queried. A PID that does not exist
 // (OpenProcess ERROR_INVALID_PARAMETER) is a dead owner and may be taken.
-// A query that fails for any other reason refuses the steal. Identity and
-// liveness use the same handle so the process cannot be replaced between them.
+// A failed query never authorizes termination. Identity and liveness use
+// the same handle so the process cannot be replaced between them.
 func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 	if owner.PID <= 0 || owner.ProcessStarted == "" {
 		return false, false, nil
@@ -67,7 +67,7 @@ func writerOwnership(owner LockOwner) (alive, proven bool, err error) {
 		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
 			return false, true, nil
 		}
-		return false, false, err
+		return false, false, fmt.Errorf("open process for identity query: %w", err)
 	}
 	defer syscall.CloseHandle(h)
 	identity, err := identityFromHandle(h)
@@ -90,7 +90,7 @@ func terminateWriterProcess(owner LockOwner) error {
 		if errno, ok := err.(syscall.Errno); ok && errno == syscall.Errno(87) {
 			return errWriterExited
 		}
-		return err
+		return fmt.Errorf("open process for termination: %w", err)
 	}
 	defer syscall.CloseHandle(h)
 	identity, err := identityFromHandle(h)
@@ -98,7 +98,7 @@ func terminateWriterProcess(owner LockOwner) error {
 		if exited, waitErr := writerExited(h); waitErr == nil && exited {
 			return errWriterExited
 		}
-		return err
+		return fmt.Errorf("recheck process identity: %w", err)
 	}
 	if identity != owner.ProcessStarted {
 		return fmt.Errorf("process identity changed")
@@ -120,7 +120,7 @@ func terminateWriterProcess(owner LockOwner) error {
 				return errWriterExited
 			}
 		}
-		return callErr
+		return fmt.Errorf("TerminateProcess: %w", callErr)
 	}
 	return nil
 }
@@ -132,7 +132,7 @@ func escalateWriterProcess(owner LockOwner) error {
 func writerExited(h syscall.Handle) (bool, error) {
 	event, err := syscall.WaitForSingleObject(h, 0)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("check process exit state: %w", err)
 	}
 	return event == syscall.WAIT_OBJECT_0, nil
 }
