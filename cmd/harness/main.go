@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -121,7 +122,8 @@ func main() {
 		}
 	}
 
-	a, err := app.Setup(app.Params{
+	startupCtx, stopStartup := signal.NotifyContext(context.Background(), os.Interrupt)
+	a, err := app.SetupContext(startupCtx, app.Params{
 		Root:                         *root,
 		WorkspaceTrust:               *workspaceTrust,
 		Mode:                         *mode,
@@ -145,6 +147,7 @@ func main() {
 		Images:                       images,
 		Files:                        files,
 	})
+	stopStartup()
 	if err != nil {
 		fatal(err)
 	}
