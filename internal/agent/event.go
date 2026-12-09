@@ -30,6 +30,8 @@ const (
 	EventLLMRequest  EventKind = "llm_request"
 	EventToolStart   EventKind = "tool_start"
 	EventToolEnd     EventKind = "tool_end"
+	// EventSubtaskStarted publishes the cancellable invocation and its transcript.
+	EventSubtaskStarted EventKind = "subtask_started"
 	// EventApproval fires when the loop pauses for a tool approval.
 	// Text carries the approval prompt. The answer itself is visible
 	// in the following ToolEnd (denied) or ToolStart/ToolEnd (approved).

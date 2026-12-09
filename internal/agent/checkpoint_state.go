@@ -167,7 +167,7 @@ func (c *Config) checkpointSources(view []llm.Message) ([]llm.Message, error) {
 	if c.Session == nil {
 		return session.ImageReferences(view)
 	}
-	saved, err := session.Load(c.Session.ID)
+	saved, err := c.Session.Load()
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,10 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 		if o := m.Observation; o != nil {
 			info.name, info.fingerprint, info.command, info.cwd = o.Tool, o.Fingerprint, o.Command, o.Cwd
 			d.Jobs = append(d.Jobs, o.Jobs...)
-			if o.OutputFile != "" {
+			if m.Kind == session.SubtaskResultKind && o.OutputFile != "" {
+				d.Artifacts = append(d.Artifacts, checkpoint.Artifact{Kind: "transcript", Path: o.OutputFile, Source: source})
+				d.Decisions = append(d.Decisions, checkpoint.Text{Source: source, Content: m.Content})
+			} else if o.OutputFile != "" {
 				d.Artifacts = append(d.Artifacts, checkpoint.Artifact{Kind: "tool_output", Path: o.OutputFile, Source: source})
 			}
 			for _, job := range o.Jobs {

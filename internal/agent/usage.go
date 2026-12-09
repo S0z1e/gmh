@@ -11,13 +11,21 @@ import (
 	"minimalharness/internal/session"
 )
 
+func (c *Config) usageStore() *session.Store {
+	if c.parent != nil {
+		return c.parent.Session
+	}
+	return c.Session
+}
+
 // Accounting runs even when request diagnostics are disabled. Persist exactly
 // the observed attempt before another request or tool action can begin.
 func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace) {
 	c.usageAttempts++
 	invalid := trace.Usage != nil && !trace.Usage.Valid()
 	failed := trace.Outcome != "complete" || trace.TransientFailure() || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden
-	if c.Session == nil {
+	store := c.usageStore()
+	if store == nil {
 		if !trace.RejectedBeforeInference() {
 			c.recordBudgetUsage(trace.Usage, trace.StartedAt, trace.TokensComplete, trace.PriceCountsComplete, failed)
 		}
@@ -33,7 +41,7 @@ func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestT
 			}
 		}
 	}
-	err := c.Session.RecordUsage(record)
+	err := store.RecordUsage(record)
 	quarantined := false
 	if errors.Is(err, session.ErrInvalidProviderUsage) {
 		// The journal kept the attempt and dropped its counters. The tracker
@@ -162,6 +170,10 @@ func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
 }
 
 func (c *Config) requestContext(ctx context.Context, operation string, attempt int, spent *llm.Usage) context.Context {
+	store := c.usageStore()
+	if c.parent != nil {
+		operation = "Subtask " + operation
+	}
 	requestCtx := llm.WithRequestObserver(ctx, func(trace llm.RequestTrace) {
 		if trace.Usage != nil && trace.Usage.Valid() && spent.CanAdd(*trace.Usage) {
 			spent.Add(*trace.Usage)
@@ -185,10 +197,10 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 		}
 	})
 	requestCtx = llm.WithRequestStart(requestCtx, func(trace llm.RequestTrace) error {
-		if c.Session == nil {
+		if store == nil {
 			return nil
 		}
-		if err := c.Session.BeginUsageAttempt(trace.ID); err != nil {
+		if err := store.BeginUsageAttempt(trace.ID); err != nil {
 			// Typed so Summarize can tell a pre-dispatch gate failure from a
 			// callback that ran and simply reported no usage.
 			c.persistErr = &usageGateError{fmt.Errorf("save pending provider usage attempt: %w", err)}
@@ -201,14 +213,14 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 	// Suppression still drops the attempt before the completed-attempt observer.
 	// A failure before the marker exists leaves no note: there is nothing to reconcile.
 	requestCtx = llm.WithRequestAbort(requestCtx, func(id string) {
-		if c.Session == nil || id == "" {
+		if store == nil || id == "" {
 			return
 		}
 		var marker *session.ErrPendingUsageMarker
 		if c.persistErr != nil && !errors.As(c.persistErr, &marker) {
 			return
 		}
-		if err := c.Session.MarkUsageNotDispatched(id); err != nil {
+		if err := store.MarkUsageNotDispatched(id); err != nil {
 			c.notePersistErr(fmt.Errorf("record not-dispatched provider usage: %w", err))
 		}
 	})

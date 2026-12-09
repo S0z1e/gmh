@@ -16,6 +16,49 @@ import (
 const artifactRetention = 7 * 24 * time.Hour
 const maxRetentionScanBytes = 512 << 20
 
+// Child histories can be the only remaining references to an image. Include
+// their transcripts and recovery fragments in the same bounded scan as sessions.
+func retentionPaths() ([]string, error) {
+	entries, err := artifactEntries()
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	remaining := maxArtifactScan - len(entries)
+	for _, entry := range entries {
+		path := filepath.Join(Dir(), entry.Name())
+		paths = append(paths, path)
+		if !entry.IsDir() || ValidateSessionID(entry.Name()) != nil {
+			continue
+		}
+		dir := filepath.Join(path, subtaskDir)
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !st.IsDir() {
+			return nil, fmt.Errorf("subtask transcript directory must not be an alias: %s", dir)
+		}
+		f, err := os.OpenFile(dir, os.O_RDONLY|metadataReadFlags, 0)
+		if err != nil {
+			return nil, err
+		}
+		children, err := readArtifactEntries(f, remaining)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		remaining -= len(children)
+		for _, child := range children {
+			paths = append(paths, filepath.Join(dir, child.Name()))
+		}
+	}
+	return paths, nil
+}
+
 type PruneReport struct {
 	DeletedBlobs      int   `json:"deleted_blobs"`
 	ReclaimedBytes    int64 `json:"reclaimed_bytes"`
@@ -93,7 +136,7 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 	} else if !os.IsNotExist(err) {
 		return report, err
 	}
-	entries, err := artifactEntries()
+	paths, err := retentionPaths()
 	if err != nil {
 		return report, err
 	}
@@ -106,17 +149,15 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 		return nil
 	}
 	var scanned int64
-	for _, entry := range entries {
+	for _, path := range paths {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		name := entry.Name()
 		// Recovery fragments may contain a reference that never reached a complete
 		// record. Refuse an uncertain scan rather than guessing what it contained.
-		if filepath.Ext(name) != ".jsonl" && filepath.Ext(name) != ".bak" {
+		if filepath.Ext(path) != ".jsonl" && filepath.Ext(path) != ".bak" {
 			continue
 		}
-		path := filepath.Join(Dir(), name)
 		if err := checkTranscriptPath(path); err != nil {
 			return report, err
 		}
