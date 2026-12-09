@@ -339,6 +339,11 @@ func confirmFrom(scanner *input.Lines, out io.Writer, ctx context.Context, id st
 // being swallowed by the scanner's read-ahead.
 func askFromScanner(scanner *input.Lines) func(agent.ApprovalRequest) (bool, error) {
 	return func(req agent.ApprovalRequest) (bool, error) {
+		release, err := scanner.BeginPrompt(req.Context)
+		if err != nil {
+			return false, err
+		}
+		defer release()
 		fmt.Printf("%s [y/N] ", req.Prompt())
 		line, err := scanner.Read(req.Context)
 		if err != nil {
@@ -354,6 +359,11 @@ func askFromScanner(scanner *input.Lines) func(agent.ApprovalRequest) (bool, err
 // same buffered-stdin reason.
 func confirmContinuationFromScanner(scanner *input.Lines) func(agent.ContinuationRequest) (agent.ContinuationDecision, error) {
 	return func(req agent.ContinuationRequest) (agent.ContinuationDecision, error) {
+		release, err := scanner.BeginPrompt(req.Context)
+		if err != nil {
+			return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, err
+		}
+		defer release()
 		fmt.Printf("Repeated tool call: %s %s was requested %d times with identical input. Continue once (o), always this session (s), or stop (d)? [o/s/d] ", req.ToolName, req.InputPreview, req.RepeatCount)
 		line, err := scanner.Read(req.Context)
 		if err != nil {
@@ -373,6 +383,11 @@ func confirmContinuationFromScanner(scanner *input.Lines) func(agent.Continuatio
 // askQuestionFromScanner is the plain CLI's ask_user prompt.
 func askQuestionFromScanner(scanner *input.Lines) func(agent.QuestionRequest) (agent.QuestionAnswers, error) {
 	return func(req agent.QuestionRequest) (agent.QuestionAnswers, error) {
+		release, err := scanner.BeginPrompt(req.Context)
+		if err != nil {
+			return agent.QuestionAnswers{}, err
+		}
+		defer release()
 		var answers []agent.QuestionAnswer
 		for i, q := range req.Questions {
 			if q.Header != "" {

@@ -72,7 +72,7 @@ func (c *Config) CancelSubtask(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	child := s.byID[id]
-	if child == nil || child.cancel == nil {
+	if child == nil || child.cancel == nil || child.ctx.Err() != nil {
 		return false
 	}
 	child.Status = "cancelling"

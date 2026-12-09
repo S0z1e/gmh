@@ -44,6 +44,11 @@ func (c *Config) ask(ctx context.Context, req ApprovalRequest) (bool, error) {
 	if c.Ask != nil {
 		return c.Ask(req)
 	}
+	release, err := defaultPromptInput.BeginPrompt(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	fmt.Printf("%s [y/N] ", req.Prompt())
 	line, err := defaultPromptInput.Read(ctx)
 	if err != nil {

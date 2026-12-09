@@ -21,34 +21,40 @@ func TestBackgroundSubtasksRecoverByInvocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	launch := func(id string) SubtaskResult {
+	launch := func(id string) (SubtaskResult, *Store) {
 		t.Helper()
 		child, err := store.NewSubtask()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := child.Close(); err != nil {
-			t.Fatal(err)
-		}
+		t.Cleanup(func() { _ = child.Close() })
 		// Providers may reuse a call ID in a later batch.
 		call := llm.ToolCall{ID: "call", Type: "function", Function: llm.FunctionCall{Name: "delegate", Arguments: "{}"}}
 		appendMessage(llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{call}})
 		r := SubtaskResult{InvocationID: id, Status: "running", Transcript: child.Path}
 		appendMessage(llm.Message{Role: "tool", Kind: SubtaskStartedKind, ToolCallID: call.ID,
 			InvocationID: id, Content: r.Text(), Observation: &llm.ToolObservation{Tool: "delegate", OutputFile: child.Path}})
-		return r
+		return r, child
 	}
-	first, second := launch("first"), launch("second")
+	first, _ := launch("first")
+	second, fast := launch("second")
 	if err := store.MarkCompact("two investigations started"); err != nil {
 		t.Fatal(err)
 	}
 	second.Status, second.Result = "completed", "answer from the faster child"
+	if err := fast.FinalizeSubtask(second); err != nil {
+		t.Fatal(err)
+	}
 	appendMessage(second.BackgroundDelivery())
-	third := launch("third")
+	third, thirdStore := launch("third")
+	third.Status, third.Result = "completed", "saved before parent delivery"
+	if err := thirdStore.FinalizeSubtask(third); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	first.Status, third.Status = "interrupted", "interrupted"
+	first.Status = "interrupted"
 	want := map[string]SubtaskResult{first.InvocationID: first, second.InvocationID: second, third.InvocationID: third}
 	var size int64
 	for i := range 2 {
@@ -69,7 +75,7 @@ func TestBackgroundSubtasksRecoverByInvocation(t *testing.T) {
 			if err := json.Unmarshal([]byte(m.Content), &r); err != nil {
 				t.Fatal(err)
 			}
-			if m.Role != "user" || r != want[m.InvocationID] || seen[m.InvocationID] || m.Observation.Recovery != (r.Status == "interrupted") {
+			if m.Role != "user" || r != want[m.InvocationID] || seen[m.InvocationID] || m.Observation.Recovery != (r.InvocationID != second.InvocationID) {
 				t.Fatalf("unexpected recovered receipt %+v, report %+v", m, r)
 			}
 			seen[m.InvocationID] = true

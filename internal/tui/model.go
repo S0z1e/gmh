@@ -311,6 +311,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.approval = msg.Request
 		m.approvalScroll = 0
 		return m, nil
+	case dismissApprovalMsg:
+		if m.approval == msg.request {
+			m.approval = nil
+		}
+		return m, nil
 	case MetaUpdateMsg:
 		m.sessionTokens = msg.Tokens
 		m.usageUnavailable = msg.UsageUnavailable
