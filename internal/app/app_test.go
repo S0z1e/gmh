@@ -1160,7 +1160,7 @@ harness.on("context", (e) => {
 
 // session_start fires when a session becomes current (NewSession,
 // LoadSession), session_switch fires when the id changes, and
-// neither fires at Setup or on ResetSession (/clear).
+// neither fires at Setup or on ResetSession.
 func TestSessionEventsFireOnNewAndLoad(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OPENAI_API_KEY", "test-key")
@@ -1214,7 +1214,7 @@ harness.on("session_switch", (e) => { harness.writeFile("switch-" + e.previous +
 	if _, err := os.Stat(filepath.Join(dataDir, "switch-"+firstID+"-to-"+firstID+".txt")); !os.IsNotExist(err) {
 		t.Fatal("same-session load fired session_switch")
 	}
-	// ResetSession (/clear) fires neither event.
+	// ResetSession fires neither event.
 	r := &Runner{App: a, Print: func(format string, args ...any) {}}
 	before := countFiles()
 	if _, err := r.ResetSession(); err != nil {
