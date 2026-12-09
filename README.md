@@ -67,7 +67,7 @@ Then run it in the project you want it to work in:
 ./harness -root /path/to/project
 
 # One task, headless, then exit:
-./harness -p -root /path/to/project "look at this project and add a test"
+./harness -root /path/to/project -p "look at this project and add a test"
 
 # Resume a session:
 ./harness --resume <session-id> -root /path/to/project
