@@ -944,7 +944,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	// overridden, auto-compaction, finite turn/session budgets, and the
 	// doom-loop / blocked guards still apply. When a finite cap hits, the loop
 	// runs one budget-aware, tool-free grace call and settles with max_turns.
-	guidanceState := newGuidanceTurn(c.Exec)
+	guidanceState := c.newGuidanceTurn()
 	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
 	msgs = WithoutHistoricalGuidance(msgs)
 	receiveSteering := func(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
@@ -2082,6 +2082,10 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	defer func() { c.MaxLLMAttempts = prevAttempts }()
 	graceCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	if c.parent != nil {
+		msgs = slices.Clone(msgs)
+		msgs[0].Content = investigationPrompt(nil)
+	}
 	instructionMsg := llm.Message{Role: "user", Content: instruction}
 	graceMsgs := append(msgs[:len(msgs):len(msgs)], instructionMsg)
 	var total llm.Usage
