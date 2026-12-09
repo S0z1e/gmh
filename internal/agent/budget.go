@@ -66,8 +66,11 @@ type turnResources struct {
 }
 
 func (c *Config) startBudget(parent context.Context) (context.Context, context.CancelFunc, error) {
-	if c.parent != nil {
-		return parent, func() {}, c.budgetRequest()
+	if c.worker != nil {
+		// Admission and accounting live with the supervisor. Its refusal is
+		// returned before dispatch and settled by this loop in its transcript.
+		c.resources = &turnResources{turnMeter: &turnMeter{parent: parent}}
+		return parent, func() {}, nil
 	}
 	return c.startRequestBudget(parent, false)
 }
@@ -279,6 +282,9 @@ func (r *turnResources) admitLocked(n int64) error {
 }
 
 func (c *Config) budgetRequest() error {
+	if c.worker != nil {
+		return c.worker.meter(c, investigationRequest{Kind: "admit"})
+	}
 	r := c.resources
 	if r == nil || r.tracker == nil {
 		return c.budgetError()
@@ -436,14 +442,20 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 }
 
 func (c *Config) reserveBudgetTools(calls []llm.ToolCall) error {
+	return c.reserveToolCount(int64(len(calls)))
+}
+
+func (c *Config) reserveToolCount(count int64) error {
+	if c.worker != nil {
+		return c.worker.meter(c, investigationRequest{Kind: "reserve", Count: count})
+	}
 	if r := c.resources; r != nil && r.tracker != nil {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		n := int64(len(calls))
-		if err := r.admitLocked(n); err != nil {
+		if err := r.admitLocked(count); err != nil {
 			return err
 		}
-		if err := r.tracker.ReserveAdmittedTools(r.child, n); err != nil {
+		if err := r.tracker.ReserveAdmittedTools(r.child, count); err != nil {
 			r.failure = err
 			return err
 		}

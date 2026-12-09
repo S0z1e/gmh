@@ -148,6 +148,7 @@ type Plugin struct {
 	Version     string
 	Dir         string
 	DataDir     string
+	program     HookProgram
 
 	rt           *moejs.Runtime
 	mu           sync.Mutex // serialises calls into this runtime (a runtime runs on one goroutine; only Interrupt is concurrent-safe)
@@ -226,6 +227,8 @@ type Registry struct {
 	// infos is the discovery outcome: one entry per plugin directory
 	// found, in directory order (loaded, disabled, or skipped).
 	infos []Info
+	// An investigation uses only the programs admitted by the parent.
+	isolated bool
 }
 
 // Info is what Load discovered about one plugin directory: a loaded
@@ -480,16 +483,22 @@ func loadEntry(ctx context.Context, reg *Registry, dir string, m Manifest) (*Plu
 	if err != nil {
 		return nil, fmt.Errorf("read entry %q: %w", m.Entry, err)
 	}
+	return loadProgram(ctx, reg, dir, HookProgram{Manifest: m, Source: string(src)})
+}
+
+func loadProgram(ctx context.Context, reg *Registry, dir string, program HookProgram) (*Plugin, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	m := program.Manifest
 	var mod *moejs.Module
-	if ext == ".ts" {
+	var err error
+	if strings.EqualFold(filepath.Ext(m.Entry), ".ts") {
 		// CompileTS strips types only: runtime-only TS (enum,
 		// namespaces, parameter properties) fails here.
-		mod, err = moejs.CompileTS(m.Entry, string(src))
+		mod, err = moejs.CompileTS(m.Entry, program.Source)
 	} else {
-		mod, err = moejs.Compile(m.Entry, string(src))
+		mod, err = moejs.Compile(m.Entry, program.Source)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("compile entry %q: %w", m.Entry, err)
@@ -529,6 +538,10 @@ func loadEntry(ctx context.Context, reg *Registry, dir string, m Manifest) (*Plu
 		return nil, err
 	}
 	p.loading = false
+	if p.hasToolCallHook || p.hasToolResultHook || p.hasStopHook {
+		program.ToolCall, program.ToolResult, program.Stop = p.hasToolCallHook, p.hasToolResultHook, p.hasStopHook
+		p.program = program
+	}
 	loaded = true
 	return p, nil
 }
@@ -1373,6 +1386,9 @@ func (p *Plugin) publishRestart(kind restartKind) {
 // is discarded instead of installed after the caller has moved on.
 // The caller holds p.mu.
 func (p *Plugin) restartLocked(ctx context.Context) error {
+	if p.registry != nil && p.registry.isolated {
+		return fmt.Errorf("cannot reload an investigation plugin from the workspace")
+	}
 	// An already-cancelled caller has nothing to race against. Starting a
 	// load here would only add a goroutine that the caller cannot use.
 	if err := ctx.Err(); err != nil {
@@ -1605,6 +1621,7 @@ func (p *Plugin) finishRestart(done <-chan loadResult, cancel context.CancelFunc
 }
 
 func (p *Plugin) installRestartLocked(fresh *Plugin, now time.Time) {
+	p.program = fresh.program
 	p.restartTimes = append(p.restartTimes, now)
 	p.restarts++
 	p.rt = fresh.rt

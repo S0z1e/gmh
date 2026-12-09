@@ -14,14 +14,15 @@ import (
 )
 
 func TestRPCBackgroundSubtasks(t *testing.T) {
-	for _, abort := range []bool{false, true} {
-		t.Run(map[bool]string{false: "cancel_one", true: "abort_and_switch"}[abort], func(t *testing.T) {
+	for _, action := range []string{"fast_first", "cancel_first", "abort_and_switch"} {
+		t.Run(action, func(t *testing.T) {
+			abort := action == "abort_and_switch"
 			const timeout = 15 * time.Second
 			a, runner, _ := setupTestApp(t, "auto", []fakeStep{{kind: "text", text: "unused"}})
 			oldSession := a.Store.ID
 			slowStarted, fastStarted := make(chan struct{}), make(chan struct{})
 			parentAdvanced, releaseFast := make(chan struct{}), make(chan struct{})
-			fastSeen := make(chan struct{})
+			firstSeen := make(chan struct{})
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct{ Messages []llm.Message }
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -86,7 +87,7 @@ func TestRPCBackgroundSubtasks(t *testing.T) {
 						close(parentAdvanced)
 						answer = "waiting for findings"
 					case receipts == 1:
-						close(fastSeen)
+						close(firstSeen)
 						answer = "received the first finding"
 					default:
 						answer = "parent finished with both findings"
@@ -140,21 +141,40 @@ func TestRPCBackgroundSubtasks(t *testing.T) {
 				d.send(map[string]any{"id": "abort", "type": "abort"})
 				d.waitForResponse("abort", timeout)
 			} else {
-				close(releaseFast)
+				cancelSlow := func() {
+					t.Helper()
+					r := d.query(t, "cancel", "cancel_subtask", map[string]any{"invocation_id": slow})
+					if r["cancelled"] != true {
+						t.Fatalf("failed to cancel slow child: %v", r)
+					}
+				}
+				first, remaining := fast, slow
+				if action == "cancel_first" {
+					first, remaining = slow, fast
+					cancelSlow()
+				} else {
+					close(releaseFast)
+				}
 				e := d.waitFor("subtask_done", timeout)
-				if e["invocation_id"] != fast || e["status"] != "completed" || !strings.Contains(e["output"].(string), "finding from the fast child") {
-					t.Fatalf("fast child waited behind sibling or lost result: %v", e)
+				if e["invocation_id"] != first || e["status"] != want[first] {
+					t.Fatalf("wrong first receipt: %v", e)
 				}
 				select {
-				case <-fastSeen:
+				case <-firstSeen:
 				case <-time.After(timeout):
-					t.Fatal("parent did not receive the fast finding while its sibling was running")
+					t.Fatal("parent did not receive the first receipt while its sibling was running")
 				}
-				if r := d.query(t, "stale", "cancel_subtask", map[string]any{"invocation_id": fast}); r["cancelled"] != false {
+				if r := d.query(t, "stale", "cancel_subtask", map[string]any{"invocation_id": first}); r["cancelled"] != false {
 					t.Fatalf("accepted stale ID: %v", r)
 				}
-				if r := d.query(t, "cancel", "cancel_subtask", map[string]any{"invocation_id": slow}); r["cancelled"] != true {
-					t.Fatalf("failed to cancel slow child: %v", r)
+				live := d.query(t, "sibling", "subtasks", nil)["subtasks"].([]any)
+				if len(live) != 1 || live[0].(map[string]any)["invocation_id"] != remaining || live[0].(map[string]any)["status"] != "running" {
+					t.Fatalf("unexpected sibling status: %v", live)
+				}
+				if action == "cancel_first" {
+					close(releaseFast)
+				} else {
+					cancelSlow()
 				}
 			}
 			settled := d.waitFor("agent_settled", timeout)
@@ -181,6 +201,9 @@ func TestRPCBackgroundSubtasks(t *testing.T) {
 				var r session.SubtaskResult
 				if err := json.Unmarshal([]byte(m.Content), &r); err != nil || r.Status != want[m.InvocationID] || r.InvocationID != m.InvocationID {
 					t.Fatalf("unexpected receipt %+v, err=%v", m, err)
+				}
+				if m.InvocationID == fast && !abort && r.Result != "finding from the fast child" {
+					t.Fatalf("lost completed finding: %+v", r)
 				}
 				delete(want, m.InvocationID)
 			}

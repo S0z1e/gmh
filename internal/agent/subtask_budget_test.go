@@ -2,15 +2,15 @@ package agent
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
-	"testing/synctest"
-	"time"
 
 	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/llm"
@@ -196,52 +196,53 @@ func TestDelegateIncompleteUsageKeepsParentMeteringPolicy(t *testing.T) {
 }
 
 func TestDelegateDeadlineInterruptsStalledProvider(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c := subtaskConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(10)})
-		start := time.Now()
-		requests := 0
-		var id string
-		c.OnEvent = func(e Event) {
-			if e.Kind == EventSubtaskStarted {
-				id = e.InvocationID
+	// Use a real provider connection because the investigation runs in its
+	// own process. Its half-turn deadline leaves time for a parent follow-up.
+	c := subtaskConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(4)})
+	var requests atomic.Int32
+	started := make(chan string, 1)
+	c.OnEvent = func(e Event) {
+		if e.Kind == EventSubtaskStarted {
+			started <- e.InvocationID
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch requests.Add(1) {
+		case 1:
+			fmt.Fprint(w, delegateSSE())
+		case 2:
+			<-r.Context().Done()
+		case 3:
+			if !strings.Contains(string(body), "child_deadline") {
+				t.Errorf("parent did not receive the timeout: %s", body)
 			}
+			fmt.Fprint(w, textSSE("parent done"))
+		default:
+			t.Error("unexpected provider request")
 		}
-		c.Client = fakeBudgetClient(func(r *http.Request) (*http.Response, error) {
-			requests++
-			switch requests {
-			case 1:
-				return budgetResponse(delegateSSE()), nil
-			case 2:
-				<-r.Context().Done()
-				if time.Since(start) != 5*time.Second {
-					t.Errorf("child deadline elapsed after %v", time.Since(start))
-				}
-				if id == "" || c.CancelSubtask(id) {
-					t.Error("a late cancellation could replace the deadline")
-				}
-				return nil, r.Context().Err()
-			case 3:
-				body, err := io.ReadAll(r.Body)
-				if err != nil || !strings.Contains(string(body), "child_deadline") {
-					t.Errorf("parent did not receive the timeout: %s %v", body, err)
-				}
-				return budgetResponse(textSSE("parent done")), nil
-			default:
-				return nil, errors.New("unexpected provider request")
-			}
-		})
-		text, usage, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
-		if err != nil || text != "parent done" || requests != 3 || usage.TotalTokens != 38 {
-			t.Fatalf("requests=%d text=%q usage=%+v err=%v", requests, text, usage, err)
-		}
-		if r := savedSubtask(t, c); r.Status != "failed" || r.Reason != "child_deadline" {
-			t.Fatalf("unexpected receipt: %+v", r)
-		}
-		totals, err := c.Session.UsageTotals()
-		if err != nil || totals.Attempts != 3 || totals.UnreportedAttempts != 1 || totals.Usage.TotalTokens != 38 {
-			t.Fatalf("stalled request accounting: %+v %v", totals, err)
-		}
-	})
+	}))
+	defer srv.Close()
+	c.Client = &llm.Client{API: "chat", APIKey: "fake", Model: "fake", BaseURL: srv.URL}
+	text, usage, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "investigate"}})
+	if err != nil || text != "parent done" || requests.Load() != 3 || usage.TotalTokens != 38 {
+		t.Fatalf("requests=%d text=%q usage=%+v err=%v", requests.Load(), text, usage, err)
+	}
+	if id := <-started; id == "" || c.CancelSubtask(id) {
+		t.Fatal("late cancellation replaced the deadline")
+	}
+	if r := savedSubtask(t, c); r.Status != "failed" || r.Reason != "child_deadline" {
+		t.Fatalf("unexpected receipt: %+v", r)
+	}
+	totals, err := c.Session.UsageTotals()
+	if err != nil || totals.Attempts != 3 || totals.UnreportedAttempts != 1 || totals.Usage.TotalTokens != 38 {
+		t.Fatalf("stalled request accounting: %+v %v", totals, err)
+	}
 }
 
 func TestDelegateCancellationRacingCompletion(t *testing.T) {

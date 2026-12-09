@@ -31,7 +31,7 @@ import (
 const DefaultMaxSteps = 50
 
 type Config struct {
-	parent         *Config // set only on a delegated investigation
+	worker         *investigationPeer
 	activeSubtasks activeSubtasks
 	background     *backgroundSubtasks
 	eventMu        sync.Mutex
@@ -116,8 +116,8 @@ type Config struct {
 
 // ApprovalMode returns the current approval policy safely across goroutines.
 func (c *Config) ApprovalMode() string {
-	if c.parent != nil {
-		return c.parent.ApprovalMode()
+	if c.worker != nil {
+		return c.worker.call(investigationRequest{Kind: "approval_mode"}).Mode
 	}
 	c.modeMu.RLock()
 	m := c.Mode
@@ -964,7 +964,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	// overridden, auto-compaction, finite turn/session budgets, and the
 	// doom-loop / blocked guards still apply. When a finite cap hits, the loop
 	// runs one budget-aware, tool-free grace call and settles with max_turns.
-	guidanceState := newGuidanceTurn(c.Exec)
+	guidanceState := c.newGuidanceTurn()
 	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
 	msgs = WithoutHistoricalGuidance(msgs)
 	receiveSteering := func(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
@@ -1755,7 +1755,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				}
 				// A delegated child with no prompt returns control to the
 				// parent, which may still have permitted work to do.
-				if c.parent != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
+				if c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
 					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
 				}
 				if err != nil && !timedOut {
@@ -1995,7 +1995,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			c.persist(result)
 			if c.persistErr != nil {
 				if background != nil {
-					c.noteStorageErr(background.child.Session.Close())
+					c.noteStorageErr(background.store.Close())
 				}
 				return lastText, total, c.persistErr
 			}
@@ -2130,6 +2130,10 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	defer func() { c.MaxLLMAttempts = prevAttempts }()
 	graceCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
+	if c.worker != nil {
+		msgs = slices.Clone(msgs)
+		msgs[0].Content = investigationPrompt(nil)
+	}
 	instructionMsg := llm.Message{Role: "user", Content: instruction}
 	graceMsgs := append(msgs[:len(msgs):len(msgs)], instructionMsg)
 	var total llm.Usage

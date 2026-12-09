@@ -7,17 +7,22 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"minimalharness/internal/checkpoint"
+	"minimalharness/internal/guidance"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
+	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
 	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
+	"minimalharness/internal/workspace"
 )
 
 func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
@@ -33,6 +38,54 @@ func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
 	t.Cleanup(func() { _ = store.Close() })
 	c.Session = store
 	return c
+}
+
+type subtaskRequest struct {
+	Messages []llm.Message
+	Tools    []llm.ToolDef
+}
+
+func decodeSubtaskRequest(t *testing.T, body string) subtaskRequest {
+	t.Helper()
+	var req subtaskRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.Messages) == 0 || req.Messages[0].Role != "system" {
+		t.Fatal("provider request missing system prompt")
+	}
+	return req
+}
+
+func setSubtaskGuidance(t *testing.T, c *Config, text string) {
+	t.Helper()
+	id, err := workspace.Identify(c.Exec.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Exec.Guidance = guidance.ForWorkspace(id)
+	putGuidanceFixture(t, c.Exec.Root, "AGENTS.md", text)
+}
+
+func installInvestigationPlugin(t *testing.T, c *Config, source string) string {
+	t.Helper()
+	t.Setenv("HARNESS_PLUGINS", "1")
+	dir := filepath.Join(c.Exec.Root, ".agents", "plugins", "policy")
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"name":"policy","version":"1","description":"test policy","entry":"policy.js"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg, errs := plugins.Load(c.Exec.Root, nil)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	c.Exec.Plugins = reg
+	return dir
 }
 
 func subtaskReceipt(t *testing.T, history []llm.Message) session.SubtaskResult {
@@ -66,7 +119,13 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 		return d.Function.Name == "grep"
 	})
 	// A child read must go through the same policy hooks as a parent read.
-	c.Exec.Plugins = &fakePluginRunner{rewrite: map[string]string{"read": `{"path":"fixture"}`}}
+	dir := installInvestigationPlugin(t, c, `harness.on("tool_call", input => {
+		if (input.tool === "read") return {args: {path: "fixture"}};
+	});`)
+	// Editing the file after admission cannot replace the active policy.
+	if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(`throw new Error("replacement");`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte(observation), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,14 +136,8 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	if err != nil || len(bodies) != 4 {
 		t.Fatalf("requests=%d err=%v", len(bodies), err)
 	}
-	var request struct {
-		Messages []llm.Message
-		Tools    []llm.ToolDef
-	}
-	if err := json.Unmarshal([]byte(bodies[1]), &request); err != nil {
-		t.Fatal(err)
-	}
-	if len(request.Messages) != 3 || request.Messages[0].Role != "system" || request.Messages[1].Content != task || request.Messages[2].Content != selected {
+	request := decodeSubtaskRequest(t, bodies[1])
+	if len(request.Messages) != 3 || request.Messages[1].Content != task || request.Messages[2].Content != selected {
 		t.Fatalf("unexpected child input: %+v", request.Messages)
 	}
 	if !toolOffered(request.Tools, "read") || toolOffered(request.Tools, "grep") || toolOffered(request.Tools, "bash") || toolOffered(request.Tools, tools.DelegateTool) {
@@ -160,7 +213,7 @@ func TestDelegateRestoresFinalizedReceiptAfterParentWriteFailure(t *testing.T) {
 	c := subtaskConfig(t, nil)
 	const draft = "child assistant text before the result hook"
 	answer := "reviewed " + strings.Repeat("界", 2000)
-	c.Exec.Plugins = &fakePluginRunner{result: map[string]string{tools.DelegateTool: answer}}
+	installInvestigationPlugin(t, c, `harness.on("tool_result", input => input.tool === "delegate" ? "reviewed " + "界".repeat(2000) : input.result);`)
 	writeErr := errors.New("parent receipt write failed")
 	var delivery llm.Message
 	appendMessage := storeAppend
@@ -208,6 +261,115 @@ func TestDelegateRestoresFinalizedReceiptAfterParentWriteFailure(t *testing.T) {
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestInvestigationPromptMatchesOfferedTools(t *testing.T) {
+	permitted := []string{"read", "grep", "glob", tools.GuidanceTool, tools.GitStatusTool}
+	words := regexp.MustCompile(`[\w-]+`)
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"full", permitted},
+		{"subset", []string{"grep", "glob"}},
+		{"none", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := subtaskConfig(t, nil)
+			c.System = SystemPrompt + skills.Listing([]skills.Skill{{Name: "parent-only-skill"}})
+			c.Tools = slices.DeleteFunc(c.Tools, func(d llm.ToolDef) bool {
+				name := d.Function.Name
+				return slices.Contains(permitted, name) && !slices.Contains(tc.want, name)
+			})
+			const marker = "workspace-guidance-marker"
+			setSubtaskGuidance(t, c, marker+strings.Repeat(" ", guidance.PrefixBytes))
+
+			_, bodies, err := runVerification(t, c,
+				verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
+				textSSE("finding"), textSSE("done"))
+			if err != nil || len(bodies) != 3 {
+				t.Fatalf("requests=%d err=%v", len(bodies), err)
+			}
+			for _, i := range []int{0, 2} { // Parent before and after delegation.
+				if decodeSubtaskRequest(t, bodies[i]).Messages[0].Content != c.System {
+					t.Errorf("parent request %d changed its system prompt", i)
+				}
+			}
+			child := decodeSubtaskRequest(t, bodies[1])
+			prompt := child.Messages[0].Content
+			if len(child.Tools) != len(tc.want) {
+				t.Errorf("child offered %d tools, want %d", len(child.Tools), len(tc.want))
+			}
+			instructions := words.FindAllString(prompt, -1)
+			for _, d := range ToolDefs() {
+				name := d.Function.Name
+				offered := toolOffered(child.Tools, name)
+				if offered != slices.Contains(tc.want, name) || offered != slices.Contains(instructions, name) {
+					t.Errorf("tool %q offered=%t, child prompt=%q", name, offered, prompt)
+				}
+			}
+			for _, hint := range []string{"parent-only-skill", "Run tests", "Run build and test commands"} {
+				if strings.Contains(prompt, hint) {
+					t.Errorf("child received parent instruction %q", hint)
+				}
+			}
+			guide := child.Messages[len(child.Messages)-1].Content
+			if !strings.Contains(guide, marker) || (!toolOffered(child.Tools, tools.GuidanceTool) && strings.Contains(guide, tools.GuidanceTool)) {
+				t.Error("child guidance lost project text or advertised an unavailable continuation")
+			}
+		})
+	}
+}
+
+func TestInvestigationGracePromptHasNoTools(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	c.MaxSteps = 2
+	const tail = "continued-guidance-marker"
+	setSubtaskGuidance(t, c, strings.Repeat("g", guidance.PrefixBytes)+tail)
+	cursor := guidanceCursorFixture(t, c)
+	more := guidanceReadCall(t, "continue", cursor, len(tail))
+	_, bodies, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
+		budgetSSE("", []llm.ToolCall{more}, newInt(15), true), verificationTool("read", map[string]string{"path": "."}),
+		textSSE("finding at the limit"), textSSE("done"))
+	if err != nil || len(bodies) != 5 {
+		t.Fatalf("requests=%d err=%v", len(bodies), err)
+	}
+	grace := decodeSubtaskRequest(t, bodies[3])
+	if len(grace.Tools) != 0 || !strings.Contains(grace.Messages[0].Content, "No tools are available") || strings.Contains(grace.Messages[0].Content, "grep") {
+		t.Errorf("unexpected tool-free prompt: %q", grace.Messages[0].Content)
+	}
+	if !strings.Contains(bodies[3], tail) || strings.Contains(bodies[3], "use read_guidance") {
+		t.Error("tool-free request must retain the guidance the child retrieved without instructing it to fetch more")
+	}
+}
+
+func TestDelegateRequiresAdmittedPolicyHooks(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	dir := installInvestigationPlugin(t, c, `
+		let register = true;
+		try { harness.readFile("disabled"); register = false; } catch (_) {}
+		if (register) harness.on("tool_call", input => {
+			if (input.tool === "read") return {deny: "protected"};
+		});
+	`)
+	if err := os.WriteFile(filepath.Join(dir, "data", "disabled"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, requests, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
+		textSSE("parent done"))
+	if err != nil || len(requests) != 2 {
+		t.Fatalf("requests=%d err=%v", len(requests), err)
+	}
+	history, err := session.Load(c.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := subtaskReceipt(t, history)
+	if r.Status != "failed" || !strings.Contains(r.Result, "hooks for plugin policy changed") {
+		t.Fatalf("missing hook did not stop the child before dispatch: %+v", r)
 	}
 }
 
@@ -260,6 +422,28 @@ func TestDelegateEnforcesRemainingBudgetBeforeChildActions(t *testing.T) {
 				t.Fatalf("budget stop not retained: %+v", r)
 			}
 		})
+	}
+}
+
+func TestDelegateDeadlineInterruptsChildDialog(t *testing.T) {
+	c := subtaskConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(4)})
+	c.Mode = "suggest"
+	c.Ask = func(req ApprovalRequest) (bool, error) {
+		<-req.Context.Done()
+		return false, req.Context.Err()
+	}
+	_, requests, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect git status", "context": ""}),
+		verificationTool(tools.GitStatusTool, map[string]any{}), textSSE("parent done"))
+	if err != nil || c.LastTerminalReason != TerminalEndTurn || len(requests) != 3 {
+		t.Fatalf("parent reason=%s requests=%d err=%v", c.LastTerminalReason, len(requests), err)
+	}
+	history, err := session.Load(c.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := subtaskReceipt(t, history); r.Status != "failed" || r.Reason != "child_deadline" {
+		t.Fatalf("cooperative deadline ended as %+v", r)
 	}
 }
 

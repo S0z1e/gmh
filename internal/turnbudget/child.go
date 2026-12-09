@@ -68,10 +68,10 @@ func (b *Tracker) remainingCapacity() capacity {
 // ChildStop identifies a local stop in the saved delegation result.
 type ChildStop struct {
 	Reason string
-	detail string
+	Detail string
 }
 
-func (e *ChildStop) Error() string { return "delegated investigation: " + e.detail }
+func (e *ChildStop) Error() string { return "delegated investigation: " + e.Detail }
 
 type ChildAllowance struct {
 	parent   *Tracker

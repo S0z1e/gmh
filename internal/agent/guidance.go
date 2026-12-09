@@ -20,12 +20,13 @@ const maxGuidancePreviewBytes = 32 << 10
 // The ledger is local to the current prompt view. A new turn or checkpoint
 // cannot claim guidance was shown in the current view merely from its history.
 type guidanceTurn struct {
-	resolver   *guidance.Resolver
-	rootKey    string
-	rootStatus string
-	lastTarget string
-	shown      map[string]guidanceView
-	unread     *tools.GuidanceDelivery
+	resolver      *guidance.Resolver
+	investigation bool
+	rootKey       string
+	rootStatus    string
+	lastTarget    string
+	shown         map[string]guidanceView
+	unread        *tools.GuidanceDelivery
 }
 
 type guidanceView struct {
@@ -34,11 +35,14 @@ type guidanceView struct {
 	stale    bool
 }
 
-func newGuidanceTurn(e *tools.Executor) *guidanceTurn {
-	if !e.GuidanceEnabled() {
+func (c *Config) newGuidanceTurn() *guidanceTurn {
+	if !c.Exec.GuidanceEnabled() {
 		return nil
 	}
-	return &guidanceTurn{resolver: e.Guidance, shown: map[string]guidanceView{}}
+	return &guidanceTurn{
+		resolver: c.Exec.Guidance, investigation: c.worker != nil,
+		shown: map[string]guidanceView{},
+	}
 }
 
 func guidanceKey(files []guidance.File) string {
@@ -77,10 +81,13 @@ func (g *guidanceTurn) changeRoot(status, key string) {
 	g.rootStatus, g.rootKey = status, key
 }
 
-func renderGuidance(s guidance.Snapshot, scope string, remaining int) llm.Message {
+func (g *guidanceTurn) renderGuidance(s guidance.Snapshot, scope string, remaining int) llm.Message {
 	var b strings.Builder
 	var offers []llm.GuidanceCursor
-	fmt.Fprintf(&b, "[harness project guidance for directory %q]\nThis snapshot supersedes previous guidance for this directory. Apply files in the order shown; closer directories refine ancestors, and CLAUDE.md follows AGENTS.md in the same directory.\nTarget available for read_guidance: %q.\n", scope, s.Target)
+	fmt.Fprintf(&b, "[harness project guidance for directory %q]\nThis snapshot supersedes previous guidance for this directory. Apply files in the order shown; closer directories refine ancestors, and CLAUDE.md follows AGENTS.md in the same directory.\n", scope)
+	if !g.investigation {
+		fmt.Fprintf(&b, "Target available for read_guidance: %q.\n", s.Target)
+	}
 	if len(s.Files) == 0 {
 		b.WriteString("There are no applicable guidance files for this target.")
 	}
@@ -90,7 +97,13 @@ func renderGuidance(s guidance.Snapshot, scope string, remaining int) llm.Messag
 		fmt.Fprintf(&b, "\nSource %q, SHA-256 %s, total bytes %d:\n%s\n", f.Path, f.SHA256, f.Bytes, preview)
 		if len(preview) < f.Bytes {
 			offers = append(offers, llm.GuidanceCursor{Target: s.Target, Path: f.Path, SHA256: f.SHA256, Offset: len(preview)})
-			fmt.Fprintf(&b, "[Source continues; use read_guidance with target %q, path %q, sha256 %q and offset %d when the remainder is needed.]\n", s.Target, f.Path, f.SHA256, len(preview))
+			if g.investigation {
+				// Keep source metadata useful on tool-free requests too. The
+				// tool schema explains how to continue when it is offered.
+				fmt.Fprintf(&b, "[Source continues at byte offset %d for target %q.]\n", len(preview), s.Target)
+			} else {
+				fmt.Fprintf(&b, "[Source continues; use read_guidance with target %q, path %q, sha256 %q and offset %d when the remainder is needed.]\n", s.Target, f.Path, f.SHA256, len(preview))
+			}
 		}
 	}
 	return llm.Message{Role: "user", Kind: guidanceMessageKind, Content: b.String(), GuidanceOffers: offers}
@@ -130,11 +143,11 @@ func (g *guidanceTurn) resolveRoot(ctx context.Context) (guidance.Snapshot, erro
 	return snapshot, err
 }
 
-func rootGuidance(snapshot guidance.Snapshot, err error, preview int) llm.Message {
+func (g *guidanceTurn) rootGuidance(snapshot guidance.Snapshot, err error, preview int) llm.Message {
 	if err != nil {
 		return llm.Message{Role: "user", Kind: guidanceMessageKind, Content: "[harness project guidance] Workspace guidance is unavailable: " + err.Error()}
 	}
-	return renderGuidance(snapshot, snapshot.Root, preview)
+	return g.renderGuidance(snapshot, snapshot.Root, preview)
 }
 
 func (g *guidanceTurn) refreshRoot(ctx context.Context, c *Config, msgs []llm.Message) []llm.Message {
@@ -146,7 +159,7 @@ func (g *guidanceTurn) refreshRoot(ctx context.Context, c *Config, msgs []llm.Me
 	if previous == g.rootStatus || ctx.Err() != nil || previous == "" && err == nil && len(snapshot.Files) == 0 {
 		return msgs
 	}
-	msg := rootGuidance(snapshot, err, maxGuidancePreviewBytes)
+	msg := g.rootGuidance(snapshot, err, maxGuidancePreviewBytes)
 	c.persist(msg)
 	return append(msgs, msg)
 }
@@ -168,7 +181,7 @@ func (g *guidanceTurn) forMutation(ctx context.Context, draft *tools.Mutation) (
 	} else {
 		g.shown[dir] = view
 	}
-	msg := renderGuidance(snapshot, dir, maxGuidancePreviewBytes)
+	msg := g.renderGuidance(snapshot, dir, maxGuidancePreviewBytes)
 	return &msg, nil
 }
 
@@ -221,10 +234,10 @@ func (g *guidanceTurn) prepareCheckpoint(ctx context.Context, msgs []llm.Message
 	build := func(preview, chunkBytes int) []llm.Message {
 		candidate := append([]llm.Message(nil), base...)
 		if rootErr != nil || len(root.Files) > 0 {
-			candidate = append(candidate, rootGuidance(root, rootErr, preview))
+			candidate = append(candidate, g.rootGuidance(root, rootErr, preview))
 		}
 		if scope.Target != "" {
-			candidate = append(candidate, renderGuidance(scope, filepath.Dir(scope.Target), preview))
+			candidate = append(candidate, g.renderGuidance(scope, filepath.Dir(scope.Target), preview))
 		}
 		if delivery != nil {
 			current := *delivery
