@@ -28,7 +28,7 @@ An unknown or ineligible model yields one `failed` child result with reason `mod
 
 ## Accounting, approvals and cancellation
 
-The turn meter currently holds one rate schedule. Before enabling a second model, bind each attempt to the issuing model's API and effective rates at dispatch, including environment overrides. When usage arrives, calculate cost using the reported cache counters, applicable tier and request start time. Record the tokens, exact estimate when known, and rate source in the parent session journal. Feed the same evidence into the shared turn and session budgets. Retries and the child's tool-free final attempt follow the usual metering rules. Reopening a result uses the recorded amounts. [Metering policy](../usage.md)
+Each provider attempt uses the issuing model's API and effective rates at dispatch, including environment overrides. When usage arrives, the harness calculates cost using the reported cache counters, applicable tier and request start time. The parent session journal records the provider, model, API, token usage and, when known, the exact estimate and rate source. The shared turn and session budgets use the same evidence. Retries and the child's tool-free final attempt follow the usual metering rules. Reopening a result uses the recorded amounts. [Metering policy](../usage.md)
 
 If a positive turn or session dollar cap applies and the alternate model lacks usable rates, return a failed child result with reason `pricing_unavailable` before dispatch. With no dollar cap an unpriced child can run, with reported token usage recorded and cost marked unknown. Missing usage follows the parent's strict or non-strict metering policy for either model.
 

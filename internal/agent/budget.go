@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"math/big"
+	"net/http"
 	"strings"
 	"time"
 
@@ -18,8 +19,6 @@ import (
 // cumulative session baseline. Each loop settles its own terminal outcome.
 type turnMeter struct {
 	attempts       int64
-	api            string
-	rates          llm.Rates
 	tracker        *turnbudget.Tracker
 	parent         context.Context
 	failure        error
@@ -44,12 +43,8 @@ func (c *Config) startBudget(parent context.Context) (context.Context, context.C
 
 func (c *Config) startRequestBudget(parent context.Context, manualCompaction bool) (context.Context, context.CancelFunc, error) {
 	c.LastTurnBudget = nil
-	api := ""
-	if c.Client != nil {
-		api = c.Client.Mode()
-	}
-	c.resources = &turnResources{turnMeter: &turnMeter{parent: parent, rates: c.UsageRates, api: api}}
-	ratesReady := c.UsageRates.BudgetReady() && (api != "anthropic" || c.UsageRates.CacheWriteConfigured)
+	c.resources = &turnResources{turnMeter: &turnMeter{parent: parent}}
+	ratesReady := c.RatesReady()
 	policy := c.TurnBudget
 	if manualCompaction {
 		policy = manualCompactionPolicy(policy, ratesReady)
@@ -75,10 +70,11 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 	c.resources.countPriceGaps = (limits.CostUSD > 0 || limits.SessionCostUSD > 0) && (!manualCompaction || ratesReady)
 	if c.Session != nil {
 		totals, err := c.Session.UsageTotals()
+		sessionCaps := limits.SessionTokens > 0 || limits.SessionCostUSD > 0
 		if err == nil && !limits.StrictMetering {
 			b.SeedConsecutiveUnmetered(totals.TrailingUnmeteredAttempts(c.resources.countPriceGaps))
 		}
-		if err != nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+		if err != nil && sessionCaps {
 			unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: err.Error()}
 			if limits.SessionTokens == 0 {
 				unavail.Resource = "session_cost_usd"
@@ -86,16 +82,16 @@ func (c *Config) startRequestBudget(parent context.Context, manualCompaction boo
 			c.resources.failure = unavail
 			return parent, func() {}, unavail
 		}
-		if err == nil && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+		if err == nil {
 			costComplete := totals.CostComplete()
-			if totals.RecoveryGap {
+			if totals.RecoveryGap && sessionCaps {
 				recovery, recErr := c.Session.UsageRecovery()
 				if recErr != nil {
 					unavail := &turnbudget.Unavailable{Resource: "session_tokens", Reason: recErr.Error()}
 					c.resources.failure = unavail
 					return parent, func() {}, unavail
 				}
-				if limits.StrictMetering && (limits.SessionTokens > 0 || limits.SessionCostUSD > 0) {
+				if limits.StrictMetering {
 					blocked := session.BlockingUsageError(recovery.Artifacts)
 					resource := "session_tokens"
 					if limits.SessionTokens == 0 {
@@ -209,39 +205,26 @@ func (c *Config) canRequestForSteering() bool {
 	return r.failure == nil && (r.tracker == nil || r.tracker.CheckRequest(time.Now()) == nil)
 }
 
-func (c *Config) recordBudgetUsage(usage *llm.Usage, started time.Time, tokensComplete, priceCountsComplete, failed bool) {
+func (c *Config) recordBudgetUsage(trace llm.RequestTrace, cost *big.Rat) {
 	r := c.resources
 	if r == nil || r.tracker == nil {
 		return
 	}
 	r.attempts++
-	var measured turnbudget.Usage
-	measured.FailedAttempt = failed
-	if usage != nil {
-		u := *usage
+	measured := turnbudget.Usage{
+		ExactCostUSD: cost, TokensPartial: !trace.TokensComplete,
+		FailedAttempt: trace.Outcome != "complete" || trace.StatusCode == http.StatusTooManyRequests || trace.StatusCode == http.StatusForbidden,
+	}
+	if u := trace.Usage; u != nil {
 		tokens := int64(u.TotalTokens)
-		if u.PromptTokens < 0 || u.CompletionTokens < 0 || tokens < 0 || int64(u.CompletionTokens) > math.MaxInt64-int64(u.PromptTokens) {
-			tokens = -1
-		} else if sum := int64(u.PromptTokens) + int64(u.CompletionTokens); tokens < sum {
-			tokens = sum
-		}
-		measured.Tokens = &tokens
-		measured.TokensPartial = !tokensComplete
 		if !u.Valid() {
-			bad := int64(-1)
-			measured.Tokens = &bad
+			tokens = -1
 			measured.TokensPartial = false
 		}
-		if priceCountsComplete && (r.api != "anthropic" || r.rates.CacheWriteConfigured) && tokens >= 0 && tokens == int64(u.PromptTokens)+int64(u.CompletionTokens) {
-			if cost, known := r.rates.BudgetCost(u, started); known {
-				measured.ExactCostUSD = cost
-			}
-		}
-	} else if !tokensComplete {
-		measured.TokensPartial = true
+		measured.Tokens = &tokens
 	}
 	// Skipping a missing price still lets the tracker count token gaps.
-	if !r.countPriceGaps && measured.ExactCostUSD == nil && measured.CostUSD == nil && (measured.Tokens == nil || *measured.Tokens >= 0) {
+	if !r.countPriceGaps && cost == nil && (measured.Tokens == nil || *measured.Tokens >= 0) {
 		measured.CostNotMetered = true
 	}
 	if err := r.tracker.RecordUsage(measured); err != nil && r.failure == nil {

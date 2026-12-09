@@ -592,11 +592,15 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			}
 		}
 		before := c.usageAttempts
+		rates := c.ratesForAttempt()
 		summary, usage, err = c.CompactHistory(ctx, summaryHistory)
 		// This legacy callback cannot distinguish omitted usage from explicit zero.
 		// Treat an all-zero report as unknown rather than invent evidence.
 		var measured *llm.Usage
 		if usage != (llm.Usage{}) {
+			if usage.Valid() {
+				usage.TotalTokens = max(usage.TotalTokens, usage.PromptTokens+usage.CompletionTokens)
+			}
 			measured = &usage
 		}
 		var inputErr *summaryInputError
@@ -617,7 +621,7 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 			if err != nil {
 				tr.Outcome = "error"
 			}
-			c.recordAttempt("Compaction callback", 1, tr)
+			c.recordAttempt("Compaction callback", 1, tr, rates)
 		}
 		if c.Session != nil && (errors.As(err, &inputErr) || errors.As(err, &gateErr) || c.usageAttempts != before+1 || c.persistErr == nil || persistErrIsQuarantine(c.persistErr)) {
 			// A quarantined report is already in the journal. The wrapper marker

@@ -528,13 +528,10 @@ func (b *Tracker) RecordUsage(u Usage) error {
 			b.noteMeteringGap(false, true)
 		}
 	} else if cost == nil {
-		if !u.CostNotMetered {
-			if b.state.Limits.CostUSD > 0 || b.state.Limits.SessionCostUSD > 0 {
-				b.state.CostComplete = false
-				b.state.SessionCostComplete = false
-				missingCost = true
-			}
-		}
+		// Coverage includes every attempt, even when only tokens gate admission.
+		b.state.CostComplete = false
+		b.state.SessionCostComplete = false
+		missingCost = !u.CostNotMetered && (b.state.Limits.CostUSD > 0 || b.state.Limits.SessionCostUSD > 0)
 	} else {
 		next := new(big.Rat).Add(&b.cost, cost)
 		nextSession := new(big.Rat).Add(&b.sessionCost, cost)

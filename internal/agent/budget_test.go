@@ -168,7 +168,7 @@ func TestBudgetPriceCalculationUsesDecimalRates(t *testing.T) {
 	}
 	defer cancel()
 	u := llm.Usage{PromptTokens: 100000, TotalTokens: 100000}
-	c.recordBudgetUsage(&u, time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC), true, true, false)
+	c.recordAttempt("test", 1, llm.RequestTrace{StartedAt: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC), Outcome: "complete", Usage: &u, TokensComplete: true, PriceCountsComplete: true}, c.ratesForAttempt())
 	if err := c.budgetError(); err != nil {
 		t.Fatal("exact-cap charge rejected:", err)
 	}
@@ -194,7 +194,7 @@ func TestBudgetCacheSplitOnlyRequiredByActivePrices(t *testing.T) {
 			}
 			defer cancel()
 			u := llm.Usage{PromptTokens: 100, TotalTokens: 100}
-			c.recordBudgetUsage(&u, when, true, true, false)
+			c.recordAttempt("test", 1, llm.RequestTrace{StartedAt: when, Outcome: "complete", Usage: &u, TokensComplete: true, PriceCountsComplete: true}, c.ratesForAttempt())
 			if err := c.budgetError(); err != nil {
 				t.Fatal("inactive prices forced cache split:", err)
 			}
