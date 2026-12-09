@@ -165,8 +165,10 @@ func (e *Executor) streamSearch(ctx context.Context, binary string, args []strin
 	var diagnostics searchDiagnostics
 	cmd.Stderr = &diagnostics
 	cmd.Dir = e.Root
-	configureProcess(cmd)
-	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	if !e.InvestigationProcess {
+		configureProcess(cmd)
+		cmd.Cancel = func() error { return killProcessTree(cmd) }
+	}
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

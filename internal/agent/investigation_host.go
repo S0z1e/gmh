@@ -1,0 +1,274 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"minimalharness/internal/llm"
+	"minimalharness/internal/session"
+	"minimalharness/internal/tools"
+)
+
+const investigationStopGrace = 250 * time.Millisecond
+
+type investigationHost struct {
+	parent     *Config
+	accounting Config
+	spent      llm.Usage
+	pending    string // durable dispatch permission, awaiting usage or proof of non-dispatch
+}
+
+func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) investigationResult {
+	if err := ctx.Err(); err != nil {
+		return failedInvestigation("abort", err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return failedInvestigation("child_exit", err)
+	}
+	tmp, err := os.MkdirTemp("", "gmh-investigation-")
+	if err != nil {
+		return failedInvestigation("child_exit", err)
+	}
+	defer os.RemoveAll(tmp)
+	cmd := exec.Command(self, investigationArg)
+	cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return failedInvestigation("child_exit", err)
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return failedInvestigation("child_exit", err)
+	}
+	defer out.Close()
+	kill, err := tools.StartInvestigation(cmd)
+	if err != nil {
+		return failedInvestigation("child_exit", fmt.Errorf("contain investigation: %w", err))
+	}
+	stopTree := sync.OnceValue(func() error {
+		err := kill()
+		if err != nil {
+			// Unblock a pipe read even if the OS refused group cleanup.
+			_ = cmd.Process.Kill()
+		}
+		return err
+	})
+	finished := make(chan struct{})
+	watcherDone := make(chan struct{})
+	var forced atomic.Bool
+	stopWatch := context.AfterFunc(ctx, func() {
+		defer close(watcherDone)
+		timer := time.NewTimer(investigationStopGrace)
+		defer timer.Stop()
+		select {
+		case <-finished:
+		case <-timer.C:
+			forced.Store(true)
+			_ = stopTree()
+		}
+	})
+	writer := json.NewEncoder(in)
+	var result investigationResult
+	if err := writer.Encode(spec); err != nil {
+		result = failedInvestigation("child_exit", err)
+	} else {
+		result = h.serve(ctx, out, writer)
+	}
+	close(finished)
+	if !stopWatch() {
+		<-watcherDone
+	}
+	// A final frame is sent after the worker has closed its transcript.
+	// Revoke even a normally finished tree before reaping its leader.
+	killErr := stopTree()
+	_ = in.Close()
+	_ = out.Close()
+	waitErr := cmd.Wait()
+	if forced.Load() {
+		result.Report = session.SubtaskResult{Status: "cancelled", Reason: "forced_stop"}
+	} else if waitErr != nil && result.Report.Reason == "child_exit" {
+		result = failedInvestigation("child_exit", fmt.Errorf("investigation exited: %w", waitErr))
+	}
+	if killErr != nil {
+		result.StorageError = fmt.Sprintf("stop investigation process tree: %v", killErr)
+	}
+	if h.pending != "" {
+		// The worker may have dispatched. Keep the marker and charge a gap
+		// to the live meter; another request cannot erase missing evidence.
+		h.accounting.Session.LeaveUsageAttemptPending()
+		h.accounting.recordBudgetUsage(nil, time.Now(), false, false, true)
+	}
+	return result
+}
+
+type investigationInput struct {
+	request investigationRequest
+	err     error
+}
+
+func (h *investigationHost) serve(ctx context.Context, reader io.Reader, writer *json.Encoder) investigationResult {
+	done := make(chan struct{})
+	defer close(done)
+	input := make(chan investigationInput)
+	go func() {
+		dec := json.NewDecoder(reader)
+		for {
+			var item investigationInput
+			item.err = dec.Decode(&item.request)
+			select {
+			case input <- item:
+			case <-done:
+				return
+			}
+			if item.err != nil {
+				return
+			}
+		}
+	}()
+	dialogCtx, cancelDialog := context.WithCancel(ctx)
+	defer cancelDialog()
+	var dialog <-chan investigationReply
+	cancelled := ctx.Done()
+	for {
+		var reply investigationReply
+		select {
+		case <-cancelled:
+			cancelled = nil
+			reply.Cancel = true
+		case reply = <-dialog:
+			dialog = nil
+		case item := <-input:
+			if item.err != nil {
+				return failedInvestigation("child_exit", fmt.Errorf("investigation exited before its result: %w", item.err))
+			}
+			req := item.request
+			if dialog != nil {
+				return failedInvestigation("child_exit", errors.New("unexpected request during an investigation dialog"))
+			}
+			switch req.Kind {
+			case "finished":
+				if req.Result == nil || h.pending != "" {
+					return failedInvestigation("child_exit", errors.New("incomplete investigation result"))
+				}
+				return *req.Result
+			case "ask", "continue":
+				dialog = h.dialog(dialogCtx, req)
+				continue
+			default:
+				var err error
+				reply, err = h.handle(ctx, req)
+				if err != nil {
+					return failedInvestigation("child_exit", err)
+				}
+			}
+		}
+		if err := writer.Encode(reply); err != nil {
+			return failedInvestigation("child_exit", err)
+		}
+	}
+}
+
+// A dialog belongs to the frontend. Its context and reply channel belong to
+// this invocation, so a late answer cannot reach a subsequent investigation.
+func (h *investigationHost) dialog(ctx context.Context, req investigationRequest) <-chan investigationReply {
+	done := make(chan investigationReply, 1)
+	go func() {
+		var r investigationReply
+		err := ctx.Err()
+		if err == nil {
+			switch {
+			case req.Kind == "ask" && req.Approval != nil:
+				r.Approved, err = h.parent.ask(ctx, *req.Approval)
+			case req.Kind == "continue" && req.Continuation != nil && h.parent.ConfirmContinuation != nil:
+				req.Continuation.Context = ctx
+				r.Decision, err = h.parent.ConfirmContinuation(*req.Continuation)
+			default:
+				err = errors.New("unavailable investigation dialog")
+			}
+		}
+		if err != nil {
+			r.Error = err.Error()
+			r.Detached = errors.Is(err, ErrApprovalDetached)
+			r.TimedOut = errors.Is(err, ErrApprovalTimedOut)
+		}
+		done <- r
+	}()
+	return done
+}
+
+func (h *investigationHost) handle(ctx context.Context, req investigationRequest) (r investigationReply, protocolErr error) {
+	c := &h.accounting
+	var err error
+	switch req.Kind {
+	case "approval_mode":
+		r.Mode = h.parent.ApprovalMode()
+	case "event":
+		if req.Event == nil {
+			return r, errors.New("missing investigation event")
+		}
+		switch req.Event.Kind {
+		case EventApproval, EventApprovalReview, EventLLMRequest, EventStepUsage:
+			if h.parent.OnEvent != nil {
+				h.parent.OnEvent(*req.Event)
+			}
+		}
+	case "reserve":
+		if err = ctx.Err(); err == nil {
+			err = c.reserveToolCount(req.Count)
+		}
+	case "begin":
+		if h.pending != "" || req.ID == "" {
+			return r, errors.New("invalid investigation dispatch")
+		}
+		if err = ctx.Err(); err == nil {
+			err = c.budgetRequest()
+		}
+		if err == nil {
+			err = c.beginAttempt(req.ID)
+			var marker *session.ErrPendingUsageMarker
+			if err == nil || errors.As(err, &marker) {
+				h.pending = req.ID
+			}
+		}
+	case "undispatched":
+		if req.ID != "" && req.ID == h.pending {
+			c.abortAttempt(req.ID)
+			h.pending = ""
+		}
+	case "usage":
+		if req.Trace == nil || h.pending == "" || req.Trace.ID != h.pending {
+			return r, errors.New("usage does not match investigation dispatch")
+		}
+		trace := *req.Trace
+		c.recordAttempt(req.Operation, req.Attempt, trace)
+		if trace.Usage != nil && trace.Usage.Valid() {
+			c.addObservedUsage(&h.spent, *trace.Usage)
+		}
+		h.pending = ""
+	default:
+		return r, fmt.Errorf("unknown investigation request %q", req.Kind)
+	}
+	if failure := c.budgetError(); failure != nil {
+		errors.As(failure, &r.Exceeded)
+		errors.As(failure, &r.Unavailable)
+		err = failure
+	}
+	if err != nil {
+		r.Error = err.Error()
+	}
+	if c.persistErr != nil {
+		r.StorageError, r.Quarantined = c.persistErr.Error(), persistErrIsQuarantine(c.persistErr)
+	}
+	return r, nil
+}

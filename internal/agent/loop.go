@@ -31,7 +31,7 @@ import (
 const DefaultMaxSteps = 50
 
 type Config struct {
-	parent         *Config // set only on a foreground delegated investigation
+	worker         *investigationPeer
 	activeSubtask  activeSubtask
 	Client         *llm.Client
 	Exec           *tools.Executor
@@ -114,8 +114,8 @@ type Config struct {
 
 // ApprovalMode returns the current approval policy safely across goroutines.
 func (c *Config) ApprovalMode() string {
-	if c.parent != nil {
-		return c.parent.ApprovalMode()
+	if c.worker != nil {
+		return c.worker.call(investigationRequest{Kind: "approval_mode"}).Mode
 	}
 	c.modeMu.RLock()
 	m := c.Mode
@@ -2082,7 +2082,7 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	defer func() { c.MaxLLMAttempts = prevAttempts }()
 	graceCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if c.parent != nil {
+	if c.worker != nil {
 		msgs = slices.Clone(msgs)
 		msgs[0].Content = investigationPrompt(nil)
 	}

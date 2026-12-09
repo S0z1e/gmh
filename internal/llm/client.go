@@ -301,7 +301,7 @@ type Client struct {
 	// (provider + model). Authorization, Content-Type, Accept and
 	// x-api-key are never taken from here: auth is the client's job.
 	Headers map[string]string
-	HTTP    *http.Client
+	HTTP    *http.Client `json:"-"`
 }
 
 // OutputTokenLimit reports the output reservation actually sent by this client.

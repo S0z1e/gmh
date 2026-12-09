@@ -40,7 +40,7 @@ func (c *Config) newGuidanceTurn() *guidanceTurn {
 		return nil
 	}
 	return &guidanceTurn{
-		resolver: c.Exec.Guidance, investigation: c.parent != nil,
+		resolver: c.Exec.Guidance, investigation: c.worker != nil,
 		shown: map[string]guidanceView{},
 	}
 }

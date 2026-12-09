@@ -3,6 +3,7 @@ package rpc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -30,12 +31,13 @@ import (
 // fakeStep is one scripted LLM reply, mirroring /tmp/tui-shot/
 // mock_openai.py: each POST advances one step, the last repeats.
 type fakeStep struct {
-	kind     string // "tool" or "text"
-	tool     string
-	args     map[string]any
-	text     string
-	thinking string // reasoning_content deltas, streamed before text
-	delay    time.Duration
+	kind       string // "tool" or "text"
+	tool       string
+	args       map[string]any
+	text       string
+	thinking   string // reasoning_content deltas, streamed before text
+	delay      time.Duration
+	onDispatch func(context.Context)
 }
 
 func sseChunk(delta map[string]any, finish string, usage map[string]any) string {
@@ -63,6 +65,9 @@ func fakeHandler(t *testing.T, steps []fakeStep) http.HandlerFunc {
 			idx++
 		}
 		mu.Unlock()
+		if step.onDispatch != nil {
+			step.onDispatch(r.Context())
+		}
 		if step.delay > 0 {
 			time.Sleep(step.delay)
 		}

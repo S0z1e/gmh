@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"minimalharness/internal/llm"
 )
@@ -58,6 +60,49 @@ type SubtaskResult struct {
 	Reason     string `json:"reason,omitempty"`
 	Result     string `json:"result,omitempty"`
 	Truncated  bool   `json:"truncated,omitempty"`
+}
+
+// OpenSubtaskWriter attaches the worker to the existing transcript. The
+// supervisor holds the parent lease until the process is reaped.
+func OpenSubtaskWriter(family, id string) (*Store, error) {
+	if ValidateSessionID(family) != nil || ValidateSessionID(id) != nil || !strings.HasPrefix(id, "subtask-") {
+		return nil, fmt.Errorf("invalid subtask identity")
+	}
+	root, err := os.OpenRoot(Dir())
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	owner, err := openSessionChildDirRoot(root, family, false)
+	if err != nil {
+		return nil, err
+	}
+	defer owner.Close()
+	dir, err := openSessionChildDirRoot(owner, subtaskDir, false)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	name := id + ".jsonl"
+	info, err := dir.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("missing or invalid subtask transcript")
+	}
+	f, err := dir.OpenFile(name, os.O_RDWR|metadataReadFlags, 0)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) || checkTranscriptLinks(f) != nil {
+		f.Close()
+		return nil, fmt.Errorf("subtask transcript changed while opening")
+	}
+	h, _, err := readHeader(f)
+	if err != nil || h == nil || h.OutputID != family {
+		f.Close()
+		return nil, fmt.Errorf("invalid subtask transcript owner")
+	}
+	return &Store{ID: id, Path: filepath.Join(Dir(), family, subtaskDir, name), file: f, header: h}, nil
 }
 
 func (r SubtaskResult) Text() string {

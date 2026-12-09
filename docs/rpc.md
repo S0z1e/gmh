@@ -192,6 +192,7 @@ echoed in the response):
   immediately. When an RPC continuation prompt times out, the turn ends with
   `continuation_timed_out`.
 - `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. The parent continues after its `delegate` tool result, whose JSON includes `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. Terminal statuses are `completed`, `cancelled`, `failed` and, on recovery, `interrupted`.
+  The child runs in a separate process. On cancellation the parent gives it 250 ms to finish cooperatively, then terminates its process group (Job Object on Windows). A forced stop returns `status: "cancelled"` and `reason: "forced_stop"`. An unexpected worker exit returns `status: "failed"` and `reason: "child_exit"`. Both results carry the original transcript path. If a dispatched provider request lost its usage report, the parent keeps its pending usage marker for recovery.
 - `abort` → `{"aborted":true|false}`. Cancels the running turn and its foreground child, cancels
   running background jobs belonging to the active session, and
   fails any approval, continuation, or question waiting on a dialog,

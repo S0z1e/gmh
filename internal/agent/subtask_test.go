@@ -14,6 +14,7 @@ import (
 	"minimalharness/internal/checkpoint"
 	"minimalharness/internal/guidance"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
@@ -64,6 +65,27 @@ func setSubtaskGuidance(t *testing.T, c *Config, text string) {
 	putGuidanceFixture(t, c.Exec.Root, "AGENTS.md", text)
 }
 
+func installInvestigationPlugin(t *testing.T, c *Config, source string) string {
+	t.Helper()
+	t.Setenv("HARNESS_PLUGINS", "1")
+	dir := filepath.Join(c.Exec.Root, ".agents", "plugins", "policy")
+	if err := os.MkdirAll(filepath.Join(dir, "data"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "plugin.json"), []byte(`{"name":"policy","version":"1","description":"test policy","entry":"policy.js"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reg, errs := plugins.Load(c.Exec.Root, nil)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	c.Exec.Plugins = reg
+	return dir
+}
+
 func subtaskReceipt(t *testing.T, history []llm.Message) session.SubtaskResult {
 	t.Helper()
 	var reports []session.SubtaskResult
@@ -95,7 +117,13 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 		return d.Function.Name == "grep"
 	})
 	// A child read must go through the same policy hooks as a parent read.
-	c.Exec.Plugins = &fakePluginRunner{rewrite: map[string]string{"read": `{"path":"fixture"}`}}
+	dir := installInvestigationPlugin(t, c, `harness.on("tool_call", input => {
+		if (input.tool === "read") return {args: {path: "fixture"}};
+	});`)
+	// Editing the file after admission cannot replace the active policy.
+	if err := os.WriteFile(filepath.Join(dir, "policy.js"), []byte(`throw new Error("replacement");`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte(observation), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +288,34 @@ func TestInvestigationGracePromptHasNoTools(t *testing.T) {
 	}
 }
 
+func TestDelegateRequiresAdmittedPolicyHooks(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	dir := installInvestigationPlugin(t, c, `
+		let register = true;
+		try { harness.readFile("disabled"); register = false; } catch (_) {}
+		if (register) harness.on("tool_call", input => {
+			if (input.tool === "read") return {deny: "protected"};
+		});
+	`)
+	if err := os.WriteFile(filepath.Join(dir, "data", "disabled"), []byte("1"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, requests, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
+		textSSE("parent done"))
+	if err != nil || len(requests) != 2 {
+		t.Fatalf("requests=%d err=%v", len(requests), err)
+	}
+	history, err := session.Load(c.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := subtaskReceipt(t, history)
+	if r.Status != "failed" || !strings.Contains(r.Result, "hooks for plugin policy changed") {
+		t.Fatalf("missing hook did not stop the child before dispatch: %+v", r)
+	}
+}
+
 func TestDelegateReadWithVerificationAndRunningWorkspaceJob(t *testing.T) {
 	c := subtaskConfig(t, nil)
 	c.Verification = &verification.Policy{Required: []verification.Check{{Name: "test", Command: "true"}}}
@@ -310,6 +366,29 @@ func TestDelegateEnforcesRemainingBudgetBeforeChildActions(t *testing.T) {
 				t.Fatalf("budget stop not retained: %+v", r)
 			}
 		})
+	}
+}
+
+func TestDelegateParentDeadlineKeepsBudgetReason(t *testing.T) {
+	c := subtaskConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(2)})
+	c.Mode = "suggest"
+	c.Ask = func(req ApprovalRequest) (bool, error) {
+		<-req.Context.Done()
+		return false, req.Context.Err()
+	}
+	events, requests, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect git status", "context": ""}),
+		verificationTool(tools.GitStatusTool, map[string]any{}))
+	requireBudgetStop(t, c, events, err, TerminalBudgetExceeded)
+	if len(requests) != 2 {
+		t.Fatalf("unexpected requests: %d", len(requests))
+	}
+	history, err := session.Load(c.Session.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := subtaskReceipt(t, history); r.Status != "failed" || r.Reason != string(TerminalBudgetExceeded) {
+		t.Fatalf("cooperative deadline ended as %+v", r)
 	}
 }
 
