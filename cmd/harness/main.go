@@ -36,7 +36,7 @@ func main() {
 		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
 		viewSessionID  = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
 		resume         = flag.String("resume", "", "resume session id")
-		steal          = flag.Bool("steal", false, "with --resume, take a busy session from a proven stalled or dead owner (asks before signalling a live process)")
+		steal          = flag.Bool("steal", false, "with --resume, confirm a writer handoff (may terminate a verified stalled owner)")
 		rebindSession  = flag.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace")
 		sessionID      = flag.String("session", "", "session id (default: timestamp)")
 		ctxLimit       = flag.Int("context-limit", 0, "context window in tokens for the compaction trigger (default: env OPENAI_CONTEXT_LIMIT, model contextWindow, config contextLimit, or 128000)")
@@ -137,6 +137,7 @@ func main() {
 		SessionID:                    *sessionID,
 		DenyInsteadOfPrompt:          *deny,
 		Headless:                     *printMode != "",
+		HeartbeatWarningsToStderr:    !*rpcMode,
 		Sandbox:                      *sandbox,
 		BashTimeoutSeconds:           *bashTO,
 		BackgroundThresholdSeconds:   *bgThresh,
@@ -311,7 +312,7 @@ func confirmStealFromScanner(scanner *input.Lines) func(context.Context, string)
 }
 
 func confirmFrom(scanner *input.Lines, out io.Writer, ctx context.Context, id string) (bool, error) {
-	fmt.Fprintf(out, "Steal session %s? This tries to end a stalled owner when its process identity is proven, and refuses when it is not. On Unix that is SIGTERM and then SIGKILL. The steal can fail if the lock is not released. [y/N] ", id)
+	fmt.Fprintf(out, "Steal session %s? This may terminate a stalled owner after verifying its process identity. On Unix that is SIGTERM and then SIGKILL. The steal can fail if the lock is not released. [y/N] ", id)
 	line, err := scanner.Read(ctx)
 	if err != nil {
 		return false, err

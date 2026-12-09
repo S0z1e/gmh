@@ -363,8 +363,10 @@ func (s *Server) run() error {
 		s.writeEvent(ev)
 	}
 	s.emitPendingAppNotices()
+	stopHeartbeatNotices := s.app.StartHeartbeatNotices(s.onEvent)
 	go s.readLoop()
 	s.agentLoop()
+	stopHeartbeatNotices()
 	// Replays already accepted must queue their reply before the final drain.
 	// A replay that finishes after outputDone cannot arm the hold timer, so its
 	// response would be held and then discarded.
@@ -3324,29 +3326,35 @@ func (s *Server) detach() {
 		s.workReady.Signal()
 	}
 	s.workMu.Unlock()
+	if s.detachCancels.Load() {
+		s.turnMu.Lock()
+		active := s.turnCancel != nil
+		s.turnMu.Unlock()
+		grace := rpcDetachGrace()
+		if !active || grace <= 0 {
+			// Cancel the parent before waking a child blocked on approval.
+			s.shutdown()
+			return
+		}
+		time.AfterFunc(grace, func() {
+			if !s.isDone() {
+				s.shutdown()
+			}
+		})
+	}
 	s.failApprovals(agent.ErrApprovalDetached)
 	s.failContinuations(agent.ErrApprovalDetached)
 	s.failQuestions(agent.ErrApprovalDetached)
-	if !s.detachCancels.Load() {
-		return
-	}
-	s.turnMu.Lock()
-	active := s.turnCancel != nil
-	s.turnMu.Unlock()
-	grace := rpcDetachGrace()
-	if !active || grace <= 0 {
-		s.shutdown()
-		return
-	}
-	time.AfterFunc(grace, func() {
-		if !s.isDone() {
-			s.shutdown()
-		}
-	})
 }
 
 func (s *Server) shutdown() {
+	s.turnMu.Lock()
+	if s.turnCancel != nil {
+		s.turnAborted = true
+		s.turnCancel()
+	}
 	s.doneOnce.Do(func() { close(s.done) })
+	s.turnMu.Unlock()
 	s.workMu.Lock()
 	if !s.closed {
 		s.closed = true
@@ -3356,12 +3364,6 @@ func (s *Server) shutdown() {
 		s.workReady.Signal()
 	}
 	s.workMu.Unlock()
-	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnAborted = true
-		s.turnCancel()
-	}
-	s.turnMu.Unlock()
 	if s.isDetached() {
 		s.failApprovals(agent.ErrApprovalDetached)
 		s.failContinuations(agent.ErrApprovalDetached)

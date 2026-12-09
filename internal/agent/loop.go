@@ -1719,10 +1719,13 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					}
 					_ = c.Session.Audit(entry)
 				}
+				// A foreground child with no prompt returns control to the
+				// parent, which may still have permitted work to do.
+				if c.parent != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
+					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
+				}
 				if err != nil && !timedOut {
-					if approver == tools.AuditSourceReviewer || c.budgetError() != nil {
-						c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
-					}
+					c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
 					if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
 						c.LastTerminalReason = TerminalAbort
 					} else {
@@ -1802,10 +1805,10 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			var res tools.ToolResult
 			var job *tools.Job
 			var humanAnswer *string
-			var subtaskStop error
+			var subtaskPersistErr error
 			switch tc.Function.Name {
 			case tools.DelegateTool:
-				res, subtaskStop, err = c.delegate(toolCtx, inv, reviewIntent, &total)
+				res, subtaskPersistErr, err = c.delegate(toolCtx, inv, reviewIntent, &total)
 			case "ask_user":
 				res.Text, humanAnswer, err = c.askUser(ctx, argsJSON)
 				if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
@@ -1959,15 +1962,17 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			if isStop || childReceipt {
 				c.emit(endEvent)
 			}
-			if subtaskStop != nil {
-				if errors.Is(subtaskStop, ErrApprovalDetached) {
-					c.rejectBudgetTools(assistant.ToolCalls[i+1:], subtaskStop)
-					c.LastTerminalReason = TerminalAbort
-					c.emit(Event{Kind: EventError, Err: subtaskStop, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				} else {
-					c.notePersistErr(subtaskStop)
-				}
-				return lastText, total, subtaskStop
+			if subtaskPersistErr != nil {
+				c.notePersistErr(subtaskPersistErr)
+				return lastText, total, subtaskPersistErr
+			}
+			// The delegate has a durable result. If the parent was cancelled
+			// while it waited, its remaining calls never started.
+			if abort := ctx.Err(); childReceipt && abort != nil {
+				c.rejectBudgetTools(assistant.ToolCalls[i+1:], abort)
+				c.LastTerminalReason = TerminalAbort
+				c.emit(Event{Kind: EventError, Err: abort, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
+				return lastText, total, abort
 			}
 			if isStop {
 				// The target or a sibling can finish while the stop event is
