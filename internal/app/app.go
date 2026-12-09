@@ -1262,10 +1262,8 @@ func (a *App) NewSession() (*session.Store, error) {
 	return a.newSession(true)
 }
 
-// newSession creates a fresh session and makes it current. fire
-// controls whether the session_start / session_switch hooks run:
-// ResetSession (/clear) creates a fresh session too, but the design
-// says it does NOT fire the session events, so it passes false.
+// newSession makes a fresh session current. ResetSession suppresses the
+// lifecycle notifications, while NewSession delivers them to plugins.
 func (a *App) newSession(fire bool) (*session.Store, error) {
 	store, err := session.Open("", session.OpenOptions{Workspace: a.Root})
 	if err != nil {
@@ -1536,13 +1534,17 @@ type Runner struct {
 	Print     func(format string, args ...any)
 }
 
-// ResetSession starts a fresh session and zeroes the runner's
-// totals. It returns the new session id.
+// NewSession switches to a fresh session, notifies plugins and resets the runner's totals.
+func (r *Runner) NewSession() (string, error) {
+	return r.finishNewSession(r.App.NewSession())
+}
+
+// ResetSession starts a fresh session and resets totals without notifying plugins.
 func (r *Runner) ResetSession() (string, error) {
-	// A fresh session, but the session events do NOT fire here
-	// (see App.newSession): /clear starts over, it does not switch
-	// between sessions.
-	store, err := r.App.newSession(false)
+	return r.finishNewSession(r.App.newSession(false))
+}
+
+func (r *Runner) finishNewSession(store *session.Store, err error) (string, error) {
 	if err != nil {
 		return "", err
 	}
