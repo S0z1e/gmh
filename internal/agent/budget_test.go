@@ -168,7 +168,7 @@ func TestBudgetPriceCalculationUsesDecimalRates(t *testing.T) {
 	}
 	defer cancel()
 	u := llm.Usage{PromptTokens: 100000, TotalTokens: 100000}
-	c.recordBudgetUsage(&u, time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC), true, true, false)
+	c.recordAttempt("test", 1, llm.RequestTrace{StartedAt: time.Date(2026, 11, 15, 12, 0, 0, 0, time.UTC), Outcome: "complete", Usage: &u, TokensComplete: true, PriceCountsComplete: true}, c.ratesForAttempt())
 	if err := c.budgetError(); err != nil {
 		t.Fatal("exact-cap charge rejected:", err)
 	}
@@ -194,7 +194,7 @@ func TestBudgetCacheSplitOnlyRequiredByActivePrices(t *testing.T) {
 			}
 			defer cancel()
 			u := llm.Usage{PromptTokens: 100, TotalTokens: 100}
-			c.recordBudgetUsage(&u, when, true, true, false)
+			c.recordAttempt("test", 1, llm.RequestTrace{StartedAt: when, Outcome: "complete", Usage: &u, TokensComplete: true, PriceCountsComplete: true}, c.ratesForAttempt())
 			if err := c.budgetError(); err != nil {
 				t.Fatal("inactive prices forced cache split:", err)
 			}
@@ -247,6 +247,32 @@ func TestBudgetMetersFailedAttemptsAndStopsRetryAtCap(t *testing.T) {
 				}
 			} else if err != nil || len(bodies) != 2 || c.LastTurnBudget.ReportedTokens != 20 {
 				t.Fatalf("attempts unmetered: %+v %v", c.LastTurnBudget, err)
+			}
+		})
+	}
+}
+
+func TestUnpricedTurnCapPreservesCompleteSessionBaseline(t *testing.T) {
+	for _, sessionTokens := range []int64{0, 100} {
+		t.Run(fmt.Sprint(sessionTokens), func(t *testing.T) {
+			c := subtaskConfig(t, &turnbudget.Policy{MaxCostUSD: capUSD(1), MaxSessionTokens: capInt(sessionTokens)})
+			var notices []string
+			c.OnEvent = func(e Event) {
+				if e.Kind == EventNotice {
+					notices = append(notices, e.Text)
+				}
+			}
+			_, cancel, err := c.startBudget(t.Context())
+			defer cancel()
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := c.resources.tracker.State()
+			if !state.SessionCostComplete || state.CostCap != turnbudget.CostCapUnenforced {
+				t.Fatalf("empty journal with unpriced turn cap: %+v", state)
+			}
+			if len(notices) != 1 || !strings.Contains(notices[0], "cost cap is not enforced") {
+				t.Fatalf("expected only the current pricing warning, got %q", notices)
 			}
 		})
 	}

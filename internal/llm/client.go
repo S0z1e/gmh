@@ -256,6 +256,7 @@ type Client struct {
 	previousTrace *RequestTrace
 	BaseURL       string // may be with or without /v1
 	APIKey        string
+	Provider      string // configured provider ID for accounting and diagnostics
 	Model         string
 	API           string // "chat" (default), "responses" or "anthropic"
 	// MaxTokens is the per-response output budget, sent by all three

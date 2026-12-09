@@ -626,7 +626,7 @@ func (s *Store) RecordUsage(a UsageAttempt) (writeErr error) {
 		return err
 	}
 	tr := a.Request
-	a.Request = llm.RequestTrace{ID: tr.ID, StartedAt: tr.StartedAt, Model: tr.Model, API: tr.API, EndpointHash: tr.EndpointHash, DurationMS: tr.DurationMS, Outcome: tr.Outcome, Usage: tr.Usage, TokensComplete: tr.TokensComplete, PriceCountsComplete: tr.PriceCountsComplete, StatusCode: tr.StatusCode}
+	a.Request = llm.RequestTrace{ID: tr.ID, StartedAt: tr.StartedAt, Provider: tr.Provider, Model: tr.Model, API: tr.API, EndpointHash: tr.EndpointHash, DurationMS: tr.DurationMS, Outcome: tr.Outcome, Usage: tr.Usage, TokensComplete: tr.TokensComplete, PriceCountsComplete: tr.PriceCountsComplete, StatusCode: tr.StatusCode}
 	data, err := json.Marshal(a)
 	if err != nil {
 		return err

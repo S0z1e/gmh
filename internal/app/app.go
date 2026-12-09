@@ -606,7 +606,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 	timeout, idle := clientTimeouts(mdl)
 	a.Cfg = &agent.Config{
-		Client:              &llm.Client{BaseURL: baseURL, APIKey: apiKey, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
+		Client:              &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
 		Exec:                executor,
 		Tools:               a.allTools,
 		System:              system,
@@ -931,8 +931,7 @@ func (a *App) RatesReady() bool {
 	if a.Cfg == nil || a.Cfg.Client == nil {
 		return false
 	}
-	rates := a.Cfg.UsageRates
-	return rates.BudgetReady() && (a.Cfg.Client.Mode() != "anthropic" || rates.CacheWriteConfigured)
+	return a.Cfg.RatesReady()
 }
 
 // OrphanedNotice returns the latest formatted notice of orphaned workspace jobs.
@@ -1201,17 +1200,19 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		contextLimit = config.DefaultContextWindow
 	}
 	timeout, idle := clientTimeouts(mdl)
-	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
+	envRates, err := llm.RatesFromEnv()
+	if err != nil {
+		return "", "", "", err
+	}
+	rates := ratesForModel(envRates, provName, mdl)
+	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
 	a.Cfg.Exec.ImageInput = slices.Contains(mdl.Input, "image")
 	a.Model = mdl
 	a.Provider = provName
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
-	if envRates, rateErr := llm.RatesFromEnv(); rateErr == nil {
-		rates := ratesForModel(envRates, provName, mdl)
-		a.Rates = rates
-		a.Cfg.UsageRates = rates
-	}
+	a.Rates = rates
+	a.Cfg.UsageRates = rates
 	if a.Cfg.LastTurnBudget != nil {
 		current := a.Cfg.LastTurnBudget.WithCurrentRates(a.RatesReady())
 		a.Cfg.LastTurnBudget = &current
