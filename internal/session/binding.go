@@ -151,14 +151,15 @@ func openLocked(id string, opts OpenOptions, replaceHeader func(*Store, *Header,
 		return nil
 	}
 	var s *Store
+	var pending pendingSubtask
 	if claimed != nil {
-		s, err = finishStore(id, opts.Existing, claimed, preflight)
+		s, err = finishStore(id, opts.Existing, claimed, preflight, pending.observe)
 		if err != nil {
 			return nil, err
 		}
 		handed = true
 	} else {
-		s, err = newStore(id, opts.Existing, preflight)
+		s, err = newStore(id, opts.Existing, preflight, pending.observe)
 		if err != nil {
 			return nil, err
 		}
@@ -213,6 +214,12 @@ func openLocked(id string, opts OpenOptions, replaceHeader func(*Store, *Header,
 		}
 	}
 	s.header = header
+	if pending.start.Role != "" {
+		if err := s.recoverSubtask(pending.start); err != nil {
+			s.Close()
+			return nil, fmt.Errorf("recover subtask: %w", err)
+		}
+	}
 	if err := s.loadInitialUsageLocked(); err != nil {
 		if !(opts.RepairDamagedUsage && errors.Is(err, ErrUsageDamaged)) {
 			s.Close()

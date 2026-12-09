@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -99,7 +101,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(c.Exec.Root, "fixture"), []byte(observation), 0600); err != nil {
 		t.Fatal(err)
 	}
-	long := "Found it. " + strings.Repeat("界", maxSubtaskResultBytes)
+	long := "Found it. " + strings.Repeat("界", session.MaxSubtaskResultBytes)
 	events, bodies, err := runVerification(t, c,
 		verificationTool(tools.DelegateTool, map[string]string{"task": task, "context": selected}),
 		verificationTool("read", map[string]string{"path": "original"}), textSSE(long), textSSE("parent done"))
@@ -162,7 +164,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	if r.Transcript != transcript {
 		t.Fatalf("restored child transcript %q, live reference %q", r.Transcript, transcript)
 	}
-	if r.Status != "completed" || !r.Truncated || len(r.Result) > maxSubtaskResultBytes || len(r.Result) <= maxSubtaskResultBytes-utf8.UTFMax || !utf8.ValidString(r.Result) || !strings.HasPrefix(long, r.Result) {
+	if r.Status != "completed" || !r.Truncated || len(r.Result) > session.MaxSubtaskResultBytes || len(r.Result) <= session.MaxSubtaskResultBytes-utf8.UTFMax || !utf8.ValidString(r.Result) || !strings.HasPrefix(long, r.Result) {
 		t.Fatalf("invalid bounded result: status=%s, bytes=%d", r.Status, len(r.Result))
 	}
 	child, err := os.ReadFile(r.Transcript)
@@ -176,6 +178,61 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	state, _, _, err := c.compactState(history)
 	if err != nil || !slices.ContainsFunc(state.Artifacts, func(a checkpoint.Artifact) bool { return a.Kind == "transcript" && a.Path == r.Transcript }) {
 		t.Fatalf("checkpoint lost child reference: %v", err)
+	}
+}
+
+func TestDelegateRestoresFinalizedReceiptAfterParentWriteFailure(t *testing.T) {
+	c := subtaskConfig(t, nil)
+	const draft = "child assistant text before the result hook"
+	answer := "reviewed " + strings.Repeat("界", 2000)
+	c.Exec.Plugins = &fakePluginRunner{result: map[string]string{tools.DelegateTool: answer}}
+	writeErr := errors.New("parent receipt write failed")
+	var delivery llm.Message
+	appendMessage := storeAppend
+	storeAppend = func(s *session.Store, m llm.Message) error {
+		if s == c.Session && m.Kind == session.SubtaskResultKind {
+			delivery = m
+			return writeErr
+		}
+		return appendMessage(s, m)
+	}
+	t.Cleanup(func() { storeAppend = appendMessage })
+	_, requests, err := runVerification(t, c,
+		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}), textSSE(draft))
+	if !errors.Is(err, writeErr) || len(requests) != 2 || delivery.InvocationID == "" {
+		t.Fatalf("requests=%d receipt=%q err=%v", len(requests), delivery.InvocationID, err)
+	}
+	if err := c.Session.Rename("renamed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reopened, err := session.Open("renamed", session.OpenOptions{Existing: true, Workspace: c.Exec.Root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		history, err := reopened.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := subtaskReceipt(t, history)
+		if r.Text() != delivery.Content || r.InvocationID != delivery.InvocationID || r.Status != "completed" ||
+			!r.Truncated || len(r.Result) < session.MaxSubtaskResultBytes-utf8.UTFMax+1 || !strings.HasPrefix(answer, r.Result) {
+			t.Fatal("recovery changed the post-hook result, identity or truncation")
+		}
+		data, err := os.ReadFile(reopened.Path)
+		if err != nil || bytes.Count(data, []byte(`"kind":"subtask_result"`)) != 1 || bytes.Contains(data, []byte(draft)) {
+			t.Fatalf("expected one durable parent receipt and no child draft: %v", err)
+		}
+		totals, err := reopened.UsageTotals()
+		if err != nil || totals.Attempts != 2 || totals.Usage.TotalTokens != 38 {
+			t.Fatalf("reopen changed the two provider charges: %+v err=%v", totals, err)
+		}
+		if err := reopened.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
