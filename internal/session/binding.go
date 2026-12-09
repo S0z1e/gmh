@@ -232,7 +232,8 @@ func checkBinding(h *Header, current workspace.Identity, repo *workspace.Identit
 	return nil
 }
 
-// CheckWorkspace validates an already owned Store before same-session reload.
+// CheckWorkspace validates an owned Store and finishes any pending transcript
+// rollback before same-session reload.
 func (s *Store) CheckWorkspace(root string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -243,7 +244,10 @@ func (s *Store) CheckWorkspace(root string) error {
 	if err != nil {
 		return err
 	}
-	return checkBinding(s.header, id, repositoryIdentity(id.Path))
+	if err := checkBinding(s.header, id, repositoryIdentity(id.Path)); err != nil {
+		return err
+	}
+	return s.finishRecordRollback()
 }
 
 func decodeHeader(line []byte) (*Header, error) {
@@ -335,10 +339,10 @@ func (s *Store) replaceHeader(h *Header, skip int64) error {
 		return err
 	}
 	if err := os.Rename(tmp.Name(), s.Path); err != nil {
-		s.file, _ = privatefile.Open(s.Path, os.O_APPEND|os.O_RDWR)
+		s.file, _ = privatefile.Open(s.Path, os.O_RDWR)
 		return err
 	}
-	s.file, err = privatefile.Open(s.Path, os.O_APPEND|os.O_RDWR)
+	s.file, err = privatefile.Open(s.Path, os.O_RDWR)
 	if err != nil {
 		return err
 	}
