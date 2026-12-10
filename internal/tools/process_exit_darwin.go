@@ -2,7 +2,6 @@ package tools
 
 import (
 	"errors"
-	"os"
 	"os/exec"
 	"syscall"
 
@@ -56,20 +55,5 @@ func waitBashExit(cmd *exec.Cmd) (bool, error) {
 }
 
 func stopBashProcessGroup(cmd *exec.Cmd) error {
-	err := killProcessTree(cmd)
-	if !errors.Is(err, unix.EPERM) {
-		return err
-	}
-	// Darwin returns EPERM when a group contains only zombies. The leader
-	// remains unreaped here, so its reserved PID cannot name a new group.
-	procs, queryErr := unix.SysctlKinfoProcSlice("kern.proc.pgrp", cmd.Process.Pid)
-	if queryErr != nil {
-		return err
-	}
-	for _, p := range procs {
-		if p.Proc.P_stat != 5 { // SZOMB in Darwin's sys/proc.h.
-			return err
-		}
-	}
-	return os.ErrProcessDone
+	return darwinResolveGroupKillError(cmd.Process.Pid, killProcessTree(cmd))
 }

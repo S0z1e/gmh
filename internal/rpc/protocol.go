@@ -183,6 +183,8 @@ type Event struct {
 	RunCostUSD     *float64 `json:"current_run_cost_usd,omitempty"`
 	Fee            string   `json:"fee,omitempty"`
 	// tool_start / tool_end / background events.
+	SubtaskID    string `json:"subtask_id,omitempty"`
+	Background   bool   `json:"background,omitempty"`
 	ToolCallID   string `json:"tool_call_id,omitempty"`
 	InvocationID string `json:"invocation_id,omitempty"`
 	TargetPath   string `json:"target_path,omitempty"`

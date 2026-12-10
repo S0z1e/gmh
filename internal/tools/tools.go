@@ -45,6 +45,9 @@ const (
 )
 
 type Executor struct {
+	// In an investigation the supervisor owns the entire worker process tree.
+	// Keep search subprocesses inside that tree even on a forced stop.
+	InvestigationProcess bool
 	// UntrustedWorkspace disables discovery of project guidance and skills.
 	UntrustedWorkspace bool
 	Guidance           *guidance.Resolver

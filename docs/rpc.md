@@ -191,10 +191,25 @@ echoed in the response):
   continuation callback is available), the first trip ends the turn
   immediately. When an RPC continuation prompt times out, the turn ends with
   `continuation_timed_out`.
-- `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. The parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
-  A failed child can report `child_token_limit`, `child_tool_limit`, `child_cost_limit`, `child_deadline`, `child_pricing_unavailable` or `child_usage_unavailable` in `reason`. The parent can continue after each of these outcomes within its remaining turn and session limits.
+- `subtasks` returns `{"subtasks":[...]}` for the current session. Each live row
+  contains `invocation_id`, `tool_call_id`, `transcript`, `background` and
+  `status` (`running`, `cancelling` or `settling`).
+- With `"background":true`, a `delegate` call emits `subtask_started` and a
+  `tool_end` launch acknowledgement with status `background`. Its later
+  `subtask_done` event includes the same invocation and tool-call IDs,
+  `status`, `output_file` and the terminal receipt in `output`. The parent
+  transcript contains one tool reply for the launch and a turn-internal user
+  message of kind `subtask_result` for the finding. On resume, each previously
+  committed finding is restored once. An unfinished invocation gets its own
+  `interrupted` receipt. Child `step_usage`, `llm_request`, `approval_request`
+  and `continuation_request` events carry the delegation's `subtask_id` and
+  the child's own `step_id`. On an approval request, `invocation_id`
+  identifies the child tool call that needs approval.
+- `cancel_subtask` takes the `invocation_id` from a `subtask_started` event. The event's `output_file` points to the child transcript. A `{"cancelled":true}` response means cancellation was requested for that child. A stale ID returns `false`. In foreground mode, the parent continues after its `delegate` tool result, whose JSON includes `invocation_id`, `status`, `transcript` and any result text. Live history shows `pending` until a result is committed. On reopen, a finalized child restores its `completed`, `cancelled` or `failed` receipt. An unfinished child restores `interrupted` and its transcript reference.
+  A failed child can report `child_token_limit`, `child_tool_limit`, `child_cost_limit`, `child_deadline`, `child_pricing_unavailable`, `child_usage_unavailable` or `child_transport_limit` in `reason`. The parent can continue after each of these outcomes within its remaining turn and session limits.
   A child that needs manual approval in print mode or under deny-without-prompt returns `cancelled` with reason `approval_unavailable`. If the RPC connection drops while the child needs a dialog, the reason is `approval_detached`. The protected call is skipped. A live parent can continue with tools its own policy permits. An explicit abort, shutdown or the configured detach cancellation still stops the whole turn.
-- `abort` → `{"aborted":true|false}`. Cancels the running turn and its foreground child, cancels
+  The child runs in a separate process. On cancellation the parent gives it 250 ms to finish cooperatively, then terminates its process group (Job Object on Windows). A forced stop returns `status: "cancelled"` and `reason: "forced_stop"`. An unexpected worker exit returns `status: "failed"` and `reason: "child_exit"`. Both results carry the original transcript path. If a dispatched provider request lost its usage report, the parent keeps its pending usage marker for recovery.
+- `abort` → `{"aborted":true|false}`. Cancels the running turn and all its delegated children, cancels
   running background jobs belonging to the active session, and
   fails any approval, continuation, or question waiting on a dialog,
   so a turn blocked on approval can still be stopped.

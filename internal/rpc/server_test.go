@@ -3,6 +3,7 @@ package rpc
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -37,6 +38,7 @@ type fakeStep struct {
 	text            string
 	thinking        string // reasoning_content deltas, streamed before text
 	delay           time.Duration
+	onDispatch      func(context.Context)
 }
 
 func sseChunk(delta map[string]any, finish string, usage map[string]any) string {
@@ -64,6 +66,9 @@ func fakeHandler(t *testing.T, steps []fakeStep) http.HandlerFunc {
 			idx++
 		}
 		mu.Unlock()
+		if step.onDispatch != nil {
+			step.onDispatch(r.Context())
+		}
 		if step.delay > 0 {
 			time.Sleep(step.delay)
 		}

@@ -474,6 +474,8 @@ func (s *Server) handleLine(line string) {
 		s.handleQuestionResponse(req)
 	case "abort":
 		s.handleAbort(req)
+	case "subtasks":
+		s.respond(req, map[string]any{"subtasks": s.app.Cfg.Subtasks()}, nil)
 	case "cancel_subtask":
 		if req.InvocationID == "" {
 			s.respond(req, nil, fmt.Errorf("cancel_subtask requires invocation_id"))
@@ -2219,7 +2221,7 @@ func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	s.approvals[id] = pendingApproval{ch: ch, req: req}
 	s.approvalsMu.Unlock()
 	defer func() { s.approvalsMu.Lock(); delete(s.approvals, id); s.approvalsMu.Unlock() }()
-	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
+	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, SubtaskID: req.SubtaskID, StepID: req.StepID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
 	var timeoutCh <-chan time.Time
 	if s.approvalTimeout > 0 {
 		timer := time.NewTimer(s.approvalTimeout)
@@ -2282,7 +2284,7 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 		s.continuationsMu.Unlock()
 	}()
 	s.writeEvent(Event{
-		Type: "continuation_request", ID: id, Tool: req.ToolName,
+		Type: "continuation_request", ID: id, Tool: req.ToolName, SubtaskID: req.SubtaskID, StepID: req.StepID,
 		Prompt: req.InputPreview, RepeatCount: req.RepeatCount, Threshold: req.Threshold,
 	})
 	var timeoutCh <-chan time.Time
@@ -2436,8 +2438,8 @@ func (s *Server) failContinuations(err error) {
 }
 
 // onEvent translates the loop's event stream into RPC events. It runs
-// on the agent goroutine (emit is synchronous in Run), so turnUsage
-// and turnOutcome need no locking.
+// serially for parent and child steps, so turnUsage and turnOutcome need
+// no locking. A child step must not change the current parent step ID.
 func (s *Server) onEvent(ev agent.Event) {
 	if ev.Kind == agent.EventNotice {
 		e := Event{Type: "notice", Session: ev.SessionID, Text: ev.Text, Job: ev.JobID, Status: ev.NoticeLevel}
@@ -2456,9 +2458,11 @@ func (s *Server) onEvent(ev agent.Event) {
 		return
 	}
 
-	s.turnMu.Lock()
-	s.stepID = ev.StepID
-	s.turnMu.Unlock()
+	if ev.SubtaskID == "" {
+		s.turnMu.Lock()
+		s.stepID = ev.StepID
+		s.turnMu.Unlock()
+	}
 
 	switch ev.Kind {
 	case agent.EventTextDelta:
@@ -2471,13 +2475,16 @@ func (s *Server) onEvent(ev agent.Event) {
 		if s.turnUsage.CanAdd(ev.Usage) {
 			s.turnUsage.Add(ev.Usage)
 		}
-		s.writeEvent(Event{Type: "step_usage", Usage: usageJSON(ev.Usage)})
+		s.writeEvent(Event{Type: "step_usage", StepID: ev.StepID, SubtaskID: ev.SubtaskID, Usage: usageJSON(ev.Usage)})
 	case agent.EventLLMRequest:
-		s.writeEvent(Event{Type: "llm_request", Request: ev.Request, Operation: ev.Operation, Attempt: ev.Attempt})
+		s.writeEvent(Event{Type: "llm_request", StepID: ev.StepID, SubtaskID: ev.SubtaskID, Request: ev.Request, Operation: ev.Operation, Attempt: ev.Attempt})
 	case agent.EventToolStart:
 		s.writeEvent(Event{Type: "tool_start", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Args: parseToolArgs(ev.ToolArgs)})
 	case agent.EventSubtaskStarted:
-		s.writeEvent(Event{Type: "subtask_started", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, OutputFile: ev.ToolOutputFile})
+		s.writeEvent(Event{Type: "subtask_started", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, OutputFile: ev.ToolOutputFile, Background: ev.Background})
+	case agent.EventSubtaskDone:
+		s.writeEvent(Event{Type: "subtask_done", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID,
+			Status: ev.Text, OutputFile: ev.ToolOutputFile, Output: ev.ToolOutput, Truncated: ev.ToolTruncated, Background: true})
 	case agent.EventToolEnd:
 		out, trunc := capOutput(ev.ToolOutput, maxToolOutputChars)
 		e := Event{Type: "tool_end", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Output: out, Truncated: trunc || ev.ToolTruncated, CountLowerBound: ev.ToolCountLowerBound, Status: string(ev.ToolStatus), ExitCode: ev.ToolExitCode, OutputFile: ev.ToolOutputFile}
@@ -2514,7 +2521,7 @@ func (s *Server) onEvent(ev agent.Event) {
 	case agent.EventApproval:
 		// Ignored: ask() emits approval_request itself, with the id.
 	case agent.EventApprovalReview:
-		s.writeEvent(Event{Type: "approval_review", Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Decision: ev.Decision, Text: ev.Text})
+		s.writeEvent(Event{Type: "approval_review", StepID: ev.StepID, SubtaskID: ev.SubtaskID, Tool: ev.ToolName, ToolCallID: ev.ToolCallID, InvocationID: ev.InvocationID, Decision: ev.Decision, Text: ev.Text})
 	case agent.EventDone:
 		s.turnOutcome = &turnOutcome{text: ev.Text, usage: ev.Usage, reason: ev.TerminalReason, outcome: ev.TaskOutcome}
 	case agent.EventError:
@@ -4320,7 +4327,7 @@ func criticalReplayType(data []byte) bool {
 // dropped deltas is not itself dropped.
 func criticalEventType(typ string) bool {
 	switch typ {
-	case "turn_started", "tool_start", "subtask_started", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
+	case "turn_started", "tool_start", "subtask_started", "subtask_done", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
 		return true
 	default:
 		return false

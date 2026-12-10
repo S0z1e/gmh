@@ -31,8 +31,35 @@ func pricingInvestigation(t *testing.T, parent *Config) (context.Context, *Confi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	child := parent.investigation(store)
-	child.resources = &turnResources{turnMeter: parent.resources.turnMeter}
+	// Exercise the worker/supervisor accounting protocol with two injectable
+	// issuing clients. The HTTP fixtures can then change rates mid-attempt.
+	reader, writer := io.Pipe()
+	replies := make(chan investigationReply)
+	peer := &investigationPeer{reviewer: parent.Client, out: json.NewEncoder(writer), replies: replies}
+	child := &Config{worker: peer, Session: store, Exec: parent.Exec, Tools: investigationTools(parent.Tools)}
+	child.resources = &turnResources{turnMeter: &turnMeter{parent: ctx}}
+	host := investigationHost{parent: parent, model: child, accounting: Config{Session: parent.Session, resources: parent.resources}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dec := json.NewDecoder(reader)
+		for {
+			var req investigationRequest
+			if err := dec.Decode(&req); err != nil {
+				return
+			}
+			r, err := host.handle(ctx, req)
+			if err != nil {
+				t.Error(err)
+			}
+			replies <- r
+		}
+	}()
+	t.Cleanup(func() {
+		_ = writer.Close()
+		<-done
+		_ = reader.Close()
+	})
 	return ctx, child
 }
 

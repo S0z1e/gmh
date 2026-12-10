@@ -59,6 +59,13 @@ func recoverTail(f *os.File, visit func([]byte, llm.Message)) error {
 		return err
 	}
 	defer unlock()
+	return recoverTailLocked(f, visit)
+}
+
+func recoverTailLocked(f *os.File, visit func([]byte, llm.Message)) error {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	end, newline, torn, err := scanRecords(f, visit)
 	if err != nil {
 		return err
@@ -94,6 +101,26 @@ func recoverTail(f *os.File, visit func([]byte, llm.Message)) error {
 		return f.Sync()
 	}
 	return nil
+}
+
+// The worker has exited and may have died during its last append. Skip the
+// scan on the usual path where every record ends with its delimiter.
+func recoverWorkerTailLocked(f *os.File) error {
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if end == 0 {
+		return fmt.Errorf("missing subtask transcript header")
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], end-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	return recoverTailLocked(f, nil)
 }
 
 // Match basenames literally: HOME may contain glob metacharacters. The .bak

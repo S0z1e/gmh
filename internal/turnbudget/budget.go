@@ -233,8 +233,10 @@ type State struct {
 // Tracker is owned by the serial agent loop. Every provider attempt, including
 // retries/compaction/grace, must report Usage once; tools are reserved per batch.
 type Tracker struct {
-	state       State
-	unavailable *Unavailable
+	children      map[*ChildAllowance]bool // whether each live claim belongs to a background slot
+	parentReserve capacity
+	state         State
+	unavailable   *Unavailable
 	// Interpret each finite float's shortest round-trip decimal as its USD
 	// amount. Accumulate and compare those decimals exactly, without rounding
 	// each request to a fixed unit (which could erase tiny billable amounts).

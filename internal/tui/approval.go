@@ -7,6 +7,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"minimalharness/internal/agent"
+	"minimalharness/internal/input"
 )
 
 // ApprovalRequest is one pending tool approval. The agent goroutine
@@ -24,9 +25,12 @@ type ApprovalMsg struct {
 	Request *ApprovalRequest
 }
 
+type dismissApprovalMsg struct{ request *ApprovalRequest }
+
 // Approver bridges the agent's Config.Ask to the TUI program.
 type Approver struct {
 	program *tea.Program
+	dialogs input.PromptGate
 }
 
 func NewApprover(p *tea.Program) *Approver {
@@ -49,14 +53,17 @@ func (a *Approver) askContext(ctx context.Context, req *ApprovalRequest) (bool, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := ctx.Err(); err != nil {
+	release, err := a.dialogs.BeginPrompt(ctx)
+	if err != nil {
 		return false, err
 	}
+	defer release()
 	a.program.Send(ApprovalMsg{Request: req})
 	select {
 	case answer := <-req.Reply:
 		return answer, nil
 	case <-ctx.Done():
+		a.program.Send(dismissApprovalMsg{req})
 		return false, ctx.Err()
 	}
 }

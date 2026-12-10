@@ -31,8 +31,11 @@ import (
 const DefaultMaxSteps = 50
 
 type Config struct {
-	parent         *Config // set only on a foreground delegated investigation
-	activeSubtask  activeSubtask
+	worker         *investigationPeer
+	activeSubtasks activeSubtasks
+	background     *backgroundSubtasks
+	providerRelays providerRelaySlots
+	eventMu        sync.Mutex
 	Client         *llm.Client
 	Exec           *tools.Executor
 	Tools          []llm.ToolDef
@@ -114,8 +117,8 @@ type Config struct {
 
 // ApprovalMode returns the current approval policy safely across goroutines.
 func (c *Config) ApprovalMode() string {
-	if c.parent != nil {
-		return c.parent.ApprovalMode()
+	if c.worker != nil {
+		return c.worker.call(investigationRequest{Kind: "approval_mode"}).Mode
 	}
 	c.modeMu.RLock()
 	m := c.Mode
@@ -153,6 +156,10 @@ func (c *Config) EffectiveMaxSteps() (limit int, limited bool) {
 func (c *Config) emit(e Event) {
 	e.StepID = c.stepID
 	if e.Kind == EventDone || e.Kind == EventError {
+		if c.background != nil {
+			c.settleBackgroundSubtasks(nil)
+			c.addObservedUsage(&e.Usage, c.background.usage)
+		}
 		e = c.budgetTerminal(e)
 		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
 			// A storage failure takes priority and is published once, even when
@@ -177,6 +184,14 @@ func (c *Config) emit(e Event) {
 			e.ToolStatus = tools.ResultSuccess
 		}
 	}
+	c.publishEvent(e)
+}
+
+// Child steps keep their original step IDs. Renderers receive one callback at
+// a time, even when multiple provider streams finish together.
+func (c *Config) publishEvent(e Event) {
+	c.eventMu.Lock()
+	defer c.eventMu.Unlock()
 	if c.OnEvent != nil {
 		c.OnEvent(e)
 	}
@@ -225,6 +240,7 @@ func (c *Config) checkRepeatedCall(ctx context.Context, toolName, argsJSON strin
 	}
 	dec, err := c.ConfirmContinuation(ContinuationRequest{
 		Context:  ctx,
+		StepID:   c.stepID,
 		ToolName: det.ToolName, RepeatCount: det.RepeatCount,
 		Threshold: det.Threshold, InputPreview: det.InputPreview,
 	})
@@ -366,8 +382,7 @@ func (c *Config) execBash(ctx context.Context, tc llm.ToolCall) (tools.ToolResul
 		return res, nil, err
 	}
 	if (args.Background || c.Exec.BackgroundThreshold > 0) && c.resources != nil {
-		if err := c.resources.tracker.CheckJobLaunch(c.Exec.RunningWorkspaceJobs()); err != nil {
-			c.resources.failure = err
+		if err := c.resources.checkJobLaunch(c.Exec.RunningWorkspaceJobs()); err != nil {
 			return tools.ToolResult{}, nil, err
 		}
 	}
@@ -895,6 +910,7 @@ func (c *Config) RunTask(ctx context.Context, history []llm.Message, task string
 }
 
 func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewIntent approvalIntent) (text string, runUsage llm.Usage, runErr error) {
+	defer func() { c.background = nil }()
 	c.stepID = ""
 	c.persistErr = nil
 	c.persistErrEmitted = false
@@ -932,6 +948,12 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	budgetCtx, cancelBudget, budgetErr := c.startBudget(ctx)
 	defer cancelBudget()
 	defer c.finishBudget(&text, &runErr)
+	defer func() {
+		if c.background != nil {
+			c.settleBackgroundSubtasks(nil)
+			c.addObservedUsage(&runUsage, c.background.usage)
+		}
+	}()
 	ctx = budgetCtx
 	if budgetErr != nil {
 		c.LastTerminalReason = TerminalError
@@ -1059,6 +1081,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	for step := 0; !hasCap || step < steps; step++ {
 		canContinue := !hasCap || step+1 < steps
 		receiveSteering(false, nil)
+		msgs = c.collectBackgroundSubtasks(msgs)
 		// Finished background jobs report in at the next step,
 		// in completion order — the model sees results as soon
 		// as they are ready, not only when the turn would end.
@@ -1164,6 +1187,22 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			return lastText, total, c.persistErr
 		}
 		if len(assistant.ToolCalls) == 0 {
+			if c.background != nil && c.background.pending > 0 {
+				if !canContinue {
+					break
+				}
+				// This candidate answer has not seen the next finding. Wait
+				// for any child so a slow sibling cannot hide a ready result.
+				select {
+				case done := <-c.background.done:
+					msgs = c.deliverSubtask(msgs, done)
+					continue
+				case <-ctx.Done():
+					c.LastTerminalReason = TerminalAbort
+					c.emit(Event{Kind: EventError, Err: ctx.Err(), Text: lastText, Usage: total, TerminalReason: TerminalAbort})
+					return lastText, total, ctx.Err()
+				}
+			}
 			if collectedAfterResponse {
 				if c.progress.failures >= MaxFailedFixAttempts && len(pending) > 0 {
 					var err error
@@ -1680,7 +1719,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				closeMutation()
 				continue
 			}
-			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
+			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, StepID: c.stepID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
 			if c.ApprovalRequired(mode, req) {
 				ok, approver, approvalNote, err := c.approve(ctx, mode, req, reviewIntent, &total)
 				timedOut := errors.Is(err, ErrApprovalTimedOut)
@@ -1719,9 +1758,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					}
 					_ = c.Session.Audit(entry)
 				}
-				// A foreground child with no prompt returns control to the
+				// A delegated child with no prompt returns control to the
 				// parent, which may still have permitted work to do.
-				if c.parent != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
+				if c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
 					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
 				}
 				if err != nil && !timedOut {
@@ -1806,9 +1845,10 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			var job *tools.Job
 			var humanAnswer *string
 			var subtaskPersistErr error
+			var background *delegation
 			switch tc.Function.Name {
 			case tools.DelegateTool:
-				res, subtaskPersistErr, err = c.delegate(toolCtx, inv, reviewIntent, &total)
+				res, background, subtaskPersistErr, err = c.delegate(toolCtx, inv, reviewIntent, &total)
 			case "ask_user":
 				res.Text, humanAnswer, err = c.askUser(ctx, argsJSON)
 				if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
@@ -1915,7 +1955,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				deliveries = c.stoppedJobDeliveries()
 			}
 			result := llm.Message{Role: "tool", Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: err != nil, Observation: observation}
-			if childReceipt {
+			if background != nil {
+				result.Kind = session.SubtaskStartedKind
+			} else if childReceipt {
 				result.Kind = session.SubtaskResultKind
 			}
 			if notExecuted {
@@ -1957,7 +1999,13 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			// replay groups tool replies first regardless of disk ordering.
 			c.persist(result)
 			if c.persistErr != nil {
+				if background != nil {
+					c.noteStorageErr(background.store.Close())
+				}
 				return lastText, total, c.persistErr
+			}
+			if background != nil {
+				c.startBackground(background)
 			}
 			if isStop || childReceipt {
 				c.emit(endEvent)
@@ -2037,6 +2085,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	// A job that is still running is left running: drainPending's
 	// bound applies here too, and the job's result is delivered at
 	// the next turn via the Run-start re-attach.
+	msgs = c.settleBackgroundSubtasks(msgs)
 	if len(pending) > 0 {
 		msgs, _ = c.drainPending(ctx, msgs, pending)
 	}
@@ -2087,7 +2136,7 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	defer func() { c.MaxLLMAttempts = prevAttempts }()
 	graceCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if c.parent != nil {
+	if c.worker != nil {
 		msgs = slices.Clone(msgs)
 		msgs[0].Content = investigationPrompt(nil)
 	}
@@ -2187,14 +2236,16 @@ var storeAppend = func(s *session.Store, m llm.Message) error { return s.Append(
 // continuing without a durable tool-call record would make recovery unsafe.
 // A quarantined usage report is not a journal failure: the budget stop still
 // has to record its incomplete task outcome.
-func (c *Config) persist(m llm.Message) {
+func (c *Config) persist(m llm.Message) bool {
 	if c.Session == nil {
-		return
+		return false
 	}
 	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
-		return
+		return false
 	}
 	if err := storeAppend(c.Session, m); err != nil {
 		c.noteStorageErr(fmt.Errorf("save session: %w", err))
+		return false
 	}
+	return true
 }
