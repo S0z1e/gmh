@@ -59,6 +59,9 @@ func TestSetupResolvesConfigFile(t *testing.T) {
 	if a.Cfg.Client.Model != "Agents-A1" || a.Cfg.Client.API != "anthropic" {
 		t.Fatalf("client = api %q model %q", a.Cfg.Client.API, a.Cfg.Client.Model)
 	}
+	if a.Cfg.ProviderName != "discovery" {
+		t.Fatalf("provider key = %q", a.Cfg.ProviderName)
+	}
 	if a.Cfg.Mode != "auto" {
 		t.Fatalf("mode = %q", a.Cfg.Mode)
 	}
@@ -76,6 +79,9 @@ func TestSetupResolvesConfigFile(t *testing.T) {
 	defer a2.Store.Close()
 	if a2.Cfg.Client.Model != "deepseek-v4.1-flash" || a2.Cfg.Client.API != "chat" {
 		t.Fatalf("provider openconsole = api %q model %q", a2.Cfg.Client.API, a2.Cfg.Client.Model)
+	}
+	if a2.Cfg.ProviderName != "openconsole" {
+		t.Fatalf("provider key = %q", a2.Cfg.ProviderName)
 	}
 	t.Setenv("OPENAI_MODEL", "env-model")
 	a3, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5})

@@ -35,6 +35,15 @@ func TestStreamProviderErrors(t *testing.T) {
 			}
 		})
 	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `data: {"type":"error","error":{"type":"not_found_error","message":"model: reader-small","parameter":"model"}}`+"\n\n")
+	}))
+	defer srv.Close()
+	err := (&Client{BaseURL: srv.URL, API: "anthropic", Model: "reader-small", APIKey: "fake"}).Stream(context.Background(), nil, nil, nil, nil, nil)
+	var stream *StreamError
+	if !errors.As(err, &stream) || stream.Param != "model" || stream.Type != "not_found_error" || stream.Message != "model: reader-small" {
+		t.Fatalf("stream error = %#v (%v)", stream, err)
+	}
 	for _, status := range []int{408, 529} {
 		if !IsRetryable(&APIError{StatusCode: status}) {
 			t.Fatalf("HTTP %d not retryable", status)

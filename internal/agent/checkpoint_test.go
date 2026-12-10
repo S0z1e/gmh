@@ -210,9 +210,9 @@ func TestGraceCallCheckpointsNewResultsBeforeFinalRequest(t *testing.T) {
 	}))
 	defer srv.Close()
 	cfg := &Config{Client: &llm.Client{BaseURL: srv.URL, Model: "mock", APIKey: "fake"}, ContextLimit: DefaultContextLimit}
-	text, _, ok := cfg.graceCall(context.Background(), msgs, "summarize now", nil)
-	if !ok || text != "final report" {
-		t.Fatalf("grace call=%q, %t", text, ok)
+	text, _, err := cfg.graceCall(context.Background(), msgs, "summarize now", nil)
+	if err != nil || text != "final report" {
+		t.Fatalf("grace call=%q, %v", text, err)
 	}
 }
 
@@ -235,9 +235,9 @@ func TestGraceCheckpointUsageIncludesFinalAttempt(t *testing.T) {
 				},
 			}
 			cfg.LastPromptTokens = 8000
-			_, usage, ok := cfg.graceCall(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "finish"}}, "summarize now", nil)
-			if usage.TotalTokens != 30 || events.TotalTokens != 30 || ok != (finish == "stop") {
-				t.Fatalf("usage=%d events=%d ok=%t", usage.TotalTokens, events.TotalTokens, ok)
+			_, usage, err := cfg.graceCall(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "finish"}}, "summarize now", nil)
+			if usage.TotalTokens != 30 || events.TotalTokens != 30 || (err == nil) != (finish == "stop") {
+				t.Fatalf("usage=%d events=%d err=%v", usage.TotalTokens, events.TotalTokens, err)
 			}
 		})
 	}

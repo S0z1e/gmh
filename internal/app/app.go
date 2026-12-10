@@ -360,7 +360,11 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if !ok {
 		return nil, fmt.Errorf("unknown provider %q (configured: %s)", p.Provider, strings.Join(cfg.ProviderNames(), ", "))
 	}
-	provName := cfg.SelectedName(p.Provider)
+	// providerKey is the Select argument that produced this client. An omitted
+	// --provider still records the provider chosen now, so a later default
+	// cannot retarget an investigation onto another provider.
+	providerKey := cfg.SelectedName(p.Provider)
+	provName := providerKey
 	if provName == "" {
 		provName = "default"
 	}
@@ -607,6 +611,8 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	timeout, idle := clientTimeouts(mdl)
 	a.Cfg = &agent.Config{
 		Client:              &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
+		ProviderName:        providerKey,
+		ConfigPath:          p.ConfigPath,
 		Exec:                executor,
 		Tools:               a.allTools,
 		System:              system,
@@ -1035,88 +1041,7 @@ func clientTimeouts(mdl config.Model) (timeout, idle time.Duration) {
 // cost schedule field-by-field so partial env overrides (e.g. missing
 // OPENAI_PRICE_CACHE_WRITE_PER_MTOK) still inherit model config fields.
 func ratesForModel(envRates llm.Rates, provName string, mdl config.Model) llm.Rates {
-	var base llm.Rates
-	hasModelCost := mdl.Cost != nil && mdl.Cost.Input != nil && mdl.Cost.Output != nil && mdl.Cost.CacheRead != nil && mdl.Cost.CacheWrite != nil
-	if hasModelCost {
-		base = llm.Rates{
-			InputPerMTok:         *mdl.Cost.Input,
-			OutputPerMTok:        *mdl.Cost.Output,
-			CachedPerMTok:        *mdl.Cost.CacheRead,
-			CacheWritePerMTok:    *mdl.Cost.CacheWrite,
-			InputConfigured:      true,
-			OutputConfigured:     true,
-			CachedConfigured:     true,
-			CacheWriteConfigured: true,
-			Source:               fmt.Sprintf("config %s/%s", provName, mdl.ID),
-			Configured:           true,
-			Complete:             true,
-		}
-		for _, t := range mdl.Cost.Tiers {
-			if t.InputTokensAbove == nil || t.Input == nil || t.Output == nil || t.CacheRead == nil || t.CacheWrite == nil {
-				continue
-			}
-			base.Tiers = append(base.Tiers, llm.RateTier{
-				InputTokensAbove:  int64(*t.InputTokensAbove),
-				InputPerMTok:      *t.Input,
-				OutputPerMTok:     *t.Output,
-				CachedPerMTok:     *t.CacheRead,
-				CacheWritePerMTok: *t.CacheWrite,
-			})
-		}
-	}
-	if !envRates.Configured {
-		if hasModelCost {
-			return base
-		}
-		return envRates
-	}
-	if !hasModelCost {
-		return envRates
-	}
-	if envRates.InputConfigured {
-		base.InputPerMTok = envRates.InputPerMTok
-	}
-	if envRates.OutputConfigured {
-		base.OutputPerMTok = envRates.OutputPerMTok
-	}
-	if envRates.CachedConfigured {
-		base.CachedPerMTok = envRates.CachedPerMTok
-	}
-	if envRates.CacheWriteConfigured {
-		base.CacheWritePerMTok = envRates.CacheWritePerMTok
-		base.CacheWriteConfigured = true
-	}
-	if envRates.PeakInputPerMTok > 0 {
-		base.PeakInputPerMTok = envRates.PeakInputPerMTok
-	}
-	if envRates.PeakOutputPerMTok > 0 {
-		base.PeakOutputPerMTok = envRates.PeakOutputPerMTok
-	}
-	if envRates.PeakCachedPerMTok > 0 {
-		base.PeakCachedPerMTok = envRates.PeakCachedPerMTok
-	}
-	// Apply explicit env overrides to configured tiers too so env rates are
-	// never silently overridden above a tier threshold.
-	for i := range base.Tiers {
-		if envRates.InputConfigured {
-			base.Tiers[i].InputPerMTok = envRates.InputPerMTok
-		}
-		if envRates.OutputConfigured {
-			base.Tiers[i].OutputPerMTok = envRates.OutputPerMTok
-		}
-		if envRates.CachedConfigured {
-			base.Tiers[i].CachedPerMTok = envRates.CachedPerMTok
-		}
-		if envRates.CacheWriteConfigured {
-			base.Tiers[i].CacheWritePerMTok = envRates.CacheWritePerMTok
-		}
-	}
-	if envRates.Source != "" {
-		base.Source = envRates.Source
-	}
-	base.Complete = base.InputConfigured && base.OutputConfigured && base.CachedConfigured
-	base.Configured = true
-	return base
+	return config.ModelRates(envRates, provName, mdl)
 }
 
 func (a *App) SwitchModel(provider, model string) (provName, modelID, api string, err error) {
@@ -1218,6 +1143,11 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		a.Cfg.LastTurnBudget = &current
 	}
 	a.announceDisabledCostCap()
+	if _, ok := cfg.Providers[provName]; ok {
+		a.Cfg.ProviderName = provName
+	} else {
+		a.Cfg.ProviderName = ""
+	}
 	return provName, mdl.ID, apiMode, nil
 }
 
