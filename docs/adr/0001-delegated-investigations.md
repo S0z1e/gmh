@@ -1,13 +1,13 @@
 # Model and tool choices for delegated investigations
 
-Keep one child profile, the read-only investigation. Today a foreground `delegate(task, context)` call uses the active parent model. The first increment will let a user assign a smaller model to the same investigation while the parent handles the rest of the task. A general-purpose child is deferred. The model choice alone needs no additional tools or workspace permissions. [Decision #98](https://github.com/S0z1e/gmh/issues/98) · [Current usage](../usage.md)
+Keep one child profile, the read-only investigation. A foreground `delegate(task, context)` call uses the active parent model unless the active provider sets `investigationModel`. That setting assigns a smaller model to the same investigation while the parent handles the rest of the task. A general-purpose child is deferred. The model choice alone needs no additional tools or workspace permissions. [Decision #98](https://github.com/S0z1e/gmh/issues/98) · [Current usage](../usage.md)
 
 ## Investigation capabilities
 
 | Capability | Decision for the default and configured-model investigation |
 | --- | --- |
 | Workspace reads | Supported. Offer the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status`. |
-| Model override | Planned for the first increment. The user selects one model in the active provider's configuration. Omission inherits the parent model. Cross-provider and per-call selection are deferred. |
+| Model override | The user selects one model in the active provider's configuration for a foreground investigation. Omission inherits the parent model. Background delegation keeps the parent model. Cross-provider and per-call selection are deferred. |
 | Workspace writes | Excluded. The child can report a suggested edit for the parent to apply. |
 | Shell | Excluded, including background jobs. `git_status` provides the scoped status operation. |
 | Network tools | Excluded. The configured model client still contacts its provider. |
@@ -20,9 +20,9 @@ On tool-using steps the provider receives the intersection of the five investiga
 
 ## Selecting a model
 
-Once implemented, a user with `reader-small` configured on the active provider can set `"investigationModel": "reader-small"` in that provider entry. They can ask, “Delegate tracing where the CLI parses `-max-steps`, then explain how zero is handled.” The child reads the relevant files and returns its finding and transcript reference. The parent answers on its original model. The existing `task` and `context` arguments suffice.
+A user with `reader-small` configured on the active provider can set `"investigationModel": "reader-small"` in that provider entry. The setting does not change a background delegation. They can ask, “Delegate tracing where the CLI parses `-max-steps`, then explain how zero is handled.” The child reads the relevant files and returns its finding and transcript reference. The parent answers on its original model. The existing `task` and `context` arguments suffice.
 
-Resolve the setting for the active provider at delegation time using the parent's trust-filtered configuration. The alternate model must belong to that provider, resolve to the same effective base URL and pass the normal credential checks. Use its own API, supported inputs, context window and output limit. This keeps investigation data at the provider endpoint the user selected for the parent. [Provider configuration](../configuration.md)
+Resolve the setting for the active provider at delegation time using the parent's trust-filtered configuration. The alternate model must be that provider's configured `model` or a `models` entry, resolve to the same effective base URL and pass the normal credential checks. Use its own API, supported inputs, context window and output limit. This keeps investigation data at the provider endpoint the user selected for the parent. [Provider configuration](../configuration.md)
 
 An unknown or ineligible model yields one `failed` child result with reason `model_unavailable`, the provider and model IDs, and the transcript reference. Local resolution failures make zero child provider requests. If the provider rejects the selected model, apply its ordinary retry policy and report the failure with the same reason. A live parent can consume the result within its remaining budget. There is no automatic fallback.
 

@@ -231,6 +231,9 @@ func TestResolveModelNoList(t *testing.T) {
 	if !ok || m.ID != "anything" {
 		t.Fatalf("no-list ad-hoc id = %+v ok=%v", m, ok)
 	}
+	if !p.ConfiguredModel("m1") || p.ConfiguredModel("anything") || p.ConfiguredModel("") {
+		t.Fatal("a provider with only a flat model must reject an unknown investigation id")
+	}
 	if len(m.Input) != 1 || m.Input[0] != "text" {
 		t.Fatalf("input default = %v", m.Input)
 	}
@@ -400,7 +403,7 @@ func TestMergeProjectOverGlobal(t *testing.T) {
 		DefaultProvider:    "discovery",
 		BgThresholdSeconds: &ten,
 		Providers: map[string]Provider{
-			"discovery": {Model: "Agents-A1-turbo"},
+			"discovery": {Model: "Agents-A1-turbo", InvestigationModel: "reader"},
 		},
 	}
 	Merge(global, project)
@@ -417,6 +420,9 @@ func TestMergeProjectOverGlobal(t *testing.T) {
 	d := global.Providers["discovery"]
 	if d.Model != "Agents-A1-turbo" || d.BaseURL != "https://discovery-api.intern-ai.org.cn/v1" || d.API != "anthropic" {
 		t.Fatalf("merged discovery = %+v", d)
+	}
+	if d.InvestigationModel != "reader" {
+		t.Fatalf("investigationModel = %q", d.InvestigationModel)
 	}
 	if global.Providers["openconsole"].Model != "deepseek-v4.1-flash" {
 		t.Fatal("untouched provider should survive the merge")

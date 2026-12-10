@@ -88,6 +88,7 @@ type delegation struct {
 	store   *session.Store
 	spec    *investigationSpec
 	specErr error
+	model   *Config
 	budget  *turnResources
 	posts   chan struct{}
 	inv     llm.ToolInvocation
@@ -122,8 +123,23 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 			return res, nil, errors.Join(err, store.Close()), fmt.Errorf("save subtask input: %w", err)
 		}
 	}
+	// investigationModel applies only to a foreground call. A background child
+	// keeps the parent model, even when the setting is missing or unusable.
+	choice := investigationChoice{inherit: true}
+	if !args.Background {
+		var resolveErr error
+		choice, resolveErr = c.resolveInvestigation()
+		if resolveErr != nil || choice.reason != "" {
+			res, stop, toolErr := c.finishUnavailable(ctx, store, inv, choice, resolveErr)
+			return res, nil, stop, toolErr
+		}
+	}
 	spec, specErr := c.investigationSpec(store, inv, history, intent)
-	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr}
+	model := c
+	if spec != nil {
+		model = applyInvestigation(spec, c, choice)
+	}
+	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr, model: model}
 	if args.Background {
 		report := session.SubtaskResult{Status: "running", InvocationID: inv.ID, Transcript: store.Path}
 		return tools.ToolResult{Status: tools.ResultBackground, Text: report.Text(), OutputFile: store.Path}, d, nil, nil
@@ -168,7 +184,11 @@ func (d *delegation) run() subtaskCompletion {
 		budget.wakeLocked()
 		budget.mu.Unlock()
 	}()
-	host := investigationHost{parent: d.parent, model: d.parent, posts: d.posts, accounting: Config{Session: d.parent.Session, resources: budget}}
+	model := d.model
+	if model == nil {
+		model = d.parent
+	}
+	host := investigationHost{parent: d.parent, model: model, posts: d.posts, accounting: Config{Session: d.parent.Session, resources: budget}}
 	var result investigationResult
 	if d.specErr != nil {
 		result = failedInvestigation("error", d.specErr)

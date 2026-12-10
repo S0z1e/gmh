@@ -66,6 +66,8 @@ type SubtaskResult struct {
 	Transcript   string `json:"transcript"`
 	Reason       string `json:"reason,omitempty"`
 	Result       string `json:"result,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
 	Truncated    bool   `json:"truncated,omitempty"`
 }
 

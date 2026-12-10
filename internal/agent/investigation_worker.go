@@ -32,7 +32,10 @@ type investigationSpec struct {
 	HasContinuation                        bool
 	MaxSteps, ContextLimit, Attempts, Doom int
 	Client                                 *llm.Client
+	Reviewer                               *llm.Client `json:",omitempty"` // parent model for automatic approvals
+	SelectedModel                          bool        `json:",omitempty"` // foreground investigationModel override
 	HTTPTimeout                            *time.Duration
+	ReviewTimeout                          *time.Duration `json:",omitempty"`
 	Tools                                  []llm.ToolDef
 	Hooks                                  plugins.InvestigationHooks
 	History                                []llm.Message
@@ -210,9 +213,15 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
 	}
 	p.reviewer = s.Client
+	if s.Reviewer != nil {
+		p.reviewer = s.Reviewer
+		if s.ReviewTimeout != nil {
+			p.reviewer.HTTP = &http.Client{Timeout: *s.ReviewTimeout, Transport: p}
+		}
+	}
 	defs := investigationTools(s.Tools)
 	c := &Config{
-		worker: p, Client: s.Client, Exec: executor, Session: store,
+		worker: p, selectedModel: s.SelectedModel, Client: s.Client, Exec: executor, Session: store,
 		Tools: defs, System: investigationPrompt(defs),
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
 		Headless: s.Headless, DenyInsteadOfPrompt: s.Deny, DoomLoopThreshold: s.Doom,
@@ -247,6 +256,12 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		result.Report.Status, result.Report.Reason = "cancelled", string(TerminalAbort)
 	} else if runErr != nil {
 		result.Report.Status = "failed"
+		if s.SelectedModel && modelRejected(runErr) {
+			result.Report.Reason = reasonModelUnavailable
+			if s.Client != nil {
+				result.Report.Provider, result.Report.Model = s.Client.Provider, s.Client.Model
+			}
+		}
 		if answer == "" {
 			answer = runErr.Error()
 		}

@@ -421,7 +421,11 @@ func (c *Config) finishBudget(text *string, runErr *error) {
 		}
 	}
 	if r.emittedErr != nil {
-		*text, *runErr = r.text, r.emittedErr
+		if c.selectedModel && runErr != nil && *runErr != nil && modelRejected(*runErr) {
+			*runErr = errors.Join(*runErr, r.emittedErr)
+		} else {
+			*text, *runErr = r.text, r.emittedErr
+		}
 	}
 	if r.tracker != nil {
 		s := r.budgetState()

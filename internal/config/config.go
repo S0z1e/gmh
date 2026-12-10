@@ -175,6 +175,11 @@ type Provider struct {
 	BaseURL     string `json:"baseUrl"`
 	API         string `json:"api"`
 	Model       string `json:"model"`
+	// InvestigationModel is an optional model ID for a foreground read-only
+	// investigation. Empty inherits the active parent model. Background
+	// delegation keeps the parent model. The ID must be this provider's model
+	// or a models entry, and it must resolve to the parent's effective base URL.
+	InvestigationModel string `json:"investigationModel,omitempty"`
 	// APIKey is a literal key or a "$NAME" / "${NAME}" environment reference.
 	// "!command" is not supported.
 	APIKey  string            `json:"apiKey"`
@@ -408,6 +413,9 @@ func Merge(dst, src *File) {
 		if sp.Model != "" {
 			dp.Model = sp.Model
 		}
+		if sp.InvestigationModel != "" {
+			dp.InvestigationModel = sp.InvestigationModel
+		}
 		if sp.APIKey != "" {
 			dp.APIKey = sp.APIKey
 		}
@@ -589,6 +597,13 @@ func (p Provider) ResolveModel(id string) (Model, bool) {
 		return m, true
 	}
 	return m, false
+}
+
+// ConfiguredModel reports whether id is this provider's flat model or a
+// models entry. An empty models list does not accept an arbitrary id;
+// ResolveModel still does, for an explicit startup or /model override.
+func (p Provider) ConfiguredModel(id string) bool {
+	return id != "" && p.hasModel(id)
 }
 
 // hasModel reports whether id is the provider's flat model or one
