@@ -97,12 +97,12 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	var spent llm.Usage
-	reviewer := c
-	if c.parent != nil {
-		reviewer = c.parent
+	client := c.Client
+	if c.worker != nil {
+		client = c.worker.reviewer
 	}
-	reviewCtx = c.requestContext(reviewCtx, "approval_review", 1, &spent, reviewer.ratesForAttempt())
-	msg, _, reviewErr := reviewer.Client.Chat(reviewCtx, []llm.Message{
+	reviewCtx = c.requestContext(reviewCtx, "approval_review", 1, &spent, c.ratesForAttempt())
+	msg, _, reviewErr := client.Chat(reviewCtx, []llm.Message{
 		{Role: "system", Content: reviewInstructions},
 		{Role: "user", Content: string(data)},
 	}, nil, nil)
@@ -116,8 +116,8 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	}
 	// Approval is a billed request between reserving a batch and dispatching
 	// its tool. It can use the exact remaining child token or cost allowance.
-	if c.resources != nil {
-		if err := c.resources.checkChildDispatch(0); err != nil {
+	if c.worker != nil {
+		if err := c.budgetRequestWithChildSlots(0); err != nil {
 			return false, "", err
 		}
 	}

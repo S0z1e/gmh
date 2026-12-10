@@ -32,6 +32,7 @@ const (
 	EventToolEnd     EventKind = "tool_end"
 	// EventSubtaskStarted publishes the cancellable invocation and its transcript.
 	EventSubtaskStarted EventKind = "subtask_started"
+	EventSubtaskDone    EventKind = "subtask_done"
 	// EventApproval fires when the loop pauses for a tool approval.
 	// Text carries the approval prompt. The answer itself is visible
 	// in the following ToolEnd (denied) or ToolStart/ToolEnd (approved).
@@ -110,9 +111,11 @@ const (
 )
 
 type Event struct {
-	StepID    string
-	SessionID string
-	Kind      EventKind
+	SubtaskID  string // outer delegation ID for child step events
+	Background bool   // background delegation launch
+	StepID     string
+	SessionID  string
+	Kind       EventKind
 	// NoticeLevel is "info" for a non-error notice. Empty means warning.
 	NoticeLevel string
 	// Text is a streamed delta for TextDelta, the final answer for Done.

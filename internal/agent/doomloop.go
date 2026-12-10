@@ -76,6 +76,8 @@ var ErrRepeatedToolCallDenied = errors.New("repeated tool call denied")
 type ContinuationRequest struct {
 	// Context bounds the prompt; implementations must stop waiting when it ends.
 	Context     context.Context `json:"-"`
+	SubtaskID   string
+	StepID      string
 	ToolName    string
 	RepeatCount int
 	Threshold   int

@@ -228,16 +228,45 @@
     the same policy as `ask-for-approval`. `auto` skips routine prompts and
     still asks for protected writes and host Git status under `--sandbox`.
 - Ask the agent to delegate a focused investigation, for example, “Delegate finding where the CLI saves sessions, then explain the result.” The `delegate` tool takes a `task` and a `context` string (which may be empty). The child receives those inputs, a read-only system prompt listing its available tools, and applicable workspace guidance. Its file reads, searches and intermediate replies go into a separate session transcript.
-  The parent waits for one child at a time. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus one tool-free final attempt if its allowance permits.
-
-  Each child has dispatch limits of 64,000 reported tokens, 32 tool calls and two minutes. At delegation, each limit is reduced to at most half the corresponding remaining allowance. Active turn and session dollar caps also give the child half the remaining priced spend. The earliest caller or turn deadline bounds the time calculation. Whole tokens and slots round down. The calculation includes recorded session usage and tool slots already reserved for the parent's batch. If the share has no whole token or tool slot, or an active dollar cap lacks configured rates, the child returns a reason before its first provider call.
-
-  All billed attempts, including retries, approval reviews and the tool-free final attempt, count toward the parent. A completed answer can use the exact token or cost allowance. A tool batch that exceeds the remaining child slots is refused in full. Automatic approval can review the last reserved tool slot. If the review spends the remaining child token or cost allowance, the tool stays unexecuted. A child that reaches its limit or deadline, or receives incomplete usage for a dispatched attempt, returns a failed result with the reason. The parent can use its remaining budget immediately. Providers report usage after dispatch, so one request can spend part or all of the reserve. The full reported charge stays on the parent's meter, and the usual turn and session limits still apply.
-
+  By default the parent waits for the child. The child can use the parent's available `read`, `grep`, `glob`, `read_guidance` and `git_status` tools under the current approval policy. It has up to eight model steps, reduced by a smaller parent step limit, plus one tool-free final attempt if its allowance permits.
   The parent receives the invocation ID, status, transcript path and up to 4096 UTF-8 bytes of result text. Cancelling the turn also cancels its child. RPC clients can cancel just the child.
   Compaction retains at most one `result` field across delegated receipts in the parent context, up to 4096 UTF-8 bytes in total. When compaction omits an older answer, the receipt keeps its transcript path and sets `truncated` to `true`.
   The child saves the terminal receipt after result hooks run. Reopening the parent restores that receipt once, even if the process stopped just before recording the delivery. A child with only a draft answer is marked `interrupted` with its transcript path. Recovery uses the previously recorded usage.
   To read the saved receipt, run `jq 'select(.role == "__subtask_finalized__") | .content | fromjson' "$transcript"` on the child transcript. Its path survives a parent session rename. For older sessions, find the `subtask_result` record with the matching `invocation_id` in the parent JSONL or its pre-compaction archive.
+- To delegate in the background, add `"background":true` to the same tool call.
+  For example, `{"task":"Find the CLI entry point","context":"","background":true}`
+  returns a running receipt with an `invocation_id` and a transcript path. The
+  parent can continue using tools while up to two background investigations
+  are outstanding. A third launch returns a tool error without creating a child.
+  The foreground slot remains available.
+- With a configured HTTP transport, up to two background provider calls and
+  one foreground child call may be outstanding. If a transport ignores
+  cancellation, its call continues to occupy that slot across turns until
+  it returns. A child that cannot obtain a transport slot within 250 ms
+  reports `child_transport_limit` before dispatch. Parent requests can continue.
+- The parent receives completed findings at model-step boundaries, in completion
+  order. If the model proposes a final answer with investigations outstanding,
+  the harness waits for the next finding and gives the model another step.
+  Aborting the turn, reaching a step or budget limit, or shutting down cancels
+  remaining children and settles them in their original session. A queued
+  session switch runs after that turn settles.
+- Each child has up to 64,000 reported tokens, 32 tool calls and two minutes,
+  limited further by the parent’s remaining turn and session budgets. A child
+  gets at most half the time remaining before the earliest turn or caller deadline.
+  When the first child starts, half the remaining token, tool-call and priced
+  spending capacity is reserved for the parent, rounding its token and tool
+  counts up. The two background slots divide the child share. A child with
+  insufficient headroom or an unpriced active dollar cap returns a reason
+  before sending its first provider request.
+- Requests, retries, approval reviews and tool-free final attempts count once
+  toward the shared meter. Each tool batch must fit in full. Automatic approval
+  can review the last reserved slot. If the review spends the last child token
+  or its remaining priced allowance, the tool stays unexecuted. An exact-cap
+  final answer can succeed. When a child's local limit, deadline or incomplete
+  usage stops it, the parent can use its remaining capacity. If some of that
+  capacity is reserved for other investigations, the parent waits for them to
+  reconcile or release it. Provider usage arrives after dispatch, so an
+  in-flight request can overshoot its allowance. The full charge is retained.
 - Editing: `edit` takes either `oldText` (must match exactly once —
   a failed match names the closest lines, so the call can be fixed
   instead of re-reading the file) or `startLine`/`endLine` (1-based,

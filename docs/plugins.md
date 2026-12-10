@@ -146,6 +146,8 @@ returns a non-string keeps the original result and warns on stderr
 (fail open). Hooks never bypass approval: anything they let through
 still prompts in suggest mode.
 
+A delegated investigation runs the parent's admitted `tool_call`, `tool_result` and `stop` hook programs in a fresh JavaScript runtime. The worker uses the source loaded by the parent and checks those hook registrations before its first model request. JavaScript globals are local to that runtime. Hooks that need session-wide state can read it from the plugin's data directory using `harness.getSession()`.
+
 ## Lifecycle hooks
 
 Six lifecycle hooks, all registered with `harness.on` at load time

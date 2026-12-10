@@ -474,7 +474,7 @@ func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Mess
 	defer cancel()
 	defer func() {
 		if c.resources != nil && c.resources.tracker != nil {
-			state := c.resources.tracker.State()
+			state := c.resources.budgetState()
 			c.LastTurnBudget = &state
 		}
 		c.resources = nil
@@ -482,7 +482,7 @@ func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Mess
 	if err != nil {
 		return nil, llm.Usage{}, err
 	}
-	state := c.resources.tracker.State()
+	state := c.resources.budgetState()
 	if state.HasUnenforcedCostCap() && state.Limits.Tokens == 0 && (state.Limits.SessionTokens == 0 || c.Session == nil) {
 		resource := "cost_usd"
 		if state.CostCap != turnbudget.CostCapUnenforced {

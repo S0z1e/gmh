@@ -220,6 +220,10 @@ func openLocked(id string, opts OpenOptions, replaceHeader func(*Store, *Header,
 			return nil, fmt.Errorf("recover subtask: %w", err)
 		}
 	}
+	if err := s.recoverBackgroundSubtasks(pending.background); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("recover background subtasks: %w", err)
+	}
 	if err := s.loadInitialUsageLocked(); err != nil {
 		if !(opts.RepairDamagedUsage && errors.Is(err, ErrUsageDamaged)) {
 			s.Close()

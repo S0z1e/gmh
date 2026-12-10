@@ -12,13 +12,6 @@ import (
 	"minimalharness/internal/session"
 )
 
-func (c *Config) usageStore() *session.Store {
-	if c.parent != nil {
-		return c.parent.Session
-	}
-	return c.Session
-}
-
 // RatesReady reports whether the configured schedule covers this model's API.
 func (c *Config) RatesReady() bool {
 	return c.UsageRates.BudgetReady() && (c.Client == nil || c.Client.Mode() != "anthropic" || c.UsageRates.CacheWriteConfigured)
@@ -58,11 +51,19 @@ func priceAttempt(record *session.UsageAttempt, rates llm.Rates) *big.Rat {
 // Accounting runs even when request diagnostics are disabled. Persist exactly
 // the observed attempt before another request or tool action can begin.
 func (c *Config) recordAttempt(operation string, attempt int, trace llm.RequestTrace, rates llm.Rates) {
+	if c.resources != nil {
+		c.resources.recordMu.Lock()
+		defer c.resources.recordMu.Unlock()
+	}
 	c.usageAttempts++
+	if c.worker != nil {
+		c.worker.meter(c, investigationRequest{Kind: "usage", Operation: operation, Attempt: attempt, Trace: &trace})
+		return
+	}
 	record := session.UsageAttempt{ID: trace.ID, Operation: operation, Attempt: attempt, Request: trace}
 	cost := priceAttempt(&record, rates)
 	var err error
-	if store := c.usageStore(); store != nil {
+	if store := c.Session; store != nil {
 		err = store.RecordUsage(record)
 	}
 	quarantined := false
@@ -101,7 +102,7 @@ func (c *Config) meteringGapStopsTurn() bool {
 		return true
 	}
 	r := c.resources
-	return r != nil && r.failure != nil
+	return r != nil && r.meterFailure() != nil
 }
 
 // invalidUsageStopsTurn reports whether a malformed provider report ends
@@ -110,10 +111,13 @@ func (c *Config) meteringGapStopsTurn() bool {
 // attempts pass the bound. The tracker is what enforces that bound, so a
 // single quarantined report does not end a non-strict turn by itself.
 func (c *Config) invalidUsageStopsTurn() bool {
+	if c.worker != nil {
+		return c.worker.strict
+	}
 	if c.resources == nil || c.resources.tracker == nil {
 		return true
 	}
-	return c.resources.tracker.State().Limits.StrictMetering
+	return c.resources.budgetState().Limits.StrictMetering
 }
 
 // errInvalidTurnUsage is an overflow while folding a valid provider report
@@ -194,8 +198,11 @@ func (c *Config) addObservedUsage(total *llm.Usage, usage llm.Usage) {
 }
 
 func (c *Config) requestContext(ctx context.Context, operation string, attempt int, spent *llm.Usage, rates llm.Rates) context.Context {
-	store := c.usageStore()
-	if c.parent != nil {
+	requiredSlots := int64(1)
+	if c.worker != nil {
+		if operation == "approval_review" {
+			requiredSlots = 0 // the tool batch already holds its slot
+		}
 		operation = "Subtask " + operation
 	}
 	requestCtx := llm.WithRequestObserver(ctx, func(trace llm.RequestTrace) {
@@ -221,32 +228,45 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 		}
 	})
 	requestCtx = llm.WithRequestStart(requestCtx, func(trace llm.RequestTrace) error {
-		if store == nil {
-			return nil
+		if c.worker != nil {
+			return c.worker.meter(c, investigationRequest{Kind: "begin", ID: trace.ID, Count: requiredSlots, Operation: operation})
 		}
-		if err := store.BeginUsageAttempt(trace.ID); err != nil {
-			// Typed so Summarize can tell a pre-dispatch gate failure from a
-			// callback that ran and simply reported no usage.
-			c.persistErr = &usageGateError{fmt.Errorf("save pending provider usage attempt: %w", err)}
-			return c.persistErr
-		}
-		return nil
+		return c.beginAttempt(trace.ID)
 	})
 	// A gate failure happens before HTTP. Record that explicitly so the marker
 	// can later be reconciled as not-dispatched instead of unknown usage.
 	// Suppression still drops the attempt before the completed-attempt observer.
 	// A failure before the marker exists leaves no note: there is nothing to reconcile.
 	requestCtx = llm.WithRequestAbort(requestCtx, func(id string) {
-		if store == nil || id == "" {
+		if c.worker != nil {
+			c.worker.meter(c, investigationRequest{Kind: "undispatched", ID: id})
 			return
 		}
-		var marker *session.ErrPendingUsageMarker
-		if c.persistErr != nil && !errors.As(c.persistErr, &marker) {
-			return
-		}
-		if err := store.MarkUsageNotDispatched(id); err != nil {
-			c.notePersistErr(fmt.Errorf("record not-dispatched provider usage: %w", err))
-		}
+		c.abortAttempt(id)
 	})
 	return requestCtx
+}
+
+func (c *Config) beginAttempt(id string) error {
+	if store := c.Session; store != nil {
+		if err := store.BeginUsageAttempt(id); err != nil {
+			c.persistErr = &usageGateError{fmt.Errorf("save pending provider usage attempt: %w", err)}
+			return c.persistErr
+		}
+	}
+	return nil
+}
+
+func (c *Config) abortAttempt(id string) {
+	store := c.Session
+	if store == nil || id == "" {
+		return
+	}
+	var marker *session.ErrPendingUsageMarker
+	if c.persistErr != nil && !errors.As(c.persistErr, &marker) {
+		return
+	}
+	if err := store.MarkUsageNotDispatched(id); err != nil {
+		c.notePersistErr(fmt.Errorf("record not-dispatched provider usage: %w", err))
+	}
 }

@@ -302,7 +302,7 @@ type Client struct {
 	// (provider + model). Authorization, Content-Type, Accept and
 	// x-api-key are never taken from here: auth is the client's job.
 	Headers map[string]string
-	HTTP    *http.Client
+	HTTP    *http.Client `json:"-"`
 }
 
 // OutputTokenLimit reports the output reservation actually sent by this client.
@@ -369,6 +369,17 @@ func (c *Client) httpClient() *http.Client {
 	// Require the configured API endpoint to answer directly.
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return client
+}
+
+// PostProvider sends an already prepared investigation request through this
+// client's transport and cookie jar, with the same endpoint and redirect policy.
+func (c *Client) PostProvider(ctx context.Context, header http.Header, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = header
+	return c.httpClient().Do(req)
 }
 
 // DefaultTotalTimeout is the per-request backstop when the model

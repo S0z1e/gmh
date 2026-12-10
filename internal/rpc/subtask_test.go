@@ -43,6 +43,9 @@ func TestRPCCancelDelegatedInvestigationAndResumeParent(t *testing.T) {
 			}
 			// Wait at a real child approval boundary without racing a timer.
 			req := d.waitFor("approval_request", timeout)
+			if req["subtask_id"] != invocation || req["step_id"] == nil || req["step_id"] == start["step_id"] {
+				t.Fatalf("approval belongs to the wrong child or step: start=%v request=%v", start, req)
+			}
 			if req["tool"] != "git_status" {
 				t.Fatalf("child bypassed the parent approval policy: %v", req)
 			}
@@ -115,6 +118,42 @@ func TestRPCCancelDelegatedInvestigationAndResumeParent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRPCChildContinuationIdentifiesItsModelStep(t *testing.T) {
+	const timeout = 10 * time.Second
+	read := fakeStep{kind: "tool", tool: "read", args: map[string]any{"path": "t.txt"}}
+	a, runner, _ := setupTestApp(t, "auto", []fakeStep{
+		{kind: "tool", tool: "delegate", args: map[string]any{"task": "inspect file", "context": ""}},
+		read, read, {kind: "text", text: "parent done"},
+	})
+	a.Cfg.DoomLoopThreshold = 2
+	d := startDriver(t, a, runner)
+	t.Cleanup(func() { _ = d.inW.Close() })
+	d.waitFor("ready", timeout)
+	d.send(map[string]any{"id": "p", "type": "prompt", "message": "delegate the inspection"})
+	d.waitForResponse("p", timeout)
+	start := d.waitFor("subtask_started", timeout)
+	dialog := d.waitFor("continuation_request", timeout)
+	if dialog["subtask_id"] != start["invocation_id"] || dialog["step_id"] == nil || dialog["step_id"] == start["step_id"] {
+		t.Fatalf("wrong child or step: start=%v dialog=%v", start, dialog)
+	}
+	// The second child model step requested the repeated read.
+	var step map[string]any
+	for range 2 {
+		for {
+			step = d.waitFor("step_usage", timeout)
+			if step["subtask_id"] == start["invocation_id"] {
+				break
+			}
+		}
+	}
+	if step["step_id"] != dialog["step_id"] {
+		t.Fatalf("dialog=%v child step=%v", dialog, step)
+	}
+	d.query(t, "deny", "continuation_response", map[string]any{"continuation_id": dialog["id"], "decision": "deny"})
+	d.waitFor("agent_settled", timeout)
+	d.quit(t)
 }
 
 // Check the actual append count and IDs before replay repairs the tool batch.

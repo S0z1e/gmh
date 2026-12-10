@@ -11,6 +11,14 @@ import (
 
 const usagePendingPrefix = "usage-pending-"
 
+// LeaveUsageAttemptPending keeps an interrupted dispatch's durable marker
+// and makes the live session reload the same recovery evidence as a reopen.
+func (s *Store) LeaveUsageAttemptPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usageLoaded = false
+}
+
 // usageBeginFaultHook, when set by tests, fails one durability step
 // inside BeginUsageAttempt. Production leaves it nil. The points are
 // "sync", "close", "dirsync", and "create".

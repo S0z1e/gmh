@@ -13,6 +13,7 @@ type line struct {
 	err  error
 }
 type Lines struct {
+	PromptGate
 	scanner      *bufio.Scanner
 	lines        chan line
 	stop         chan struct{}

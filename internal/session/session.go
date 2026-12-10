@@ -338,7 +338,7 @@ func (s *Store) Append(m llm.Message) error {
 	if len(b)+1 >= maxRecordBytes {
 		return fmt.Errorf("session message exceeds the %d-byte record limit", maxRecordBytes)
 	}
-	if err := s.writeRecord(b); err != nil {
+	if err := s.writeRecord(m.Role, b); err != nil {
 		return err
 	}
 	s.acknowledgeOutputs(m)
@@ -347,12 +347,17 @@ func (s *Store) Append(m llm.Message) error {
 
 // writeRecord runs under mu. A successful append is synced before the caller
 // may dispatch a side effect depending on that record.
-func (s *Store) writeRecord(b []byte) error {
+func (s *Store) writeRecord(role string, b []byte) error {
 	unlock, err := lockTranscript(s.file)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if role == subtaskFinalRole {
+		if err := recoverWorkerTailLocked(s.file); err != nil {
+			return err
+		}
+	}
 	return s.appendRecord(s.file, b)
 }
 
@@ -461,7 +466,7 @@ func (s *Store) MarkCompactMessages(msgs []llm.Message) error {
 	if err != nil {
 		return err
 	}
-	return s.writeRecord(b)
+	return s.writeRecord(compactMarkerRole, b)
 }
 
 // CheckpointFits reports whether a replacement can be loaded as one session

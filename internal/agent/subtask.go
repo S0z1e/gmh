@@ -6,55 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
 	"minimalharness/internal/tools"
 )
 
 const maxSubtaskSteps = 8
 
 var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
-
-// The parent waits on the same goroutine. Only cancellation crosses threads.
-type activeSubtask struct {
-	mu     sync.Mutex
-	id     string
-	ctx    context.Context
-	cancel context.CancelFunc
-}
-
-func (s *activeSubtask) start(parent context.Context, id string, deadline time.Time) (context.Context, context.CancelFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	ctx, cancel := context.WithDeadline(parent, deadline)
-	s.id, s.ctx, s.cancel = id, ctx, cancel
-	return ctx, cancel
-}
-
-// Close cancellation before choosing the reason saved in the child transcript
-// and parent receipt. The delegate still owns the context during settlement.
-func (s *activeSubtask) finish() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.id, s.ctx, s.cancel = "", nil, nil
-}
-
-// CancelSubtask cancels the matching foreground child and leaves the parent
-// turn running. An ID from an earlier invocation cannot stop a later child.
-func (c *Config) CancelSubtask(invocationID string) bool {
-	s := &c.activeSubtask
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.id != invocationID || s.ctx == nil || s.ctx.Err() != nil {
-		return false
-	}
-	s.cancel()
-	return s.ctx.Err() == context.Canceled
-}
 
 func investigationPrompt(defs []llm.ToolDef) string {
 	const scope = "Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent."
@@ -68,110 +30,171 @@ func investigationPrompt(defs []llm.ToolDef) string {
 	return scope + "\nThe available tools are " + strings.Join(names, ", ") + "."
 }
 
-func (c *Config) investigation(store *session.Store) *Config {
+func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
 	var defs []llm.ToolDef
-	for _, def := range c.Tools {
+	for _, def := range offered {
 		switch def.Function.Name {
 		case "read", "grep", "glob", tools.GuidanceTool, tools.GitStatusTool:
 			defs = append(defs, def)
 		}
 	}
+	return defs
+}
+
+func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent) (*investigationSpec, error) {
 	steps := maxSubtaskSteps
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
-	// Start with fresh read snapshots, jobs and output access. The workspace,
-	// trust decision and policy hooks come from the already configured parent.
-	exec := &tools.Executor{
-		Root: c.Exec.Root, UntrustedWorkspace: c.Exec.UntrustedWorkspace, Guidance: c.Exec.Guidance,
-		Plugins: c.Exec.Plugins, ImageInput: c.Exec.ImageInput, Sandbox: c.Exec.Sandbox,
+	s := &investigationSpec{
+		Family: c.Session.OutputID(), TranscriptID: store.ID, Root: c.Exec.Root,
+		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
+		Client: c.Client, Tools: investigationTools(c.Tools), History: history, Invocation: inv, Intent: intent,
+		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
+		Trace: c.TraceRequests, Strict: c.invalidUsageStopsTurn(),
+		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
+		HasContinuation: c.ConfirmContinuation != nil,
 	}
-	return &Config{
-		parent: c, Client: c.Client, Exec: exec, Tools: defs, Session: store,
-		System:   investigationPrompt(defs),
-		MaxSteps: steps, ContextLimit: c.ContextLimit, MaxLLMAttempts: c.MaxLLMAttempts,
-		UsageRates: c.UsageRates, TraceRequests: c.TraceRequests,
-		Headless: c.Headless, DenyInsteadOfPrompt: c.DenyInsteadOfPrompt, Ask: c.Ask,
-		DoomLoopThreshold: c.DoomLoopThreshold, ConfirmContinuation: c.ConfirmContinuation,
-		OnEvent: func(e Event) {
-			switch e.Kind {
-			case EventStepUsage, EventLLMRequest, EventApproval, EventApprovalReview:
-				if c.OnEvent != nil {
-					c.OnEvent(e)
-				}
-			}
-		},
+	if c.Exec.Guidance != nil {
+		s.GuidanceID = c.Exec.Guidance.FileID()
 	}
+	if c.Client == nil {
+		return nil, errors.New("investigation requires a configured provider")
+	}
+	if h := c.Client.HTTP; h != nil {
+		s.HTTPTimeout = &h.Timeout
+	}
+	if c.Exec.Plugins != nil {
+		reg, ok := c.Exec.Plugins.(*plugins.Registry)
+		if !ok {
+			return nil, errors.New("cannot isolate the configured in-process plugin runner")
+		}
+		hooks, err := reg.InvestigationHooks()
+		if err != nil {
+			return nil, err
+		}
+		s.Hooks = hooks
+		if s.Untrusted && len(hooks.Programs) != 0 {
+			return nil, errors.New("cannot activate workspace plugins in an untrusted investigation")
+		}
+	}
+	return s, nil
 }
 
-// A delivered report is a successful tool invocation even when the child was
-// cancelled or hit its own step limit. Storage failures stop the parent.
-func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, persistErr, toolErr error) {
+// A prepared background investigation starts only after the parent has committed
+// the launch acknowledgement. Foreground callers still wait for the report.
+type delegation struct {
+	parent  *Config
+	store   *session.Store
+	spec    *investigationSpec
+	specErr error
+	budget  *turnResources
+	posts   chan struct{}
+	inv     llm.ToolInvocation
+	ctx     context.Context
+}
+
+func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, background *delegation, stopParent, toolErr error) {
 	if c.Session == nil || c.Exec == nil {
-		return res, nil, errors.New("delegation requires a workspace and a parent session")
+		return res, nil, nil, errors.New("delegation requires a workspace and a parent session")
 	}
-	var args struct{ Task, Context string }
+	var args struct {
+		Task, Context string
+		Background    bool
+	}
 	if err := json.Unmarshal([]byte(inv.Arguments), &args); err != nil {
-		return res, nil, err
+		return res, nil, nil, err
+	}
+	if args.Background && c.background != nil && c.background.pending >= maxBackgroundSubtasks {
+		return res, nil, nil, fmt.Errorf("all %d background investigation slots are occupied", maxBackgroundSubtasks)
 	}
 	store, err := c.Session.NewSubtask()
 	if err != nil {
 		err = fmt.Errorf("create subtask transcript: %w", err)
-		return res, err, err
+		return res, nil, err, err
 	}
-	defer func() {
-		if err := store.Close(); err != nil {
-			persistErr = fmt.Errorf("close subtask transcript: %w", err)
-		}
-	}()
 	history := []llm.Message{{Role: "user", Kind: "task", Content: args.Task}}
 	if args.Context != "" {
 		history = append(history, llm.Message{Role: "user", Kind: "subtask_context", Content: args.Context})
 	}
 	for _, m := range history {
 		if err := store.Append(m); err != nil {
-			return res, err, fmt.Errorf("save subtask input: %w", err)
+			return res, nil, errors.Join(err, store.Close()), fmt.Errorf("save subtask input: %w", err)
 		}
+	}
+	spec, specErr := c.investigationSpec(store, inv, history, intent)
+	d := &delegation{parent: c, store: store, ctx: ctx, inv: inv, spec: spec, specErr: specErr}
+	if args.Background {
+		report := session.SubtaskResult{Status: "running", InvocationID: inv.ID, Transcript: store.Path}
+		return tools.ToolResult{Status: tools.ResultBackground, Text: report.Text(), OutputFile: store.Path}, d, nil, nil
 	}
 	if err := c.Session.RecordSubtaskStart(inv, store.Path); err != nil {
-		return res, err, fmt.Errorf("save subtask reference: %w", err)
+		return res, nil, errors.Join(err, store.Close()), fmt.Errorf("save subtask reference: %w", err)
 	}
-	child := c.investigation(store)
-	deadline, _ := ctx.Deadline() // includes the caller's and the turn's deadline
-	allowance := c.resources.tracker.ChildAllowance(time.Now(), deadline)
-	childCtx, cancel := c.activeSubtask.start(ctx, inv.ID, allowance.Deadline())
-	defer cancel()
-	defer c.activeSubtask.finish()
-	child.resources = &turnResources{turnMeter: c.resources.turnMeter, child: allowance, childCtx: childCtx}
-	c.emit(Event{Kind: EventSubtaskStarted, ToolName: inv.ToolName, ToolCallID: inv.ToolCallID, InvocationID: inv.ID, ToolOutputFile: store.Path})
-	answer, usage, runErr := child.runTask(childCtx, history, intent)
-	c.addObservedUsage(total, usage)
+	d.start(false)
+	done := d.run()
+	c.activeSubtasks.remove(inv.ID)
+	c.addObservedUsage(total, done.usage)
+	report := done.report
+	if !done.finalized {
+		c.noteStorageErr(done.err)
+		return tools.ToolResult{OutputFile: report.Transcript}, nil, done.err, done.err
+	}
+	return tools.ToolResult{Text: report.Text(), OutputFile: report.Transcript, Truncated: report.Truncated}, nil, done.err, nil
+}
 
-	report := session.SubtaskResult{InvocationID: inv.ID, Status: "completed", Transcript: store.Path, Reason: string(child.LastTerminalReason)}
+func (d *delegation) start(background bool) {
+	inv := d.inv
+	if d.spec != nil && d.spec.HTTPTimeout != nil {
+		d.posts = d.parent.providerRelays.slots(background)
+	}
+	meter := d.parent.resources.turnMeter
+	deadline, _ := d.ctx.Deadline()
+	meter.mu.Lock()
+	claim := meter.tracker.ChildAllowance(time.Now(), deadline, background)
+	meter.mu.Unlock()
+	d.ctx = d.parent.activeSubtasks.start(d.ctx, SubtaskStatus{InvocationID: inv.ID, ToolCallID: inv.ToolCallID,
+		Transcript: d.store.Path, Background: background}, claim.Deadline())
+	d.budget = &turnResources{turnMeter: meter, child: claim, childCtx: d.ctx}
+	d.parent.emit(Event{Kind: EventSubtaskStarted, ToolName: inv.ToolName, ToolCallID: inv.ToolCallID,
+		InvocationID: inv.ID, ToolOutputFile: d.store.Path, Background: background})
+}
+
+func (d *delegation) run() subtaskCompletion {
+	inv, budget := d.inv, d.budget
+	defer func() {
+		budget.mu.Lock()
+		budget.child.Release()
+		budget.wakeLocked()
+		budget.mu.Unlock()
+	}()
+	host := investigationHost{parent: d.parent, model: d.parent, posts: d.posts, accounting: Config{Session: d.parent.Session, resources: budget}}
+	var result investigationResult
+	if d.specErr != nil {
+		result = failedInvestigation("error", d.specErr)
+	} else {
+		result = host.run(d.ctx, d.spec)
+	}
+	cancelErr := d.parent.activeSubtasks.finish(inv.ID)
+	report := result.Report
+	report.InvocationID, report.Transcript = inv.ID, d.store.Path
 	switch {
-	case errors.Is(runErr, ErrApprovalDetached):
-		report.Status, report.Reason = "cancelled", "approval_detached"
-	case child.LastTerminalReason == TerminalAbort:
+	case report.Reason == "forced_stop", report.Reason == "approval_detached":
+	case errors.Is(cancelErr, context.Canceled):
 		report.Status, report.Reason = "cancelled", string(TerminalAbort)
-	case errors.Is(runErr, errSubtaskApprovalUnavailable):
-		report.Status, report.Reason = "cancelled", "approval_unavailable"
-	case runErr != nil:
-		report.Status = "failed"
-		if answer == "" && runErr != nil {
-			answer = runErr.Error()
-		}
+	case errors.Is(cancelErr, context.DeadlineExceeded):
+		report.Status, report.Reason = "failed", "child_deadline"
 	}
-	if c.Exec.Plugins != nil {
-		answer = c.Exec.Plugins.RunToolResultHooks(ctx, inv.ToolName, inv.Arguments, answer, runErr)
+	stopParent := host.accounting.persistErr
+	if result.StorageError != "" {
+		stopParent = errors.Join(stopParent, errors.New(result.StorageError))
 	}
-	answer = strings.ToValidUTF8(answer, "\uFFFD")
-	report.Result = textutil.Prefix(answer, session.MaxSubtaskResultBytes)
-	report.Truncated = len(report.Result) < len(answer)
-	if err := store.FinalizeSubtask(report); err != nil {
-		// Leave the start outstanding so reopen can settle it from durable evidence.
-		err = fmt.Errorf("finalize subtask: %w", err)
-		c.noteStorageErr(err)
-		return tools.ToolResult{OutputFile: store.Path}, err, err
+	finalErr := d.store.FinalizeSubtask(report)
+	if finalErr != nil {
+		stopParent = errors.Join(stopParent, fmt.Errorf("finalize subtask: %w", finalErr))
 	}
-	return tools.ToolResult{Text: report.Text(), OutputFile: store.Path, Truncated: report.Truncated}, child.persistErr, nil
+	if err := d.store.Close(); err != nil {
+		stopParent = errors.Join(stopParent, fmt.Errorf("close subtask transcript: %w", err))
+	}
+	return subtaskCompletion{callID: inv.ToolCallID, report: report, finalized: finalErr == nil, usage: host.spent, err: stopParent}
 }

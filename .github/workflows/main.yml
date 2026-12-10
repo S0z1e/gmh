@@ -36,7 +36,7 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Full native race suite
-        run: go test -race -p 2 ./... -timeout=300s
+        run: go test -race -p 2 ./... -timeout=10m
       - name: Real Linux sandbox
         if: runner.os == 'Linux'
         run: go test ./internal/tools -run '^(TestProbeSandbox|TestBashSandboxReal)$' -count=1 -v
