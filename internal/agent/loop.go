@@ -32,11 +32,20 @@ const DefaultMaxSteps = 50
 
 type Config struct {
 	worker         *investigationPeer
+	selectedModel  bool // this child applied investigationModel
 	activeSubtasks activeSubtasks
 	background     *backgroundSubtasks
 	providerRelays providerRelaySlots
 	eventMu        sync.Mutex
 	Client         *llm.Client
+	// ProviderName is the Select key of the provider this client is using.
+	// Empty means the top-level shorthand from startup: delegation keeps the
+	// parent model and does not follow a provider added later. A non-empty
+	// key is looked up again, so a later defaultProvider does not retarget it.
+	// ConfigPath is an explicit config file; empty reloads the trust-filtered
+	// global and project files at delegation time.
+	ProviderName   string
+	ConfigPath     string
 	Exec           *tools.Executor
 	Tools          []llm.ToolDef
 	System         string
@@ -845,6 +854,9 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 			return attempt, spent, c.persistErr
 		}
 		if budgetErr := c.budgetError(); budgetErr != nil {
+			if err != nil && c.selectedModel && modelRejected(err) {
+				return attempt, spent, errors.Join(err, budgetErr)
+			}
 			return attempt, spent, budgetErr
 		}
 		if c.persistErr != nil {
@@ -1062,10 +1074,14 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	finishBlocked := func() (string, llm.Usage, error) {
 		blocked := fmt.Errorf("task blocked: %d tool attempts failed without proven state or result progress", MaxFailedFixAttempts)
 		if ctx.Err() == nil {
-			graceText, graceUsage, ok := c.graceCall(ctx, msgs, blockedGracePrompt(blocked, c.progress.lastErrors), guidanceState)
+			graceText, graceUsage, graceErr := c.graceCall(ctx, msgs, blockedGracePrompt(blocked, c.progress.lastErrors), guidanceState)
 			c.addObservedUsage(&total, graceUsage)
-			if ok {
+			if graceErr == nil {
 				lastText = graceText
+			} else if c.selectedModelRejection(graceErr) {
+				c.LastTerminalReason = TerminalError
+				c.emit(Event{Kind: EventError, Err: graceErr, Text: lastText, Usage: total, TerminalReason: TerminalError})
+				return lastText, total, graceErr
 			}
 		}
 		if err := ctx.Err(); err != nil {
@@ -2108,10 +2124,14 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	// tool-call step's text. A failed final attempt adds no assistant
 	// message; a context checkpoint may already have been committed.
 	if ctx.Err() == nil {
-		graceText, graceUsage, ok := c.graceCall(ctx, msgs, "You have reached the step limit. Give your best final answer now, summarising what was done and what remains unfinished. Do not call any more tools.", guidanceState)
+		graceText, graceUsage, graceErr := c.graceCall(ctx, msgs, "You have reached the step limit. Give your best final answer now, summarising what was done and what remains unfinished. Do not call any more tools.", guidanceState)
 		c.addObservedUsage(&total, graceUsage)
-		if ok {
+		if graceErr == nil {
 			lastText = graceText
+		} else if c.selectedModelRejection(graceErr) {
+			c.LastTerminalReason = TerminalError
+			c.emit(Event{Kind: EventError, Err: graceErr, Text: lastText, TerminalReason: TerminalError})
+			return lastText, total, graceErr
 		}
 	}
 	capped := fmt.Errorf("step cap reached (%d); the task was not finished", steps)
@@ -2122,13 +2142,18 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 
 // graceCall makes the one tool-less final call after the step cap
 // (or a blocked turn). It returns the model's final text, its
-// usage, and whether the call succeeded. The call runs under a
-// 60-second timeout. The instruction is the caller's: the cap asks
-// for a best final answer, the blocked turn for a summary of what
-// was verified, what failed and what is left.
-func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, bool) {
-	if c.persistErr != nil || c.budgetRequest() != nil {
-		return "", llm.Usage{}, false
+// usage, and the provider or local error. A nil error means the
+// final text was accepted. The call runs under a 60-second timeout.
+// The instruction is the caller's: the cap asks for a best final
+// answer, the blocked turn for a summary of what was verified, what
+// failed and what is left. A model rejection is returned intact so
+// the investigation receipt can classify it.
+func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, error) {
+	if c.persistErr != nil {
+		return "", llm.Usage{}, c.persistErr
+	}
+	if err := c.budgetRequest(); err != nil {
+		return "", llm.Usage{}, err
 	}
 	// Bound grace calls to a single attempt (no retry amplification during wrap-up).
 	prevAttempts := c.MaxLLMAttempts
@@ -2148,11 +2173,11 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 		c.addObservedUsage(&total, u)
 		c.emit(Event{Kind: EventStepUsage, Usage: u})
 		if err != nil {
-			return "", total, false
+			return "", total, err
 		}
 		graceMsgs = append(compacted, instructionMsg)
 		if !c.checkpointContextFits(graceMsgs, nil) {
-			return "", total, false
+			return "", total, errors.New("grace call does not fit the context budget")
 		}
 	}
 	apiMsgs := c.promptView(graceMsgs)
@@ -2164,16 +2189,19 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, nil)
 	}
 	c.emit(Event{Kind: EventStepUsage, Usage: spent})
-	if err != nil || final.Content == "" || len(final.ToolCalls) > 0 || final.FinishReason == "length" || final.FinishReason == "max_tokens" || final.FinishReason == "incomplete" {
-		return "", total, false
+	if err != nil {
+		return "", total, err
+	}
+	if final.Content == "" || len(final.ToolCalls) > 0 || final.FinishReason == "length" || final.FinishReason == "max_tokens" || final.FinishReason == "incomplete" {
+		return "", total, errors.New("grace call produced no final answer")
 	}
 	if c.Session != nil {
 		c.persist(final)
 		if c.persistErr != nil {
-			return "", total, false
+			return "", total, c.persistErr
 		}
 	}
-	return final.Content, total, true
+	return final.Content, total, nil
 }
 
 // stoppedReport gives callers a usable failure report even if the last tool-call

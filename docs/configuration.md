@@ -50,7 +50,8 @@ the active decision.
         {"id": "example-reasoning-model", "reasoning": true, "contextWindow": 256000, "maxTokens": 16384,
          "input": ["text", "image"]},
         {"id": "example-chat-model-2", "api": "openai-completions"}
-      ]
+      ],
+      "investigationModel": "example-chat-model-2"
     }
   }
 }
@@ -133,6 +134,22 @@ default token caps and what they mean in illustrative dollars.
 `input` declares what the model accepts
 (`["text"]`, or `["text", "image"]` for image input — see
 [images](images.md)).
+
+`investigationModel` on a provider selects the model for a foreground
+read-only `delegate` investigation. Background `delegate` keeps the
+parent model. Omit the field to keep the active parent model.
+The ID must be that provider's `model` or one of its `models` entries,
+and it must resolve to the parent's effective base URL, with the usual
+endpoint-bound credential check.
+The child uses the selected model's API, supported inputs, context
+window and output limit; the parent's client stays as it was.
+An unknown or ineligible ID fails that investigation with
+`model_unavailable` and does not contact the provider. When a positive
+turn or session dollar cap is set and the selected model has no usable
+rates, the investigation fails with `pricing_unavailable` before
+dispatch. With no dollar cap, an unpriced model can run and its cost
+stays unknown. Project values of this field follow the same workspace
+trust rule as the rest of the file.
 
 Merge rules: a project file's `models` list replaces the provider's
 whole list; a `baseUrl`/`headers`-only override keeps the

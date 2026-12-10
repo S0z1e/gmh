@@ -9,8 +9,8 @@ import (
 
 // StreamError preserves a provider failure sent after HTTP headers succeeded.
 type StreamError struct {
-	API, Type, Code, Message string
-	StatusCode               int
+	API, Type, Code, Message, Param string
+	StatusCode                      int
 }
 
 func (e *StreamError) Error() string {
@@ -64,6 +64,8 @@ func streamProviderError(api, data string) error {
 		Type       string          `json:"type"`
 		Code       json.RawMessage `json:"code"`
 		Message    string          `json:"message"`
+		Param      string          `json:"param"`
+		Parameter  string          `json:"parameter"`
 		Status     int             `json:"status"`
 		StatusCode int             `json:"status_code"`
 	}
@@ -83,5 +85,9 @@ func streamProviderError(api, data string) error {
 	if detail.StatusCode == 0 {
 		detail.StatusCode, _ = strconv.Atoi(code)
 	}
-	return &StreamError{API: api, Type: detail.Type, Code: code, Message: detail.Message, StatusCode: detail.StatusCode}
+	param := detail.Param
+	if param == "" {
+		param = detail.Parameter
+	}
+	return &StreamError{API: api, Type: detail.Type, Code: code, Message: detail.Message, Param: param, StatusCode: detail.StatusCode}
 }

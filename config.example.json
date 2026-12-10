@@ -27,8 +27,21 @@
             "cacheRead": 0.3,
             "cacheWrite": 3.75
           }
+        },
+        {
+          "id": "example-reader",
+          "contextWindow": 128000,
+          "maxTokens": 4096,
+          "input": ["text"],
+          "cost": {
+            "input": 0.2,
+            "output": 0.8,
+            "cacheRead": 0.05,
+            "cacheWrite": 0.2
+          }
         }
-      ]
+      ],
+      "investigationModel": "example-reader"
     }
   }
 }
