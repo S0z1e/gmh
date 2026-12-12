@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -959,16 +960,21 @@ func TestSetupSandbox(t *testing.T) {
 	root := t.TempDir()
 	writeMockProvider(t, root)
 
-	// (a) No bwrap on PATH: Setup fails fast.
-	emptyDir := t.TempDir()
-	t.Setenv("PATH", emptyDir)
-	if _, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5, Sandbox: true}); err == nil || !strings.Contains(err.Error(), "bwrap") {
-		t.Fatalf("sandbox without bwrap err = %v", err)
+	sandboxBin := "bwrap"
+	if runtime.GOOS == "darwin" {
+		sandboxBin = "sandbox-exec"
 	}
 
-	// (b) A bwrap stub on PATH: flag enables the sandbox.
+	// (a) No sandbox binary on PATH: Setup fails fast.
+	emptyDir := t.TempDir()
+	t.Setenv("PATH", emptyDir)
+	if _, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5, Sandbox: true}); err == nil || !strings.Contains(err.Error(), sandboxBin) {
+		t.Fatalf("sandbox without %s err = %v", sandboxBin, err)
+	}
+
+	// (b) A sandbox stub on PATH: flag enables the sandbox.
 	binDir := t.TempDir()
-	stub := filepath.Join(binDir, "bwrap")
+	stub := filepath.Join(binDir, sandboxBin)
 	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}

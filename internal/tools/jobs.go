@@ -531,10 +531,11 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	}
 	bashArgs, extraFiles, stdin, cleanupScript := prepareBashInvocation(command)
 	var cmd *exec.Cmd
+	var sandboxEnv []string
 	var sandboxCleanup func()
 	if e.Sandbox {
 		var err error
-		cmd, sandboxCleanup, err = e.buildSandboxCommand(runCtx, dir, bashArgs)
+		cmd, sandboxEnv, sandboxCleanup, err = e.buildSandboxCommand(runCtx, dir, bashArgs)
 		if err != nil {
 			cleanupScript()
 			cancel()
@@ -551,7 +552,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	cmd.Env = bashEnvironment(e.BashEnv)
+	cmd.Env = append(bashEnvironment(e.BashEnv), sandboxEnv...)
 	configureProcess(cmd)
 
 	var stopOnce sync.Once

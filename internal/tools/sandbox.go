@@ -78,12 +78,12 @@ func ProbeSandbox(bwrap string) error {
 	return nil
 }
 
-func (e *Executor) buildSandboxCommand(ctx context.Context, dir string, bashArgs []string) (*exec.Cmd, func(), error) {
-	bwrap := e.BwrapPath
-	if bwrap == "" {
-		bwrap = "bwrap"
-	}
-	args := append(sandboxArgs(e.Root, dir), "--")
-	args = append(args, bashArgs...)
-	return exec.CommandContext(ctx, bwrap, args...), nil, nil
+// LocateAndProbeSandbox locates and verifies the platform's bash sandbox
+// (macOS Seatbelt sandbox-exec on Darwin, Bubblewrap bwrap on Linux).
+func LocateAndProbeSandbox() (string, error) {
+	return probePlatformSandbox()
+}
+
+func (e *Executor) buildSandboxCommand(ctx context.Context, dir string, bashArgs []string) (*exec.Cmd, []string, func(), error) {
+	return buildPlatformSandboxCommand(ctx, e.Root, dir, e.BwrapPath, bashArgs)
 }
