@@ -65,6 +65,9 @@ func (a *App) CloseContext(ctx context.Context) error {
 	if a.MCP != nil {
 		cleanupErr = errors.Join(cleanupErr, a.MCP.Close())
 	}
+	if a.LSP != nil {
+		cleanupErr = errors.Join(cleanupErr, a.LSP.Close())
+	}
 	closeErr := cleanupErr
 	stores := map[*session.Store]bool{}
 	a.orphansMu.Lock()

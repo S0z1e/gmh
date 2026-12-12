@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"minimalharness/internal/approvalmode"
+	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
 	"minimalharness/internal/verification"
 )
@@ -224,6 +225,9 @@ type File struct {
 	// MCPServers configures external Model Context Protocol servers
 	// (stdio subprocesses or Streamable HTTP endpoints).
 	MCPServers map[string]mcp.ServerConfig `json:"mcpServers"`
+	// LSPServers configures or overrides Language Server Protocol servers
+	// used by the lsp tool.
+	LSPServers map[string]lsp.ServerConfig `json:"lspServers"`
 }
 
 // GlobalPath returns ~/.minimal-harness/config.json.
@@ -383,6 +387,14 @@ func Merge(dst, src *File) {
 		}
 		for name, srv := range src.MCPServers {
 			dst.MCPServers[name] = srv
+		}
+	}
+	if len(src.LSPServers) > 0 {
+		if dst.LSPServers == nil {
+			dst.LSPServers = make(map[string]lsp.ServerConfig, len(src.LSPServers))
+		}
+		for name, srv := range src.LSPServers {
+			dst.LSPServers[name] = srv
 		}
 	}
 	if src.Plugins != nil {
