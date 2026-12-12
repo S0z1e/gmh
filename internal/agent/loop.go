@@ -55,7 +55,7 @@ type Config struct {
 	OnCompact      func(history []llm.Message, usage llm.Usage, archive string)
 	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
 	// positive values set that cap, and negative values disable the cap (unlimited).
-	MaxSteps       int
+	MaxSteps     int
 	Session      *session.Store
 	Verification *verification.Policy
 	verifier     *verificationRun
@@ -337,7 +337,15 @@ func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
 	}
 	// Network and plugin tools can send data or cause side effects.
 	switch name {
-	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool, tools.DelegateTool:
+	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool:
+		return false
+	case tools.DelegateTool:
+		var args struct {
+			Writable bool `json:"writable"`
+		}
+		if json.Unmarshal([]byte(req.Arguments), &args) == nil && args.Writable {
+			return true
+		}
 		return false
 	}
 	return true
@@ -1860,6 +1868,10 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			c.persist(result)
 			if c.persistErr != nil {
 				if background != nil {
+					if background.wt != nil {
+						background.wt.keep = false
+						background.wt.cleanup()
+					}
 					c.noteStorageErr(background.store.Close())
 				}
 				return lastText, total, c.persistErr
