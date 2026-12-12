@@ -150,15 +150,6 @@ func (f *MaxStepsFlag) Param() int {
 	return f.value
 }
 
-// TUIFlagValue returns the explicit -max-steps integer for tuiArgs, or -1 when
-// the flag was omitted so harness-tui preserves omission.
-func (f *MaxStepsFlag) TUIFlagValue() int {
-	if f == nil || !f.set {
-		return -1
-	}
-	return f.value
-}
-
 func resolveMaxSteps(param int, cfgVal *int) int {
 	if param > 0 {
 		return param

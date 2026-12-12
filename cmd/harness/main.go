@@ -1,5 +1,5 @@
-// Command harness is the plain CLI: -p print mode, interactive REPL,
-// --resume. Stdlib-only: it never imports the TUI package.
+// Command harness is the CLI & RPC agent engine: -p print mode, interactive REPL,
+// --resume, and --rpc JSONL server.
 package main
 
 import (
@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,14 +18,12 @@ import (
 	"minimalharness/internal/input"
 	"minimalharness/internal/rpc"
 	"minimalharness/internal/session"
-	"minimalharness/internal/uimode"
 )
 
 func main() {
 	var (
 		printMode     = flag.String("p", "", "print mode: run one task and exit")
 		viewSessionID = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
-		ui            = flag.String("ui", "auto", "ui: auto, plain or tui (ignored by -p, which is always plain)")
 		rpcMode       = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
 	)
 	cf := app.RegisterCommonFlags(flag.CommandLine, "with --resume, confirm a writer handoff (may terminate a verified stalled owner)")
@@ -64,28 +61,8 @@ func main() {
 		fatal(fmt.Errorf("--steal is a confirmed takeover; RPC clients send steal_session instead"))
 	}
 
-	// UI selection happens before setup: the TUI is a separate binary
-	// (harness-tui) so the plain CLI never imports Bubble Tea.
-	// -p print mode is always plain and ignores --ui; --rpc is a
-	// machine frontend, not a terminal one, and skips this too.
-	if *printMode == "" && !*rpcMode {
-		uiMode, err := uimode.Decide(*ui, uimode.IsTTY(os.Stdout))
-		if err != nil {
-			fatal(err)
-		}
-		if uiMode == "tui" {
-			if err := execTUI(*cf.Root, *cf.Mode, *cf.Model, *cf.API, *cf.Provider, *cf.Config, cf.MaxSteps.TUIFlagValue(), *cf.Resume, *cf.Steal, *cf.SessionID, *cf.CtxLimit, *cf.Deny, *cf.BashTO, *cf.BgThresh, *cf.BgMaxLifetime, *cf.Sandbox, cf.Images, cf.Files, *cf.WorkspaceTrust, *cf.RebindSession); err != nil {
-				fmt.Fprintf(os.Stderr, "harness: TUI unavailable (%v); continuing in plain mode.\n", err)
-			} else {
-				return // Windows waits for the child rather than replacing this process.
-			}
-		} else if *ui == "tui" {
-			fmt.Fprintln(os.Stderr, "harness: --ui tui needs a terminal; using plain mode.")
-		}
-	}
-	// The TUI confirms in its own dialog and returns before this process
-	// opens the session. Every other path asks on one scanner, which the REPL
-	// keeps, so a piped answer is not swallowed by a second reader.
+	// Every interactive prompt shares one scanner with the REPL so a piped
+	// answer is not swallowed by a second reader.
 	var sessionInput *input.Lines
 	if *cf.Steal {
 		sessionInput = input.New(os.Stdin)
@@ -396,50 +373,6 @@ func askQuestionFromScanner(scanner *input.Lines) func(agent.QuestionRequest) (a
 	}
 }
 
-// execTUI replaces this process with the sibling harness-tui binary,
-// passing the same flags through. Windows waits for that process to finish.
-func execTUI(root, mode, model, api, provider, config string, maxSteps int, resume string, steal bool, sessionID string, ctxLimit int, deny bool, bashTO, bgThresh, bgMaxLifetime int, sandbox bool, images, files []string, workspaceTrust string, rebindSession bool) error {
-	sibling, err := tuiSibling()
-	if err != nil {
-		return err
-	}
-	return runTUIProcess(sibling, tuiArgs(sibling, root, mode, model, api, provider, config, maxSteps, resume, steal, sessionID, ctxLimit, deny, bashTO, bgThresh, bgMaxLifetime, sandbox, images, files, workspaceTrust, rebindSession))
-}
-
-func tuiArgs(sibling, root, mode, model, api, provider, config string, maxSteps int, resume string, steal bool, sessionID string, ctxLimit int, deny bool, bashTO, bgThresh, bgMaxLifetime int, sandbox bool, images, files []string, workspaceTrust string, rebindSession bool) []string {
-	args := []string{
-		sibling,
-		"-root", root,
-		"-workspace-trust", workspaceTrust,
-		"-rebind-session=" + strconv.FormatBool(rebindSession),
-		"-mode", mode,
-		"-model", model,
-		"-api", api,
-		"-provider", provider,
-		"-config", config,
-		"-resume", resume,
-		"-steal=" + strconv.FormatBool(steal),
-		"-session", sessionID,
-		"-context-limit", strconv.Itoa(ctxLimit),
-		"-deny-instead-of-prompt=" + strconv.FormatBool(deny),
-		"-bash-timeout", strconv.Itoa(bashTO),
-		"-bg-threshold", strconv.Itoa(bgThresh),
-		"-bg-max-lifetime", strconv.Itoa(bgMaxLifetime),
-		"-sandbox=" + strconv.FormatBool(sandbox),
-	}
-	if maxSteps >= 0 {
-		args = append(args, "-max-steps", strconv.Itoa(maxSteps))
-	}
-	for _, img := range images {
-		args = append(args, "-image", img)
-	}
-	for _, path := range files {
-		args = append(args, "-attach", path)
-	}
-	return args
-}
-
-// stringList appends one path per occurrence of a repeatable flag.
 func startupBanner(a *app.App) string {
 	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
 	return fmt.Sprintf("harness v1  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
@@ -464,17 +397,4 @@ func viewSession(w io.Writer, id string) error {
 		}
 	}
 	return nil
-}
-
-func tuiSibling() (string, error) {
-	self, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	sibling := filepath.Join(filepath.Dir(self), tuiBinaryName)
-	st, err := os.Stat(sibling)
-	if err != nil || !st.Mode().IsRegular() {
-		return "", fmt.Errorf("no harness-tui next to %s (install both binaries from the same release archive)", self)
-	}
-	return sibling, nil
 }
