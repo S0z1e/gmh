@@ -46,11 +46,6 @@ func linuxBootID() string {
 	return strings.TrimSpace(string(data))
 }
 
-func inspectProcess(pid int) processInfo {
-	info, _ := inspectProcessErr(pid)
-	return info
-}
-
 type linuxProcMeta struct {
 	info       processInfo
 	ppid       int

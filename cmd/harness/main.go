@@ -16,7 +16,6 @@ import (
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
-	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/input"
 	"minimalharness/internal/rpc"
 	"minimalharness/internal/session"
@@ -25,33 +24,12 @@ import (
 
 func main() {
 	var (
-		printMode      = flag.String("p", "", "print mode: run one task and exit")
-		root           = flag.String("root", ".", "workspace root")
-		workspaceTrust = flag.String("workspace-trust", "", "save workspace trust: trust or untrust (default: saved decision)")
-		mode           = flag.String("mode", "", approvalmode.Choices+" (default ask-for-approval; legacy: suggest or auto)")
-		model          = flag.String("model", "", "model id (default OPENAI_MODEL or config defaultModel)")
-		api            = flag.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)")
-		provider       = flag.String("provider", "", "provider from the config file (default config defaultProvider)")
-		config         = flag.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)")
-		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
-		viewSessionID  = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
-		resume         = flag.String("resume", "", "resume session id")
-		steal          = flag.Bool("steal", false, "with --resume, confirm a writer handoff (may terminate a verified stalled owner)")
-		rebindSession  = flag.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace")
-		sessionID      = flag.String("session", "", "session id (default: timestamp)")
-		ctxLimit       = flag.Int("context-limit", 0, "context window in tokens for the compaction trigger (default: env OPENAI_CONTEXT_LIMIT, model contextWindow, config contextLimit, or 128000)")
-		ui             = flag.String("ui", "auto", "ui: auto, plain or tui (ignored by -p, which is always plain)")
-		deny           = flag.Bool("deny-instead-of-prompt", false, "refuse tool calls that need approval (also env OPENAI_DENY_INSTEAD_OF_PROMPT=1)")
-		sandbox        = flag.Bool("sandbox", false, "run bash calls under bwrap (bubblewrap): the workspace is the only writable directory (also env HARNESS_SANDBOX=1 or config sandbox)")
-		bashTO         = flag.Int("bash-timeout", 0, "default bash timeout in seconds (default 120, or env OPENAI_BASH_TIMEOUT_SECONDS)")
-		bgThresh       = flag.Int("bg-threshold", -1, "seconds a bash call runs before it is backgrounded (-1 = env OPENAI_BG_THRESHOLD_SECONDS or 120s default, 0 = never)")
-		bgMaxLifetime  = flag.Int("bg-max-lifetime", -1, "max lifetime in seconds for background:true jobs without a per-call timeout (-1 = env OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS, config, or 7200s default, 0 = unlimited)")
-		rpcMode        = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
-		images         stringList
-		files          stringList
+		printMode     = flag.String("p", "", "print mode: run one task and exit")
+		viewSessionID = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
+		ui            = flag.String("ui", "auto", "ui: auto, plain or tui (ignored by -p, which is always plain)")
+		rpcMode       = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
 	)
-	flag.Var(&images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
-	flag.Var(&files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
+	cf := app.RegisterCommonFlags(flag.CommandLine, "with --resume, confirm a writer handoff (may terminate a verified stalled owner)")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		if *printMode != "" {
@@ -67,7 +45,7 @@ func main() {
 		}
 	}
 	if *viewSessionID != "" {
-		if *rpcMode || *printMode != "" || *resume != "" || *steal || *sessionID != "" || *rebindSession || len(files) > 0 {
+		if *rpcMode || *printMode != "" || *cf.Resume != "" || *cf.Steal || *cf.SessionID != "" || *cf.RebindSession || len(cf.Files) > 0 {
 			fatal(fmt.Errorf("--view-session conflicts with --rpc, -p, --resume, --steal, --session and -attach"))
 		}
 		if err := viewSession(os.Stdout, *viewSessionID); err != nil {
@@ -79,10 +57,10 @@ func main() {
 	if *rpcMode && *printMode != "" {
 		fatal(fmt.Errorf("--rpc conflicts with -p"))
 	}
-	if *steal && *resume == "" {
+	if *cf.Steal && *cf.Resume == "" {
 		fatal(fmt.Errorf("--steal requires --resume <session-id>"))
 	}
-	if *steal && *rpcMode {
+	if *cf.Steal && *rpcMode {
 		fatal(fmt.Errorf("--steal is a confirmed takeover; RPC clients send steal_session instead"))
 	}
 
@@ -96,7 +74,7 @@ func main() {
 			fatal(err)
 		}
 		if uiMode == "tui" {
-			if err := execTUI(*root, *mode, *model, *api, *provider, *config, maxSteps.TUIFlagValue(), *resume, *steal, *sessionID, *ctxLimit, *deny, *bashTO, *bgThresh, *bgMaxLifetime, *sandbox, images, files, *workspaceTrust, *rebindSession); err != nil {
+			if err := execTUI(*cf.Root, *cf.Mode, *cf.Model, *cf.API, *cf.Provider, *cf.Config, cf.MaxSteps.TUIFlagValue(), *cf.Resume, *cf.Steal, *cf.SessionID, *cf.CtxLimit, *cf.Deny, *cf.BashTO, *cf.BgThresh, *cf.BgMaxLifetime, *cf.Sandbox, cf.Images, cf.Files, *cf.WorkspaceTrust, *cf.RebindSession); err != nil {
 				fmt.Fprintf(os.Stderr, "harness: TUI unavailable (%v); continuing in plain mode.\n", err)
 			} else {
 				return // Windows waits for the child rather than replacing this process.
@@ -109,44 +87,24 @@ func main() {
 	// opens the session. Every other path asks on one scanner, which the REPL
 	// keeps, so a piped answer is not swallowed by a second reader.
 	var sessionInput *input.Lines
-	if *steal {
+	if *cf.Steal {
 		sessionInput = input.New(os.Stdin)
 		defer sessionInput.Close()
-		ok, err := confirmFrom(sessionInput, os.Stderr, context.Background(), *resume)
+		ok, err := confirmFrom(sessionInput, os.Stderr, context.Background(), *cf.Resume)
 		if err != nil && err != io.EOF {
 			fatal(err)
 		}
 		if err != nil || !ok {
-			fatal(fmt.Errorf("steal of session %q was not confirmed", *resume))
+			fatal(fmt.Errorf("steal of session %q was not confirmed", *cf.Resume))
 		}
 	}
 
 	startupCtx, stopStartup := app.StartupInterruptContext()
-	a, err := app.SetupContext(startupCtx, app.Params{
-		Root:                         *root,
-		WorkspaceTrust:               *workspaceTrust,
-		Mode:                         *mode,
-		Model:                        *model,
-		API:                          *api,
-		Provider:                     *provider,
-		ConfigPath:                   *config,
-		MaxSteps:                     maxSteps.Param(),
-		ContextLimit:                 *ctxLimit,
-		Resume:                       *resume,
-		Steal:                        *steal,
-		RebindSession:                *rebindSession,
-		SessionID:                    *sessionID,
-		DenyInsteadOfPrompt:          *deny,
-		Headless:                     *printMode != "",
-		HeartbeatWarningsToStderr:    !*rpcMode,
-		Sandbox:                      *sandbox,
-		BashTimeoutSeconds:           *bashTO,
-		BackgroundThresholdSeconds:   *bgThresh,
-		BackgroundMaxLifetimeSeconds: app.BackgroundMaxLifetimeSecondsFromFlag(*bgMaxLifetime),
-		DisableBackground:            *printMode != "",
-		Images:                       images,
-		Files:                        files,
-	})
+	params := cf.Params()
+	params.Headless = *printMode != ""
+	params.HeartbeatWarningsToStderr = !*rpcMode
+	params.DisableBackground = *printMode != ""
+	a, err := app.SetupContext(startupCtx, params)
 	stopStartup()
 	if err != nil {
 		fatal(err)
@@ -482,14 +440,6 @@ func tuiArgs(sibling, root, mode, model, api, provider, config string, maxSteps 
 }
 
 // stringList appends one path per occurrence of a repeatable flag.
-type stringList []string
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error {
-	*s = append(*s, v)
-	return nil
-}
-
 func startupBanner(a *app.App) string {
 	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
 	return fmt.Sprintf("harness v1  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",

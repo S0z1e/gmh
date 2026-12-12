@@ -1016,59 +1016,40 @@ func (e *Executor) waitStartedBashCmd(ctx context.Context, proc *startedBashProc
 	if errors.As(capture.err, &quota) {
 		quotaNotice = "\n[" + quota.Error() + "; command stopped.]"
 	}
+	var (
+		s         string
+		capBytes  int64
+		prevValue BashOutputPreview
+	)
 	if legacy {
 		data, _ := readFileHead(outPath, MaxOutBytes)
-		s := truncate(string(data), MaxOutBytes)
-		if preview != nil {
-			*preview = bashPreview([]string{s}, []string{s}, true)
-			if captureClosed {
-				preview.Notice = closureNotice
-			}
-			if quotaNotice != "" {
-				preview.Notice = quotaNotice
-			}
-		}
+		s = truncate(string(data), MaxOutBytes)
+		capBytes = int64(len(data))
+		prevValue = bashPreview([]string{s}, []string{s}, true)
 		if captureClosed {
 			s += closureNotice
 		}
-		s += quotaNotice
-		if capture.capped {
-			return s, -1, &outputCapError{bytes: int64(len(data))}
-		}
-		if capture.err != nil {
-			return s, exitCode, fmt.Errorf("capture bash output: %w", capture.err)
-		}
-		if processContextErr == context.DeadlineExceeded {
-			return s, -1, &timeoutError{timeout}
-		}
-		if processContextErr != nil {
-			return s, -1, processContextErr
-		}
-		if ctx.Err() != nil && !errors.Is(context.Cause(ctx), ErrExecutorClosed) {
-			return s, -1, ctx.Err()
-		}
-		if runErr != nil {
-			return s, exitCode, fmt.Errorf("exit: %w", runErr)
-		}
-		return s, exitCode, nil
-	}
-	lines, bytes, fileCapped, head, tail := capture.summary.snapshot()
-	if preview != nil {
-		*preview = bashPreview(head, tail, lines <= len(head))
+	} else {
+		lines, bytes, fileCapped, head, tail := capture.summary.snapshot()
+		capBytes = bytes
+		prevValue = bashPreview(head, tail, lines <= len(head))
+		s = FormatBashOutput(lines, bytes, fileCapped || capture.capped, head, tail, outPath, dir)
 		if captureClosed {
-			preview.Notice = closureNotice
+			s += closureNotice + "\n[Use background:true with a foreground server command for a long-lived service.]"
+		}
+	}
+	if preview != nil {
+		if captureClosed {
+			prevValue.Notice = closureNotice
 		}
 		if quotaNotice != "" {
-			preview.Notice = quotaNotice
+			prevValue.Notice = quotaNotice
 		}
-	}
-	s := FormatBashOutput(lines, bytes, fileCapped || capture.capped, head, tail, outPath, dir)
-	if captureClosed {
-		s += closureNotice + "\n[Use background:true with a foreground server command for a long-lived service.]"
+		*preview = prevValue
 	}
 	s += quotaNotice
 	if capture.capped {
-		return s, -1, &outputCapError{bytes: bytes}
+		return s, -1, &outputCapError{bytes: capBytes}
 	}
 	if capture.err != nil {
 		return s, exitCode, fmt.Errorf("capture bash output: %w", capture.err)

@@ -65,7 +65,6 @@ import (
 	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
-	"minimalharness/internal/workspace"
 )
 
 // Defaults and bounds for optional config fields. A model that omits contextWindow/maxTokens gets these.
@@ -283,20 +282,6 @@ func LoadExplicit(path string) (*File, error) {
 	}
 	f.bindInitialCredentials()
 	return f, nil
-}
-
-// LoadFor loads the global file, then the project file for root on
-// top of it, field by field (nested-merge behaviour).
-func LoadFor(root string) (*File, error) {
-	id, err := workspace.Identify(root)
-	if err != nil {
-		return nil, err
-	}
-	trusted, err := workspace.Trusted(id)
-	if err != nil {
-		return nil, err
-	}
-	return LoadForTrust(root, trusted)
 }
 
 // LoadForTrust merges project settings only after an explicit trust decision.

@@ -102,28 +102,26 @@ func cloneGroupProof(p processGroupProof) processGroupProof {
 	return p
 }
 
+func inspectProcess(pid int) processInfo {
+	info, _ := inspectProcessErr(pid)
+	return info
+}
+
 func mergePipeTargets(dst, src []string) []string {
 	if len(src) == 0 {
 		return dst
 	}
 	seen := make(map[string]struct{}, len(dst)+len(src))
 	out := make([]string, 0, len(dst)+len(src))
-	for _, s := range dst {
-		if s == "" {
-			continue
-		}
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			out = append(out, s)
-		}
-	}
-	for _, s := range src {
-		if s == "" {
-			continue
-		}
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			out = append(out, s)
+	for _, list := range [][]string{dst, src} {
+		for _, s := range list {
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; !ok {
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
 		}
 	}
 	return out

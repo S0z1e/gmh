@@ -61,19 +61,6 @@ func (a *App) retainOrClose(store *session.Store) {
 	_ = store.Close()
 }
 
-// VisitRetained calls fn for each store this process still holds beside the
-// current one. fn must not switch or close sessions.
-func (a *App) VisitRetained(fn func(*session.Store)) {
-	if a == nil || fn == nil {
-		return
-	}
-	a.orphansMu.Lock()
-	defer a.orphansMu.Unlock()
-	for store := range a.retainedStores {
-		fn(store)
-	}
-}
-
 // Close stops commands and saves finished results to their original sessions
 // before releasing writers. Call after the active Runner has stopped. Failed
 // saves retain their writers and undelivered results for a later retry.
