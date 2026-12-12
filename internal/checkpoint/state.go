@@ -897,6 +897,21 @@ func mergeConstraints(old, added []Text, nextActive *Text) ([]Text, error) {
 }
 
 func mergeText(old, added []Text) ([]Text, error) {
+	if len(added) == 0 {
+		return old, nil
+	}
+	if len(added) == 1 {
+		item := added[0]
+		for i := range old {
+			if old[i].Source == item.Source {
+				if old[i] != item {
+					return nil, fmt.Errorf("checkpoint source %q changed", item.Source)
+				}
+				return old, nil
+			}
+		}
+		return append(old, item), nil
+	}
 	positions := make(map[string]int, len(old)+len(added))
 	for i, item := range old {
 		positions[item.Source] = i
@@ -919,6 +934,18 @@ func mergeText(old, added []Text) ([]Text, error) {
 func upsertKey[T any, K comparable](old, added []T, key func(T) K) []T {
 	if len(added) == 0 {
 		return old
+	}
+	if len(added) == 1 {
+		item := added[0]
+		k := key(item)
+		for i := range old {
+			if key(old[i]) == k {
+				copy(old[i:], old[i+1:])
+				old[len(old)-1] = item
+				return old
+			}
+		}
+		return append(old, item)
 	}
 	lastIdx := make(map[K]int, len(added))
 	for i, item := range added {
