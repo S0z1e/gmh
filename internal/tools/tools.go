@@ -215,6 +215,11 @@ func (e *Executor) write(a WriteArgs, target *fileguard.Target) (string, error) 
 	if target.Info != nil && !a.Overwrite {
 		return "", fmt.Errorf("file exists, use edit instead: %s", a.Path)
 	}
+	if e.Undo != nil {
+		if abs, rerr := e.resolve(a.Path); rerr == nil {
+			e.Undo.RecordBeforeModify(abs)
+		}
+	}
 	if a.Overwrite && target.Info != nil {
 		e.invalidateSnapshot(a.Path)
 		if err := atomicWriteTarget(target, []byte(a.Content)); err != nil {
@@ -829,11 +834,6 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		if err != nil {
 			return ToolResult{}, err
 		}
-		if e.Undo != nil {
-			if abs, rerr := e.resolve(a.Path); rerr == nil {
-				e.Undo.RecordBeforeModify(abs)
-			}
-		}
 		out, err := e.write(a, target)
 		if err != nil {
 			return ToolResult{Text: out}, err
@@ -857,11 +857,6 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 				return ToolResult{}, err
 			}
 			defer target.Close()
-		}
-		if e.Undo != nil {
-			if abs, rerr := e.resolve(a.Path); rerr == nil {
-				e.Undo.RecordBeforeModify(abs)
-			}
 		}
 		removed := a.OldText
 		if a.StartLine > 0 {
@@ -1048,6 +1043,11 @@ func (e *Executor) killJob(id string) (ToolResult, error) {
 func (e *Executor) writeExisting(target *fileguard.Target, path string, data []byte, keepSnapshot bool) error {
 	if err := target.Check(); err != nil {
 		return err
+	}
+	if e.Undo != nil {
+		if abs, rerr := e.resolve(path); rerr == nil {
+			e.Undo.RecordBeforeModify(abs)
+		}
 	}
 	if err := atomicWriteTarget(target, data); err != nil {
 		e.invalidateSnapshot(path)
