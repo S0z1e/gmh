@@ -179,9 +179,15 @@ func sealUsageRecord(data []byte, sequence int64, previous string) ([]byte, stri
 	if !json.Valid(data) {
 		return nil, "", fmt.Errorf("usage record is not valid JSON")
 	}
+	// Canonicalize record bytes first so hashUsageRecord matches the exact bytes
+	// emitted inside sealedUsageRecord.Record after json.Marshal compacts/escapes them.
+	canonical, err := json.Marshal(json.RawMessage(data))
+	if err != nil {
+		return nil, "", err
+	}
 	sealed, err := json.Marshal(sealedUsageRecord{
-		Chain:  &usageChain{Version: 1, Sequence: sequence, Previous: previous, Record: hashUsageRecord(data)},
-		Record: json.RawMessage(data),
+		Chain:  &usageChain{Version: 1, Sequence: sequence, Previous: previous, Record: hashUsageRecord(canonical)},
+		Record: json.RawMessage(canonical),
 	})
 	if err != nil {
 		return nil, "", err

@@ -739,107 +739,90 @@ func readNotDispatchedNoteInRoot(reconcileRoot *os.Root, id string) (bool, error
 	return note.ID == id && note.State == usageStateNotDispatched, nil
 }
 
-func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
-	if !validBackupID(id) {
-		return false, nil
-	}
+func (s *Store) withUsageReconcileRootLocked(fn func(*os.Root) error) error {
 	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer familyRoot.Close()
 	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
 	if os.IsNotExist(err) {
-		return false, nil
+		return nil
 	}
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer reconcileRoot.Close()
-	return readNotDispatchedNoteInRoot(reconcileRoot, id)
+	return fn(reconcileRoot)
+}
+
+func (s *Store) notDispatchedUsageLocked(id string) (bool, error) {
+	if !validBackupID(id) {
+		return false, nil
+	}
+	var noted bool
+	err := s.withUsageReconcileRootLocked(func(reconcileRoot *os.Root) error {
+		var rerr error
+		noted, rerr = readNotDispatchedNoteInRoot(reconcileRoot, id)
+		return rerr
+	})
+	return noted, err
 }
 
 func (s *Store) clearNotDispatchedUsageLocked(id string) error {
 	if !validBackupID(id) {
 		return nil
 	}
-	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer familyRoot.Close()
-	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer reconcileRoot.Close()
-	if err := reconcileRoot.Remove(id + ".json"); err != nil {
-		if os.IsNotExist(err) {
-			return nil
+	return s.withUsageReconcileRootLocked(func(reconcileRoot *os.Root) error {
+		if err := reconcileRoot.Remove(id + ".json"); err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
 		}
-		return err
-	}
-	return syncRootDirectory(reconcileRoot)
+		return syncRootDirectory(reconcileRoot)
+	})
 }
 
 func (s *Store) listNotDispatchedNotesLocked() ([]string, error) {
-	familyRoot, _, err := s.openUsageFamilyRootLocked(false)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer familyRoot.Close()
-	reconcileRoot, err := openSessionChildDirRoot(familyRoot, usageReconcileDir, false)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer reconcileRoot.Close()
-	dirFile, err := reconcileRoot.Open(".")
-	if err != nil {
-		return nil, err
-	}
-	defer dirFile.Close()
-	entries, err := dirFile.ReadDir(100001)
-	if err != nil && err != io.EOF {
-		return nil, err
-	}
-	if len(entries) > 100000 {
-		return nil, fmt.Errorf("too many reconcile notes")
-	}
 	var ids []string
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".json") {
-			continue
-		}
-		id := strings.TrimSuffix(name, ".json")
-		if !validBackupID(id) {
-			continue
-		}
-		noted, err := readNotDispatchedNoteInRoot(reconcileRoot, id)
+	err := s.withUsageReconcileRootLocked(func(reconcileRoot *os.Root) error {
+		dirFile, err := reconcileRoot.Open(".")
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if noted {
-			ids = append(ids, id)
+		defer dirFile.Close()
+		entries, err := dirFile.ReadDir(100001)
+		if err != nil && err != io.EOF {
+			return err
 		}
-	}
-	slices.Sort(ids)
-	return ids, nil
+		if len(entries) > 100000 {
+			return fmt.Errorf("too many reconcile notes")
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".json") {
+				continue
+			}
+			id := strings.TrimSuffix(name, ".json")
+			if !validBackupID(id) {
+				continue
+			}
+			noted, err := readNotDispatchedNoteInRoot(reconcileRoot, id)
+			if err != nil {
+				return err
+			}
+			if noted {
+				ids = append(ids, id)
+			}
+		}
+		slices.Sort(ids)
+		return nil
+	})
+	return ids, err
 }
 
 // RepairUsage quarantines backups and damaged journals, or a named unknown
@@ -1024,22 +1007,7 @@ func carryForwardMatches(got, want *UsageCarryForward) bool {
 	if got == nil || want == nil {
 		return got == want
 	}
-	return got.QuarantinedFile == want.QuarantinedFile &&
-		got.Attempts == want.Attempts &&
-		got.InvalidAttempts == want.InvalidAttempts &&
-		got.UnreportedAttempts == want.UnreportedAttempts &&
-		got.PartialAttempts == want.PartialAttempts &&
-		got.PricedAttempts == want.PricedAttempts &&
-		got.RejectedAttempts == want.RejectedAttempts &&
-		got.TransientAttempts == want.TransientAttempts &&
-		got.Usage.PromptTokens == want.Usage.PromptTokens &&
-		got.Usage.CompletionTokens == want.Usage.CompletionTokens &&
-		got.Usage.TotalTokens == want.Usage.TotalTokens &&
-		got.EstimateUSD == want.EstimateUSD &&
-		got.ExactEstimateUSD == want.ExactEstimateUSD &&
-		got.LowerBound == want.LowerBound &&
-		got.LowerBoundAccepted == want.LowerBoundAccepted &&
-		got.HealthyOverride == want.HealthyOverride
+	return *got == *want
 }
 
 func verifyReplacementJournalHeader(root *os.Root, name string, plan pendingUsageQuarantine) (bool, error) {

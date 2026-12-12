@@ -40,6 +40,11 @@ func (e *StreamError) retryable() bool {
 }
 
 func streamProviderError(api, data string) error {
+	// Fast skip: valid JSON cannot have type="error", type="response.failed",
+	// or an "error" key without containing "error", "failed", or a Unicode escape.
+	if !strings.Contains(data, "error") && !strings.Contains(data, "failed") && !strings.Contains(data, "\\u") {
+		return nil
+	}
 	var event struct {
 		Type     string          `json:"type"`
 		Error    json.RawMessage `json:"error"`

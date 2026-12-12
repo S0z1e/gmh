@@ -21,15 +21,36 @@ import (
 const maxProgressCaptures = 64
 
 type turnProgress struct {
-	ctx        context.Context
-	guard      failureguard.Guard
-	failures   int
-	baseline   string
-	captures   int
-	lastErrors []string
-	jobs       map[string]bool
-	jobNotes   map[string]string
-	observed   int
+	ctx           context.Context
+	guard         failureguard.Guard
+	failures      int
+	baseline      string
+	seenBaselines map[string]struct{}
+	baselinesSeal bool
+	captures      int
+	lastErrors    []string
+	jobs          map[string]bool
+	jobNotes      map[string]string
+	observed      int
+}
+
+const maxTrackedProgressBaselines = 32
+
+func (p *turnProgress) rememberBaseline(rev string) {
+	if rev == "" {
+		return
+	}
+	if p.seenBaselines == nil {
+		p.seenBaselines = make(map[string]struct{})
+	}
+	if _, seen := p.seenBaselines[rev]; seen {
+		return
+	}
+	if len(p.seenBaselines) >= maxTrackedProgressBaselines {
+		p.baselinesSeal = true
+		return
+	}
+	p.seenBaselines[rev] = struct{}{}
 }
 
 // Capture only while handling failures or checking a possible repair. Ordinary
@@ -173,6 +194,7 @@ func (c *Config) progressFailure(key string, kind failureguard.Kind) int {
 	p.failures++
 	p.observed++
 	p.baseline = c.progressRevision()
+	p.rememberBaseline(p.baseline)
 	return p.guard.ObserveFailure(key, kind, p.baseline)
 }
 
@@ -192,9 +214,12 @@ func (c *Config) progressSuccess(key, tool string) {
 	observed := p.observed
 	after := c.progressRevision()
 	c.progressReadyJobs()
-	if observed == p.observed && after != "" && p.baseline != "" && after != p.baseline {
-		p.failures = 0
-		p.baseline = after
+	if observed == p.observed && after != "" && p.baseline != "" && after != p.baseline && !p.baselinesSeal {
+		if _, visited := p.seenBaselines[after]; !visited {
+			p.failures = 0
+			p.baseline = after
+			p.rememberBaseline(after)
+		}
 	}
 }
 

@@ -194,6 +194,9 @@ func (t *UsageTotals) add(a UsageAttempt) error {
 	if err != nil {
 		return err
 	}
+	if t.Attempts == math.MaxInt {
+		return fmt.Errorf("usage attempt count overflow")
+	}
 	t.Attempts++
 	if a.InvalidUsage {
 		t.InvalidAttempts++
@@ -270,7 +273,7 @@ func (cf UsageCarryForward) validate() error {
 			return fmt.Errorf("negative carry-forward attempt count")
 		}
 	}
-	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts+cf.RejectedAttempts > cf.Attempts || cf.TransientAttempts > cf.UnreportedAttempts || cf.TrailingTokenGaps > cf.Attempts || cf.TrailingUnpriced > cf.Attempts {
+	if cf.InvalidAttempts > cf.Attempts || cf.UnreportedAttempts > cf.Attempts || cf.PartialAttempts > cf.Attempts || cf.PricedAttempts > cf.Attempts-cf.RejectedAttempts || cf.TransientAttempts > cf.UnreportedAttempts || cf.TrailingTokenGaps > cf.Attempts || cf.TrailingUnpriced > cf.Attempts {
 		return fmt.Errorf("inconsistent carry-forward attempt counts")
 	}
 	if _, err := cf.exactCost(); err != nil {

@@ -744,14 +744,23 @@ func editClosestRegion(content, oldText string) string {
 	// oldText) occurring in the file: the region the caller almost
 	// wrote. A run must start at oldLines[j], not only at oldLines[0]
 	// — a stale oldText usually matches from the second line on.
+	oldIndex := make(map[string][]int, len(oldLines))
+	for j, line := range oldLines {
+		oldIndex[line] = append(oldIndex[line], j)
+	}
 	bestStart, bestRun := -1, 0
 	for i := 0; i < len(fileLines); i++ {
-		for j := 0; j < len(oldLines); j++ {
-			run := 0
-			for k := 0; j+k < len(oldLines) && i+k < len(fileLines); k++ {
-				if fileLines[i+k] != oldLines[j+k] {
-					break
-				}
+		js, ok := oldIndex[fileLines[i]]
+		if !ok {
+			continue
+		}
+		for _, j := range js {
+			// Skip interior positions of an already-evaluated diagonal run.
+			if i > 0 && j > 0 && fileLines[i-1] == oldLines[j-1] {
+				continue
+			}
+			run := 1
+			for j+run < len(oldLines) && i+run < len(fileLines) && fileLines[i+run] == oldLines[j+run] {
 				run++
 			}
 			if run > bestRun {
@@ -862,7 +871,15 @@ func (e *Executor) validateBashDirectory(cwd, dir string) (os.FileInfo, error) {
 		return nil, fmt.Errorf("invalid cwd %q: not a directory", cwd)
 	}
 	if e.Sandbox {
-		rel, err := filepath.Rel(e.Root, dir)
+		rootPath, rerr := filepath.EvalSymlinks(e.Root)
+		if rerr != nil {
+			rootPath = e.Root
+		}
+		dirPath, derr := filepath.EvalSymlinks(dir)
+		if derr != nil {
+			return nil, fmt.Errorf("invalid cwd %q: %w", cwd, derr)
+		}
+		rel, err := filepath.Rel(rootPath, dirPath)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, fmt.Errorf("invalid cwd %q: outside workspace root (sandbox)", cwd)
 		}
@@ -878,9 +895,11 @@ func (e *Executor) bashTimeout(a BashArgs) time.Duration {
 		timeout = e.BashTimeout
 	}
 	if a.Timeout > 0 {
-		timeout = time.Duration(a.Timeout) * time.Second
-		if timeout > MaxBashTimeout {
+		maxSecs := int(MaxBashTimeout / time.Second)
+		if a.Timeout >= maxSecs {
 			timeout = MaxBashTimeout
+		} else {
+			timeout = time.Duration(a.Timeout) * time.Second
 		}
 	}
 	return timeout
@@ -1007,6 +1026,14 @@ type PluginRunner interface {
 	RunStopHooks(ctx context.Context, session, lastText string) string
 }
 
+func decodeToolArgs[T any](name, argsJSON string) (T, error) {
+	var a T
+	if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
+		return a, &InputError{Err: fmt.Errorf("bad %s args: %w", name, err)}
+	}
+	return a, nil
+}
+
 // Dispatch runs a tool call by name and returns the observation.
 // A read of an image file (png, jpg, gif, webp) returns the image
 // alongside its marker text instead of the file's bytes as text.
@@ -1032,14 +1059,11 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 	case GuidanceTool:
 		return e.readGuidance(ctx, argsJSON)
 	case "read":
-		var a ReadArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad read args: %w", err)}
+		a, err := decodeToolArgs[ReadArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		if _, ok := MediaTypeForPath(a.Path); ok {
-			// The model chose the path, so the workspace jail
-			// still applies here (unlike -image, which the user
-			// named themselves). Resolve first, then load.
 			if !e.ImageInput {
 				return ToolResult{}, fmt.Errorf("image input is not enabled for this model: add \"image\" to the model's input in the config file")
 			}
@@ -1055,9 +1079,9 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		out, err := e.ReadContext(ctx, a)
 		return ToolResult{Text: out}, err
 	case "write":
-		var a WriteArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad write args: %w", err)}
+		a, err := decodeToolArgs[WriteArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		target, err := e.mutationTarget(ctx, a.Path)
 		if err != nil {
@@ -1069,9 +1093,9 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		}
 		return ToolResult{Text: out, Detail: capDetail(a.Content)}, nil
 	case "edit":
-		var a EditArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad edit args: %w", err)}
+		a, err := decodeToolArgs[EditArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		if err := a.validateRange(); err != nil {
 			return ToolResult{}, err
@@ -1087,9 +1111,6 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			}
 			defer target.Close()
 		}
-		// For a line edit the diff needs the removed lines, which
-		// Edit overwrites: read them first (cheap, local, and the
-		// bounds are re-checked by Edit itself).
 		removed := a.OldText
 		if a.StartLine > 0 {
 			if data, rerr := target.ReadFile(); rerr == nil {
@@ -1109,34 +1130,34 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		}
 		return ToolResult{Text: out, Detail: diffDetail(removed, a.NewText)}, nil
 	case "bash":
-		var a BashArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad bash args: %w", err)}
+		a, err := decodeToolArgs[BashArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		return e.bashResult(ctx, a)
 	case "grep":
-		var a GrepArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad grep args: %w", err)}
+		a, err := decodeToolArgs[GrepArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		return e.grepResult(ctx, a)
 	case "glob":
-		var a GlobArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad glob args: %w", err)}
+		a, err := decodeToolArgs[GlobArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		return e.globResult(ctx, a)
 	case "load_skill":
-		var a LoadSkillArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad load_skill args: %w", err)}
+		a, err := decodeToolArgs[LoadSkillArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		out, err := e.LoadSkill(a)
 		return ToolResult{Text: out}, err
 	case "webfetch":
-		var a WebfetchArgs
-		if err := json.Unmarshal([]byte(argsJSON), &a); err != nil {
-			return ToolResult{}, &InputError{Err: fmt.Errorf("bad webfetch args: %w", err)}
+		a, err := decodeToolArgs[WebfetchArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
 		}
 		out, err := e.Webfetch(ctx, a)
 		return ToolResult{Text: out}, err

@@ -298,16 +298,37 @@ func decodeHeader(line []byte) (*Header, error) {
 // Legacy corruption is left for recoverTail after explicit adoption; default
 // opens never repair or otherwise modify a differently bound/legacy transcript.
 func readHeader(f *os.File) (*Header, int64, error) {
-	reader := bufio.NewReaderSize(f, maxRecordBytes)
+	const initialHeaderBuf = 4096
+	reader := bufio.NewReaderSize(f, initialHeaderBuf)
 	var offset int64
+	var lineBuf []byte
 	for {
-		line, err := reader.ReadSlice('\n')
-		if err != nil && err != io.EOF {
-			return nil, 0, err
+		lineBuf = lineBuf[:0]
+		var line []byte
+		var readErr error
+		for {
+			chunk, err := reader.ReadSlice('\n')
+			if len(lineBuf) == 0 && err != bufio.ErrBufferFull {
+				line = chunk
+				readErr = err
+				break
+			}
+			if len(lineBuf)+len(chunk) > maxRecordBytes {
+				return nil, 0, bufio.ErrBufferFull
+			}
+			lineBuf = append(lineBuf, chunk...)
+			if err != bufio.ErrBufferFull {
+				line = lineBuf
+				readErr = err
+				break
+			}
+		}
+		if readErr != nil && readErr != io.EOF {
+			return nil, 0, readErr
 		}
 		offset += int64(len(line))
 		if len(bytes.TrimSpace(line)) == 0 {
-			if err == io.EOF {
+			if readErr == io.EOF {
 				return nil, 0, nil
 			}
 			continue

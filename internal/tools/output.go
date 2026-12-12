@@ -12,6 +12,7 @@
 package tools
 
 import (
+	"bytes"
 	"fmt"
 	"minimalharness/internal/textutil"
 	"path/filepath"
@@ -67,14 +68,16 @@ func bashPreview(head, tail []string, whole bool) BashOutputPreview {
 // giant unterminated line never requires re-reading or buffering the whole file.
 // It is safe for concurrent use.
 type bashOutputSink struct {
-	mu      sync.Mutex
-	pending []byte // bytes of the current, unterminated line
-	lines   int
-	bytes   int64
-	head    []string
-	tail    []string // ring: last BashOutputTailLines lines
-	capped  bool     // fed more than OutputFileMaxBytes
-	closed  bool
+	mu        sync.Mutex
+	pending   []byte // bytes of the current, unterminated line
+	lines     int
+	bytes     int64
+	head      []string
+	tailRing  [BashOutputTailLines][]byte
+	tailPos   int
+	tailCount int
+	capped    bool // fed more than OutputFileMaxBytes
+	closed    bool
 }
 
 func newBashOutputSink() *bashOutputSink {
@@ -96,42 +99,46 @@ func (s *bashOutputSink) Write(p []byte) (int, error) {
 	s.bytes += int64(len(p))
 	written := len(p)
 	for len(p) > 0 {
-		i := indexByte(p, '\n')
+		i := bytes.IndexByte(p, '\n')
 		part := p
 		if i >= 0 {
 			part = p[:i]
+		}
+		if len(s.pending) == 0 && i >= 0 {
+			// Fast path: full line lies inside p with no pending bytes.
+			if len(part) > bashOutputMaxLineChars+4 {
+				part = part[:bashOutputMaxLineChars+4]
+			}
+			s.addLineBytes(part)
+			p = p[i+1:]
+			continue
 		}
 		keep := min(len(part), bashOutputMaxLineChars+4-len(s.pending))
 		s.pending = append(s.pending, part[:keep]...)
 		if i < 0 {
 			break
 		}
-		s.addLine(string(s.pending))
+		s.addLineBytes(s.pending)
 		s.pending = s.pending[:0]
 		p = p[i+1:]
 	}
 	return written, nil
 }
 
-func indexByte(b []byte, c byte) int {
-	for i, x := range b {
-		if x == c {
-			return i
-		}
+// addLineBytes records one complete line. Callers hold s.mu.
+func (s *bashOutputSink) addLineBytes(line []byte) {
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
 	}
-	return -1
-}
-
-// addLine records one complete line. Callers hold s.mu.
-func (s *bashOutputSink) addLine(line string) {
-	line = strings.TrimSuffix(line, "\r")
 	s.lines++
 	if len(s.head) < BashOutputHeadLines {
-		s.head = append(s.head, capLine(line))
+		s.head = append(s.head, capLine(string(line)))
 	}
-	s.tail = append(s.tail, capLine(line))
-	if len(s.tail) > BashOutputTailLines {
-		s.tail = s.tail[1:]
+	slot := s.tailRing[s.tailPos]
+	s.tailRing[s.tailPos] = append(slot[:0], line...)
+	s.tailPos = (s.tailPos + 1) % BashOutputTailLines
+	if s.tailCount < BashOutputTailLines {
+		s.tailCount++
 	}
 }
 
@@ -153,7 +160,7 @@ func (s *bashOutputSink) Close() error {
 	}
 	s.closed = true
 	if len(s.pending) > 0 {
-		s.addLine(string(s.pending))
+		s.addLineBytes(s.pending)
 		s.pending = nil
 	}
 	return nil
@@ -164,7 +171,17 @@ func (s *bashOutputSink) snapshot() (lines int, bytes int64, capped bool, head, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	head = append([]string(nil), s.head...)
-	tail = append([]string(nil), s.tail...)
+	if s.tailCount > 0 {
+		tail = make([]string, s.tailCount)
+		start := 0
+		if s.tailCount == BashOutputTailLines {
+			start = s.tailPos
+		}
+		for i := range s.tailCount {
+			raw := s.tailRing[(start+i)%BashOutputTailLines]
+			tail[i] = capLine(string(raw))
+		}
+	}
 	return s.lines, s.bytes, s.capped, head, tail
 }
 

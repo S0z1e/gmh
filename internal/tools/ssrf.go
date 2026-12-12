@@ -50,16 +50,50 @@ func isLocalhostName(host string) bool {
 	return strings.HasSuffix(h, ".localhost")
 }
 
+var nonPublicCIDRs = func() []*net.IPNet {
+	cidrs := []string{
+		"0.0.0.0/8",       // RFC 1122 "this network"
+		"100.64.0.0/10",   // RFC 6598 CGNAT / cloud IMDS (e.g. 100.100.100.200) / Tailscale
+		"192.0.0.0/24",    // RFC 6890 IETF protocol assignments
+		"192.0.2.0/24",    // RFC 5737 TEST-NET-1
+		"198.18.0.0/15",   // RFC 2544 benchmarking
+		"198.51.100.0/24", // RFC 5737 TEST-NET-2
+		"203.0.113.0/24",  // RFC 5737 TEST-NET-3
+		"240.0.0.0/4",     // RFC 1112 reserved + 255.255.255.255 broadcast
+		"64:ff9b::/96",    // RFC 6052 NAT64 well-known prefix
+		"64:ff9b:1::/48",  // RFC 8215 NAT64 local-use prefix
+		"100::/64",        // RFC 6666 discard-only
+		"2001:db8::/32",   // RFC 3849 documentation
+		"2001::/32",       // RFC 4380 Teredo
+		"2002::/16",       // RFC 3056 6to4
+	}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, s := range cidrs {
+		if _, ipNet, err := net.ParseCIDR(s); err == nil {
+			out = append(out, ipNet)
+		}
+	}
+	return out
+}()
+
 // isPublicIP reports whether ip may be fetched: loopback, private,
-// link-local, unspecified and multicast addresses are not public.
-// The cloud metadata address 169.254.169.254 is link-local, so it
-// is refused here too.
+// link-local, unspecified, multicast, CGNAT, NAT64, and reserved
+// addresses are not public. Cloud metadata addresses (169.254.169.254,
+// 100.100.100.200, NAT64-mapped IMDS) are refused here too.
 func isPublicIP(ip net.IP) bool {
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
 	}
-	return !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() &&
-		!ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	for _, blocked := range nonPublicCIDRs {
+		if blocked.Contains(ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // resolveFetchHost resolves host and returns the validated public

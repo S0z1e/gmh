@@ -154,6 +154,9 @@ func splitSegments(cmd string) []string {
 
 func credentialPath(path string) bool {
 	path = strings.ToLower(path)
+	for strings.Contains(path, "//") {
+		path = strings.ReplaceAll(path, "//", "/")
+	}
 	bases := []string{"~", "$home", "${home}"}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		bases = append(bases, strings.ToLower(filepath.Clean(home)))
@@ -226,7 +229,7 @@ func shellWords(s string) []string {
 		switch r {
 		case '\'', '"':
 			quote = r
-		case ' ', '\t':
+		case ' ', '\t', '\n', '\r':
 			flush()
 		case '>':
 			flush()
@@ -264,11 +267,17 @@ func unwrapCommand(fields []string) []string {
 
 // deniesRm reports whether an rm invocation is a recursive-force delete
 // of the filesystem root or the home directory. Flags may be combined
-// (-rf) or separate (-r -f).
+// (-rf), separate (-r -f), or placed after operands (GNU rm).
 func deniesRm(fields []string) bool {
 	recursive, force := false, false
+	var operands []string
+	endOfOpts := false
 	for _, f := range fields[1:] {
-		if strings.HasPrefix(f, "-") && f != "-" {
+		if !endOfOpts && f == "--" {
+			endOfOpts = true
+			continue
+		}
+		if !endOfOpts && strings.HasPrefix(f, "-") && f != "-" {
 			if strings.HasPrefix(f, "--") {
 				switch f {
 				case "--recursive":
@@ -286,11 +295,27 @@ func deniesRm(fields []string) bool {
 			}
 			continue
 		}
-		if recursive && force {
-			switch strings.TrimRight(f, "/") {
-			case "", "/*", "~", "$home", "${home}":
-				return true
-			}
+		operands = append(operands, f)
+	}
+	if !recursive || !force {
+		return false
+	}
+	homeLower := ""
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		homeLower = strings.TrimRight(strings.ToLower(filepath.Clean(home)), "/")
+	}
+	for _, raw := range operands {
+		f := strings.ToLower(raw)
+		for strings.Contains(f, "//") {
+			f = strings.ReplaceAll(f, "//", "/")
+		}
+		trimmed := strings.TrimRight(f, "/")
+		switch trimmed {
+		case "", "/*", "/.", "~", "~/*", "~/", "$home", "$home/*", "${home}", "${home}/*":
+			return true
+		}
+		if homeLower != "" && (trimmed == homeLower || trimmed == homeLower+"/*") {
+			return true
 		}
 	}
 	return false

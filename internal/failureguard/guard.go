@@ -81,8 +81,14 @@ func (g *Guard) Admit(key, revision string) Decision {
 // replaces the previous version rather than silently reusing a stale version.
 func (g *Guard) ObserveFailure(key string, kind Kind, postRevision string) int {
 	h := g.entry(key)
+	prevKind := h.kind
+	wasDenied := h.failures >= DenyAfter
 	h.failures++
-	h.kind, h.postRevision = normalizeKind(kind), postRevision
+	nextKind := normalizeKind(kind)
+	if wasDenied && !canProbe(prevKind) && canProbe(nextKind) {
+		nextKind = prevKind
+	}
+	h.kind, h.postRevision = nextKind, postRevision
 	h.remember(postRevision)
 	return h.failures
 }

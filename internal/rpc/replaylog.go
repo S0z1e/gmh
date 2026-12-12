@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -338,20 +340,26 @@ func (l *replayLog) writeLineLocked(line []byte, syncWrite bool) error {
 			return err
 		}
 		if last[0] != '\n' {
-			var back int64 = 1
-			chunk := make([]byte, 1)
-			for back < l.bytes && back < int64(maxOutputFrameBytes) {
-				if _, err := l.file.ReadAt(chunk, l.bytes-1-back); err != nil {
+			// Scan backward in 64 KiB chunks all the way to offset 0 so a torn
+			// tail >= maxOutputFrameBytes never truncates valid earlier records.
+			const scanChunk = 64 * 1024
+			buf := make([]byte, scanChunk)
+			pos := l.bytes - 1
+			var cut int64
+			for pos > 0 {
+				start := pos - scanChunk
+				if start < 0 {
+					start = 0
+				}
+				n := int(pos - start)
+				if _, err := l.file.ReadAt(buf[:n], start); err != nil {
 					return err
 				}
-				if chunk[0] == '\n' {
+				if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+					cut = start + int64(idx) + 1
 					break
 				}
-				back++
-			}
-			cut := l.bytes - back
-			if chunk[0] != '\n' {
-				cut = 0
+				pos = start
 			}
 			if err := l.file.Truncate(cut); err != nil {
 				return err
@@ -437,13 +445,21 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		order int
 		bytes int64
 	}
+	type keptLine struct {
+		conn     string
+		seq      uint64
+		through  uint64
+		typ      string
+		critical bool
+		data     []byte
+	}
 	spans := map[string]*connSpan{}
+	var all []keptLine
 	var next int
-	var torn bool
+	// Single-pass read: collect both per-connection byte spans and parsed lines.
 	for {
 		line, _, isTorn, tooLong, err := readReplayLine(reader)
 		if isTorn {
-			torn = true
 			break
 		}
 		if tooLong {
@@ -455,39 +471,36 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		if err != nil {
 			return err
 		}
-		n := int64(len(line)) + 1
 		if len(line) == 0 {
 			continue
 		}
-		var head replayHead
-		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" {
-			// The copy drops a line with no connection. Leave it out of the
-			// bytes that still have to fit.
+		head, ok := parseReplayHead(line)
+		if !ok || head.ConnectionID == "" {
 			continue
 		}
-		span, ok := spans[head.ConnectionID]
-		if !ok {
+		n := int64(len(line)) + 1
+		span, exists := spans[head.ConnectionID]
+		if !exists {
 			next++
 			span = &connSpan{id: head.ConnectionID, order: next}
 			spans[head.ConnectionID] = span
 		}
 		span.bytes += n
+		copied := append([]byte(nil), line...)
+		all = append(all, keptLine{
+			conn:     head.ConnectionID,
+			seq:      head.Sequence,
+			through:  head.EvictedThrough,
+			typ:      head.Type,
+			critical: criticalEventType(head.Type),
+			data:     copied,
+		})
 	}
-	if torn {
-		// The torn tail is not a stored event. Dropping it is safe and keeps
-		// the next append from sitting after garbage.
-	}
-	dropped := map[string]bool{}
-	var attributable int64
-	for _, span := range spans {
-		attributable += span.bytes
-	}
-	// remaining is what the copy will keep before it drops connections.
-	// Lines with no connection id are not in that total, and the copy drops
-	// them, so they must not be subtracted again.
-	remaining := attributable
+	droppedConns := map[string]bool{}
+	var remaining int64
 	ordered := make([]*connSpan, 0, len(spans))
 	for _, span := range spans {
+		remaining += span.bytes
 		ordered = append(ordered, span)
 	}
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].order < ordered[j].order })
@@ -498,11 +511,8 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 		if span.id == keepConnection {
 			continue
 		}
-		dropped[span.id] = true
+		droppedConns[span.id] = true
 		remaining -= span.bytes
-	}
-	if _, err := l.file.Seek(0, io.SeekStart); err != nil {
-		return err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(l.path), ".replay-rotate-*")
 	if err != nil {
@@ -519,161 +529,114 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 	if err := tmp.Chmod(0600); err != nil {
 		return err
 	}
-	type keptLine struct {
-		conn    string
-		seq     uint64
-		through uint64
-		typ     string
-		data    []byte
-	}
-	var kept []keptLine
+	kept := all[:0]
 	var keptBytes int64
-	// rotationSlack is the extra bytes a replacement replay_rotated line needs.
-	// An existing marker is counted once, and nothing is reserved until a line
-	// of this connection has actually been dropped.
-	rotationSlack := func(through uint64, replacing bool) int64 {
-		if !replacing {
-			return 0
-		}
-		var have int64
-		for _, line := range kept {
-			if line.conn == keepConnection && line.typ == "replay_rotated" {
-				have += int64(len(line.data)) + 1
-			}
-		}
-		net := replayRotatedLineBytes(keepConnection, through) - have
-		if net < 0 {
-			return 0
-		}
-		return net
-	}
-	reader = bufio.NewReaderSize(l.file, 64*1024)
-	for {
-		line, _, isTorn, tooLong, err := readReplayLine(reader)
-		if isTorn {
-			break
-		}
-		if tooLong {
+	var existingMarkerBytes int64
+	for _, line := range all {
+		if droppedConns[line.conn] {
 			continue
 		}
-		if err == io.EOF {
-			break
+		kept = append(kept, line)
+		n := int64(len(line.data)) + 1
+		keptBytes += n
+		if line.conn == keepConnection && line.typ == "replay_rotated" {
+			existingMarkerBytes += n
 		}
-		if err != nil {
-			return err
-		}
-		if len(line) == 0 {
-			continue
-		}
-		var head replayHead
-		if json.Unmarshal(line, &head) != nil || head.ConnectionID == "" || dropped[head.ConnectionID] {
-			continue
-		}
-		copied := append([]byte(nil), line...)
-		kept = append(kept, keptLine{conn: head.ConnectionID, seq: head.Sequence, data: copied, typ: head.Type, through: head.EvictedThrough})
-		keptBytes += int64(len(copied)) + 1
 	}
 	if keepConnection != "" {
 		var oldest uint64
 		var carried uint64
 		var saw bool
-		droppable := func(line keptLine) bool {
-			return line.conn == keepConnection && !criticalReplayType(line.data) && line.typ != "replay_rotated"
-		}
-		for {
-			if keptBytes+incoming+rotationSlack(oldest, saw) <= replayLogByteCap || len(kept) == 0 {
-				break
+		rotationSlack := func(through uint64, replacing bool) int64 {
+			if !replacing {
+				return 0
 			}
-			droppedOne := false
-			for i, line := range kept {
-				if !droppable(line) {
+			net := replayRotatedLineBytes(keepConnection, through) - existingMarkerBytes
+			if net < 0 {
+				return 0
+			}
+			return net
+		}
+		droppedLine := make([]bool, len(kept))
+		nextNonCrit := 0
+		nextCrit := 0
+		dropNext := func(recordCarried bool) bool {
+			for nextNonCrit < len(kept) {
+				i := nextNonCrit
+				nextNonCrit++
+				if droppedLine[i] {
 					continue
 				}
+				line := kept[i]
+				if line.conn != keepConnection || line.critical || line.typ == "replay_rotated" {
+					continue
+				}
+				droppedLine[i] = true
 				if line.seq > oldest {
 					oldest = line.seq
+				}
+				if recordCarried && line.seq > 0 {
 					saw = true
 				}
 				keptBytes -= int64(len(line.data)) + 1
-				kept = append(kept[:i], kept[i+1:]...)
-				droppedOne = true
-				break
+				return true
 			}
-			if droppedOne {
-				continue
-			}
-			// Non-critical lines are gone. Drop the oldest critical line of this
-			// connection so the newest critical event still fits.
-			for i, line := range kept {
+			for nextCrit < len(kept) {
+				i := nextCrit
+				nextCrit++
+				if droppedLine[i] {
+					continue
+				}
+				line := kept[i]
 				if line.conn != keepConnection || line.typ == "replay_rotated" {
 					continue
 				}
-				if line.through > carried {
+				droppedLine[i] = true
+				if recordCarried && line.through > carried {
 					carried = line.through
 				}
 				if line.seq > oldest {
 					oldest = line.seq
+				}
+				if recordCarried && line.seq > 0 {
 					saw = true
 				}
 				keptBytes -= int64(len(line.data)) + 1
-				kept = append(kept[:i], kept[i+1:]...)
-				droppedOne = true
-				break
+				return true
 			}
-			if !droppedOne {
+			return false
+		}
+		for keptBytes+incoming+rotationSlack(oldest, saw) > replayLogByteCap {
+			if !dropNext(true) {
 				break
 			}
 		}
-		for _, line := range kept {
-			if line.conn == keepConnection && line.through > carried {
+		for i, line := range kept {
+			if !droppedLine[i] && line.conn == keepConnection && line.through > carried {
 				carried = line.through
 			}
 		}
 		if carried > oldest {
 			oldest = carried
 		}
-		for saw && len(kept) > 0 && keptBytes+incoming+rotationSlack(oldest, true) > replayLogByteCap {
-			droppedOne := false
-			for i, line := range kept {
-				if !droppable(line) {
-					continue
-				}
-				if line.seq > oldest {
-					oldest = line.seq
-				}
-				keptBytes -= int64(len(line.data)) + 1
-				kept = append(kept[:i], kept[i+1:]...)
-				droppedOne = true
-				break
-			}
-			if droppedOne {
-				continue
-			}
-			for i, line := range kept {
-				if line.conn != keepConnection || line.typ == "replay_rotated" {
-					continue
-				}
-				if line.seq > oldest {
-					oldest = line.seq
-				}
-				keptBytes -= int64(len(line.data)) + 1
-				kept = append(kept[:i], kept[i+1:]...)
-				droppedOne = true
-				break
-			}
-			if !droppedOne {
+		for saw && keptBytes+incoming+rotationSlack(oldest, true) > replayLogByteCap {
+			if !dropNext(false) {
 				break
 			}
 		}
-		if saw {
-			filtered := kept[:0]
-			for _, line := range kept {
-				if line.conn == keepConnection && line.typ == "replay_rotated" {
-					keptBytes -= int64(len(line.data)) + 1
-					continue
-				}
-				filtered = append(filtered, line)
+		compacted := kept[:0]
+		for i, line := range kept {
+			if droppedLine[i] {
+				continue
 			}
-			kept = filtered
+			if saw && line.conn == keepConnection && line.typ == "replay_rotated" {
+				keptBytes -= int64(len(line.data)) + 1
+				continue
+			}
+			compacted = append(compacted, line)
+		}
+		kept = compacted
+		if saw {
 			marker, mErr := replayRotatedMarker(keepConnection, oldest)
 			if mErr != nil {
 				return mErr
@@ -682,12 +645,19 @@ func (l *replayLog) rotateLocked(incoming int64, keepConnection string) error {
 			keptBytes += int64(len(marker)) + 1
 		}
 	}
+	bw := bufio.NewWriterSize(tmp, 64*1024)
 	var written int64
 	for _, line := range kept {
-		if _, err := tmp.Write(append(line.data, '\n')); err != nil {
+		if _, err := bw.Write(line.data); err != nil {
+			return err
+		}
+		if err := bw.WriteByte('\n'); err != nil {
 			return err
 		}
 		written += int64(len(line.data)) + 1
+	}
+	if err := bw.Flush(); err != nil {
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		return err
@@ -756,6 +726,35 @@ type replayConnectionSummary struct {
 	Truncated      bool   `json:"truncated"`
 }
 
+func appendJSONString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&' || c >= 0x80 {
+			b, _ := json.Marshal(s)
+			return append(dst, b...)
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, s...)
+	dst = append(dst, '"')
+	return dst
+}
+
+func appendReplayConnJSON(dst []byte, c replayConnectionSummary) []byte {
+	dst = append(dst, `{"connection_id":`...)
+	dst = appendJSONString(dst, c.ConnectionID)
+	dst = append(dst, `,"current":`...)
+	dst = strconv.AppendBool(dst, c.Current)
+	dst = append(dst, `,"oldest_sequence":`...)
+	dst = strconv.AppendUint(dst, c.OldestSequence, 10)
+	dst = append(dst, `,"latest_sequence":`...)
+	dst = strconv.AppendUint(dst, c.LatestSequence, 10)
+	dst = append(dst, `,"truncated":`...)
+	dst = strconv.AppendBool(dst, c.Truncated)
+	dst = append(dst, '}')
+	return dst
+}
+
 type replayConnState struct {
 	events    []replayEvent
 	stored    int
@@ -805,28 +804,281 @@ func readReplaySnapshot(sessionID string) ([]byte, bool, error) {
 	return snapshot, true, nil
 }
 
-func scanReplaySnapshot(snapshot []byte, visit func(line []byte, head replayHead)) error {
-	reader := bufio.NewReaderSize(bytes.NewReader(snapshot), 64*1024)
+// parseReplayHead fast-parses standard single-line JSON objects emitted by our
+// RPC encoder without allocating via encoding/json, falling back to json.Unmarshal
+// for escaped strings or non-standard JSON syntax.
+func parseReplayHead(line []byte) (replayHead, bool) {
+	if head, ok := parseReplayHeadFast(line); ok {
+		return head, true
+	}
+	var head replayHead
+	if err := json.Unmarshal(line, &head); err != nil {
+		return replayHead{}, false
+	}
+	return head, true
+}
+
+func parseReplayHeadFast(line []byte) (replayHead, bool) {
+	n := len(line)
+	i := 0
+	for i < n && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= n || line[i] != '{' {
+		return replayHead{}, false
+	}
+	i++
+	var head replayHead
+	var seenKey bool
 	for {
-		line, _, torn, tooLong, err := readReplayLine(reader)
-		if torn {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return replayHead{}, false
+		}
+		if line[i] == '}' {
+			i++
+			for i < n && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+			return head, i == n
+		}
+		if seenKey {
+			if line[i] != ',' {
+				return replayHead{}, false
+			}
+			i++
+			for i < n && (line[i] == ' ' || line[i] == '\t') {
+				i++
+			}
+		}
+		seenKey = true
+		if i >= n || line[i] != '"' {
+			return replayHead{}, false
+		}
+		i++
+		ks := i
+		for i < n && line[i] != '"' {
+			if line[i] == '\\' || line[i] < 0x20 {
+				return replayHead{}, false
+			}
+			i++
+		}
+		if i >= n {
+			return replayHead{}, false
+		}
+		key := line[ks:i]
+		i++
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n || line[i] != ':' {
+			return replayHead{}, false
+		}
+		i++
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			return replayHead{}, false
+		}
+		switch string(key) {
+		case "sequence":
+			v, next, ok := parseFastUint64(line, i)
+			if !ok {
+				return replayHead{}, false
+			}
+			head.Sequence = v
+			i = next
+		case "evicted_through":
+			v, next, ok := parseFastUint64(line, i)
+			if !ok {
+				return replayHead{}, false
+			}
+			head.EvictedThrough = v
+			i = next
+		case "connection_id":
+			s, next, ok := parseFastPlainString(line, i)
+			if !ok {
+				return replayHead{}, false
+			}
+			head.ConnectionID = string(s)
+			i = next
+		case "type":
+			s, next, ok := parseFastPlainString(line, i)
+			if !ok {
+				return replayHead{}, false
+			}
+			head.Type = string(s)
+			i = next
+		default:
+			next, ok := skipFastJSONValue(line, i)
+			if !ok {
+				return replayHead{}, false
+			}
+			i = next
+		}
+	}
+}
+
+func parseFastUint64(b []byte, i int) (uint64, int, bool) {
+	if i >= len(b) || b[i] < '0' || b[i] > '9' {
+		return 0, i, false
+	}
+	if b[i] == '0' && i+1 < len(b) && b[i+1] >= '0' && b[i+1] <= '9' {
+		return 0, i, false
+	}
+	var v uint64
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		d := uint64(b[i] - '0')
+		if v > (math.MaxUint64-d)/10 {
+			return 0, i, false
+		}
+		v = v*10 + d
+		i++
+	}
+	if i < len(b) && (b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
+		return 0, i, false
+	}
+	return v, i, true
+}
+
+func parseFastPlainString(b []byte, i int) ([]byte, int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return nil, i, false
+	}
+	i++
+	s := i
+	for i < len(b) && b[i] != '"' {
+		if b[i] == '\\' || b[i] < 0x20 {
+			return nil, i, false
+		}
+		i++
+	}
+	if i >= len(b) {
+		return nil, i, false
+	}
+	return b[s:i], i + 1, true
+}
+
+func skipFastJSONValue(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return i, false
+	}
+	switch b[i] {
+	case '"':
+		i++
+		for i < len(b) {
+			c := b[i]
+			if c == '"' {
+				return i + 1, true
+			}
+			if c == '\\' {
+				i += 2
+				continue
+			}
+			if c < 0x20 {
+				return i, false
+			}
+			i++
+		}
+		return i, false
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '{', '[':
+				depth++
+				i++
+			case '}', ']':
+				depth--
+				i++
+				if depth == 0 {
+					return i, true
+				}
+			case '"':
+				next, ok := skipFastJSONValue(b, i)
+				if !ok {
+					return i, false
+				}
+				i = next
+			default:
+				i++
+			}
+		}
+		return i, false
+	case 't':
+		if i+4 <= len(b) && string(b[i:i+4]) == "true" {
+			return i + 4, true
+		}
+		return i, false
+	case 'f':
+		if i+5 <= len(b) && string(b[i:i+5]) == "false" {
+			return i + 5, true
+		}
+		return i, false
+	case 'n':
+		if i+4 <= len(b) && string(b[i:i+4]) == "null" {
+			return i + 4, true
+		}
+		return i, false
+	default:
+		if b[i] != '-' && (b[i] < '0' || b[i] > '9') {
+			return i, false
+		}
+		if b[i] == '-' {
+			i++
+			if i >= len(b) || b[i] < '0' || b[i] > '9' {
+				return i, false
+			}
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		if i < len(b) && b[i] == '.' {
+			i++
+			if i >= len(b) || b[i] < '0' || b[i] > '9' {
+				return i, false
+			}
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+			i++
+			if i < len(b) && (b[i] == '+' || b[i] == '-') {
+				i++
+			}
+			if i >= len(b) || b[i] < '0' || b[i] > '9' {
+				return i, false
+			}
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		return i, true
+	}
+}
+
+func scanReplaySnapshot(snapshot []byte, visit func(line []byte, head replayHead)) error {
+	for pos := 0; pos < len(snapshot); {
+		nl := bytes.IndexByte(snapshot[pos:], '\n')
+		if nl < 0 {
+			// Torn final line without LF: stop like readReplayLine.
 			break
 		}
-		if tooLong {
-			// Cannot attribute this span. Leave other connections' cursors alone.
+		line := snapshot[pos : pos+nl]
+		pos += nl + 1
+		if nl+1 > maxOutputFrameBytes {
 			continue
 		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
+		line = bytes.TrimRight(line, "\r\n")
 		if len(line) == 0 {
 			continue
 		}
-		var head replayHead
-		if err := json.Unmarshal(line, &head); err != nil {
+		head, ok := parseReplayHead(line)
+		if !ok {
 			continue
 		}
 		visit(line, head)
@@ -875,7 +1127,7 @@ func applyReplayLine(st *replayConnState, line []byte, head replayHead, copyData
 		st.events, st.stored, dropped = admitReplayEvent(st.events, st.stored, replayEvent{
 			sequence: head.Sequence,
 			data:     payload,
-			critical: criticalReplayType(payload),
+			critical: criticalEventType(head.Type),
 		})
 		raiseEvicted(&st.evicted, dropped)
 	}
