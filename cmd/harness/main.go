@@ -26,7 +26,7 @@ func main() {
 		viewSessionID = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
 		rpcMode       = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
 	)
-	cf := app.RegisterCommonFlags(flag.CommandLine, "with --resume, confirm a writer handoff (may terminate a verified stalled owner)")
+	cf := app.RegisterCommonFlags(flag.CommandLine)
 	flag.Parse()
 	if flag.NArg() > 0 {
 		if *printMode != "" {
@@ -34,8 +34,8 @@ func main() {
 		}
 	}
 	if *viewSessionID != "" {
-		if *rpcMode || *printMode != "" || *cf.Resume != "" || *cf.Steal || *cf.SessionID != "" || *cf.RebindSession || len(cf.Files) > 0 {
-			fatal(fmt.Errorf("--view-session conflicts with --rpc, -p, --resume, --steal, --session and -attach"))
+		if *rpcMode || *printMode != "" || *cf.Resume != "" || *cf.SessionID != "" || *cf.RebindSession || len(cf.Files) > 0 {
+			fatal(fmt.Errorf("--view-session conflicts with --rpc, -p, --resume, --session and -attach"))
 		}
 		if err := viewSession(os.Stdout, *viewSessionID); err != nil {
 			fatal(err)
@@ -46,32 +46,10 @@ func main() {
 	if *rpcMode && *printMode != "" {
 		fatal(fmt.Errorf("--rpc conflicts with -p"))
 	}
-	if *cf.Steal && *cf.Resume == "" {
-		fatal(fmt.Errorf("--steal requires --resume <session-id>"))
-	}
-	if *cf.Steal && *rpcMode {
-		fatal(fmt.Errorf("--steal is a confirmed takeover; RPC clients send steal_session instead"))
-	}
-
-	// Every interactive prompt shares one scanner with the REPL so a piped
-	// answer is not swallowed by a second reader.
-	var sessionInput *input.Lines
-	if *cf.Steal {
-		sessionInput = input.New(os.Stdin)
-		defer sessionInput.Close()
-		ok, err := confirmFrom(sessionInput, os.Stderr, context.Background(), *cf.Resume)
-		if err != nil && err != io.EOF {
-			fatal(err)
-		}
-		if err != nil || !ok {
-			fatal(fmt.Errorf("steal of session %q was not confirmed", *cf.Resume))
-		}
-	}
 
 	startupCtx, stopStartup := app.StartupInterruptContext()
 	params := cf.Params()
 	params.Headless = *printMode != ""
-	params.HeartbeatWarningsToStderr = !*rpcMode
 	params.DisableBackground = *printMode != ""
 	a, err := app.SetupContext(startupCtx, params)
 	stopStartup()
@@ -130,12 +108,9 @@ func main() {
 	}
 
 	// REPL
-	fmt.Println("Type a task, /attach <path> to attach a text file, /image <path> to attach an image, /model to list models or /model <provider>/<model> to switch model, /permissions [mode] to view or change approval mode, /sessions to list sessions, /resume <id> to switch session, /steal <id> to take a busy session after confirmation, /rename <old> <new> to rename one, /skill:<name> to load a skill, /usage for session totals, /jobs for background jobs, /prune-artifacts to remove unreferenced images older than seven days, /clear to drop context, /compact to summarise context, /rollback [N] to drop the last N turns, or /quit to exit.")
-	scanner := sessionInput
-	if scanner == nil {
-		scanner = input.New(os.Stdin)
-		defer scanner.Close()
-	}
+	fmt.Println("Type a task, /attach <path> to attach a text file, /image <path> to attach an image, /model to list models or /model <provider>/<model> to switch model, /permissions [mode] to view or change approval mode, /sessions to list sessions, /resume <id> to switch session, /rename <old> <new> to rename one, /skill:<name> to load a skill, /usage for session totals, /jobs for background jobs, /prune-artifacts to remove unreferenced images older than seven days, /clear to drop context, /compact to summarise context, /rollback [N] to drop the last N turns, or /quit to exit.")
+	scanner := input.New(os.Stdin)
+	defer scanner.Close()
 	// The approval prompt shares the REPL's scanner: the scanner
 	// buffers piped stdin ahead, so a fresh reader on os.Stdin in
 	// the loop's default ask would see EOF after the first task
@@ -150,7 +125,6 @@ func main() {
 	// question — option numbers (comma-separated for multi-select),
 	// or free text for "Other".
 	a.Cfg.AskQuestion = askQuestionFromScanner(scanner)
-	runner.ConfirmSteal = confirmStealFromScanner(scanner)
 	for {
 		fmt.Print("> ")
 		line, err := scanner.Read(ctx)
@@ -216,34 +190,6 @@ func newCLIEventRenderer(out io.Writer, interactiveNotices bool) func(agent.Even
 			}
 		}
 	}
-}
-
-// confirmSteal is the explicit confirmation --steal requires before Setup may
-// signal a live owner. A non-interactive reader still has to answer "y"; EOF
-// or anything else refuses the steal.
-func confirmSteal(in io.Reader, out io.Writer, id string) bool {
-	scanner := input.New(in)
-	defer scanner.Close()
-	ok, err := confirmFrom(scanner, out, context.Background(), id)
-	return err == nil && ok
-}
-
-// confirmStealFromScanner is the REPL form. It shares the REPL scanner so a
-// piped answer is not lost to a second reader on os.Stdin.
-func confirmStealFromScanner(scanner *input.Lines) func(context.Context, string) (bool, error) {
-	return func(ctx context.Context, id string) (bool, error) {
-		return confirmFrom(scanner, os.Stderr, ctx, id)
-	}
-}
-
-func confirmFrom(scanner *input.Lines, out io.Writer, ctx context.Context, id string) (bool, error) {
-	fmt.Fprintf(out, "Steal session %s? This may terminate a stalled owner after verifying its process identity. On Unix that is SIGTERM and then SIGKILL. The steal can fail if the lock is not released. [y/N] ", id)
-	line, err := scanner.Read(ctx)
-	if err != nil {
-		return false, err
-	}
-	ans := strings.ToLower(strings.TrimSpace(line))
-	return ans == "y" || ans == "yes", nil
 }
 
 // askFromScanner is the plain CLI's approval prompt: it reads the

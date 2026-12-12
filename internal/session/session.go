@@ -22,10 +22,8 @@ type Store struct {
 	Path              string
 	file              *os.File // read/write: appends seek to EOF under the transcript lock
 	rollbackTo        *int64   // prefix to restore if undoing a failed append also failed
-	writer            *os.File // lifetime lease, independent of rewritten transcript inode
-	stopHeartbeat     func()
-	heartbeatWarnings *HeartbeatWarnings
-	outputWriter      *os.File // output identity lease, independent of session name
+	writer       *os.File // lifetime lease, independent of rewritten transcript inode
+	outputWriter *os.File // output identity lease, independent of session name
 	header            *Header
 	auditFile         *os.File // lazily opened sidecar for audit records
 	// mu guards Append and Audit: a background job's completion audit
@@ -681,10 +679,6 @@ func (s *Store) Close() error {
 	var err error
 	if s.file != nil {
 		err = errors.Join(s.finishRecordRollback(), s.file.Close())
-	}
-	if s.stopHeartbeat != nil {
-		s.stopHeartbeat()
-		s.stopHeartbeat = nil
 	}
 	if s.writer != nil {
 		err = errors.Join(err, s.writer.Close())

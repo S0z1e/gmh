@@ -359,7 +359,7 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	}
 	params := app.Params{
 		Root: root, ConfigPath: options.Config, Model: options.Model, Mode: "suggest", WorkspaceTrust: "trust",
-		MaxSteps: 30, BackgroundThresholdSeconds: 0, BashTimeoutSeconds: 30, HeartbeatWarningsToStderr: true,
+		MaxSteps: 30, BackgroundThresholdSeconds: 0, BashTimeoutSeconds: 30,
 	}
 	if task.image {
 		params.Images = []string{filepath.Join(root, "origin.png")}

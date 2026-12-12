@@ -25,7 +25,7 @@ type Request struct {
 	// Type is one of: prompt, approval_response, continuation_response,
 	// question_response, abort, clear_queue, steer_prompt, get_state, new_session,
 	// clear, compact, usage, jobs, skill, quit, attach_image, attach_file, list_pending_files,
-	// set_model, list_sessions, rename_session, resume_session, steal_session,
+	// set_model, list_sessions, rename_session, resume_session,
 	// delete_session, set_tool_mode, set_approval_mode, rollback, list_plugins,
 	// list_models, list_skills, list_connections, history, replay, command.
 	Type string `json:"type"`

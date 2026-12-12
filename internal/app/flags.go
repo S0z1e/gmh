@@ -27,7 +27,6 @@ type CommonFlags struct {
 	Config         *string
 	MaxSteps       *MaxStepsFlag
 	Resume         *string
-	Steal          *bool
 	RebindSession  *bool
 	SessionID      *string
 	CtxLimit       *int
@@ -40,8 +39,8 @@ type CommonFlags struct {
 	Files          StringList
 }
 
-// RegisterCommonFlags binds all flags shared by harness and harness-tui on fs.
-func RegisterCommonFlags(fs *flag.FlagSet, stealUsage string) *CommonFlags {
+// RegisterCommonFlags binds all flags shared by harness on fs.
+func RegisterCommonFlags(fs *flag.FlagSet) *CommonFlags {
 	cf := &CommonFlags{
 		Root:           fs.String("root", ".", "workspace root"),
 		WorkspaceTrust: fs.String("workspace-trust", "", "save workspace trust: trust or untrust (default: saved decision)"),
@@ -52,7 +51,6 @@ func RegisterCommonFlags(fs *flag.FlagSet, stealUsage string) *CommonFlags {
 		Config:         fs.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)"),
 		MaxSteps:       RegisterMaxStepsFlag(fs),
 		Resume:         fs.String("resume", "", "resume session id"),
-		Steal:          fs.Bool("steal", false, stealUsage),
 		RebindSession:  fs.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace"),
 		SessionID:      fs.String("session", "", "session id (default: timestamp)"),
 		CtxLimit:       fs.Int("context-limit", 0, "context window in tokens for the compaction trigger (default: env OPENAI_CONTEXT_LIMIT, model contextWindow, config contextLimit, or 128000)"),
@@ -80,7 +78,6 @@ func (cf *CommonFlags) Params() Params {
 		MaxSteps:                     cf.MaxSteps.Param(),
 		ContextLimit:                 *cf.CtxLimit,
 		Resume:                       *cf.Resume,
-		Steal:                        *cf.Steal,
 		RebindSession:                *cf.RebindSession,
 		SessionID:                    *cf.SessionID,
 		DenyInsteadOfPrompt:          *cf.Deny,
