@@ -104,6 +104,8 @@ type Executor struct {
 	Plugins PluginRunner
 	// MCP runs tools discovered from configured MCP servers.
 	MCP MCPRunner
+	// LSP queries language servers for diagnostics, definitions, references, and hover.
+	LSP LSPRunner
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -672,6 +674,19 @@ func diffDetail(oldText, newText string) string {
 	return capDetail(strings.TrimRight(b.String(), "\n"))
 }
 
+// LSPRunner queries language servers for semantic code intelligence.
+type LSPRunner interface {
+	Query(ctx context.Context, action, absPath string, line, character int) (string, error)
+}
+
+// LSPArgs are the arguments for the lsp tool.
+type LSPArgs struct {
+	Action    string `json:"action"`
+	Path      string `json:"path"`
+	Line      int    `json:"line,omitempty"`
+	Character int    `json:"character,omitempty"`
+}
+
 // MCPRunner executes tools provided by connected MCP servers.
 type MCPRunner interface {
 	Has(name string) bool
@@ -834,6 +849,20 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			return ToolResult{}, err
 		}
 		return e.globResult(ctx, a)
+	case LSPTool:
+		a, err := decodeToolArgs[LSPArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		if e.LSP == nil {
+			return ToolResult{}, fmt.Errorf("lsp is not enabled for this workspace")
+		}
+		absPath, err := e.resolve(a.Path)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		out, err := e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character)
+		return ToolResult{Text: out}, err
 	case "load_skill":
 		a, err := decodeToolArgs[LoadSkillArgs](name, argsJSON)
 		if err != nil {

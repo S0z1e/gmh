@@ -21,6 +21,7 @@ import (
 	"minimalharness/internal/config"
 	"minimalharness/internal/guidance"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
 	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
@@ -237,6 +238,8 @@ type App struct {
 	Plugins *plugins.Registry
 	// MCP manages connected Model Context Protocol servers (nil = none configured).
 	MCP *mcp.Manager
+	// LSP manages lazily started language servers for this workspace.
+	LSP *lsp.Manager
 	// toolMode is the loop's active tool set (agent.ToolModeDefault
 	// or ToolModePlan — NOT Cfg.Mode, the approval mode). Set only
 	// between turns, via SetToolMode; the registry's ModeSetter
@@ -564,6 +567,11 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		maxTokens = config.DefaultMaxTokens
 	}
 
+	if trusted {
+		a.LSP = lsp.NewManager(absRoot, cfg.LSPServers)
+		executor.LSP = a.LSP
+	}
+
 	// MCP servers: connect configured servers and expose their tools.
 	var mcpTools []llm.ToolDef
 	if len(cfg.MCPServers) > 0 {
@@ -584,7 +592,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	a.allTools = append(append(agent.ToolDefs(), pluginTools...), mcpTools...)
 	if !trusted {
 		a.allTools = slices.DeleteFunc(a.allTools, func(d llm.ToolDef) bool {
-			return d.Function.Name == tools.GuidanceTool || d.Function.Name == tools.GitStatusTool
+			return d.Function.Name == tools.GuidanceTool || d.Function.Name == tools.GitStatusTool || d.Function.Name == tools.LSPTool
 		})
 	}
 	timeout, idle := clientTimeouts(mdl)
