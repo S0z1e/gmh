@@ -76,7 +76,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 	if t.OS == "windows" {
 		ext = ".exe"
 	}
-	names := []string{"harness" + ext, "harness-tui" + ext}
+	names := []string{"harness" + ext}
 	for _, name := range names {
 		path := filepath.Join(staging, name)
 		if err := build(ctx, t, "./cmd/"+strings.TrimSuffix(name, ext), path); err != nil {

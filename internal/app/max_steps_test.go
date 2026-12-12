@@ -54,9 +54,8 @@ func TestMaxStepsFlag(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.Param() != tc.param || f.TUIFlagValue() != tc.tui {
-				t.Fatalf("Param() = %d, TUIFlagValue() = %d, want %d and %d",
-					f.Param(), f.TUIFlagValue(), tc.param, tc.tui)
+			if f.Param() != tc.param {
+				t.Fatalf("Param() = %d, want %d", f.Param(), tc.param)
 			}
 		})
 	}

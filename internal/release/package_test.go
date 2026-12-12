@@ -89,14 +89,14 @@ func TestPackageContract(t *testing.T) {
 			if err := json.Unmarshal(files["manifest.json"], &manifest); err != nil {
 				t.Fatal(err)
 			}
-			if len(files) != 3 || manifest.Version != "v1.2.3" || manifest.OS != target.OS || manifest.Arch != target.Arch {
+			if len(files) != 2 || manifest.Version != "v1.2.3" || manifest.OS != target.OS || manifest.Arch != target.Arch {
 				t.Fatalf("manifest=%+v files=%v", manifest, files)
 			}
 			ext := ""
 			if target.OS == "windows" {
 				ext = ".exe"
 			}
-			for _, name := range []string{"harness" + ext, "harness-tui" + ext} {
+			for _, name := range []string{"harness" + ext} {
 				b, ok := files[name]
 				if !ok {
 					t.Fatalf("missing sibling %s", name)
