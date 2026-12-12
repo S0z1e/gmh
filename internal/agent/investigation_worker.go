@@ -26,6 +26,9 @@ const investigationArg = "--internal-foreground-investigation"
 // pipe. The child receives the parent's admitted tool list and no job store.
 type investigationSpec struct {
 	Family, TranscriptID, Root, GuidanceID string
+	Writable                               bool   `json:",omitempty"`
+	WorktreeRoot                           string `json:",omitempty"`
+	SandboxBin                             string `json:",omitempty"`
 	Untrusted, Sandbox, ImageInput         bool
 	Headless, Deny, Trace                  bool
 	HasContinuation                        bool
@@ -164,7 +167,11 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	if err := store.CheckWorkspace(s.Root); err != nil {
 		return failedInvestigation("error", err)
 	}
-	executor := &tools.Executor{InvestigationProcess: true, Root: s.Root, Sandbox: s.Sandbox, UntrustedWorkspace: s.Untrusted, ImageInput: s.ImageInput}
+	execRoot := s.Root
+	if s.Writable && s.WorktreeRoot != "" {
+		execRoot = s.WorktreeRoot
+	}
+	executor := &tools.Executor{InvestigationProcess: true, Root: execRoot, Sandbox: s.Sandbox, BwrapPath: s.SandboxBin, UntrustedWorkspace: s.Untrusted, ImageInput: s.ImageInput}
 	if s.GuidanceID != "" && !s.Untrusted {
 		id, err := workspace.Identify(s.Root)
 		if err != nil || id.FileID != s.GuidanceID {
@@ -173,7 +180,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		executor.Guidance = guidance.ForWorkspace(id)
 	}
 	if !s.Untrusted && len(s.Hooks.Programs) != 0 {
-		reg, err := s.Hooks.Open(ctx, s.Root)
+		reg, err := s.Hooks.Open(ctx, execRoot)
 		if err != nil {
 			return failedInvestigation("error", err)
 		}
@@ -190,9 +197,14 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 		}
 	}
 	defs := investigationTools(s.Tools)
+	prompt := investigationPrompt(defs)
+	if s.Writable {
+		defs = writableSubtaskTools(s.Tools)
+		prompt = writableSubtaskPrompt(defs)
+	}
 	c := &Config{
 		worker: p, selectedModel: s.SelectedModel, Client: s.Client, Exec: executor, Session: store,
-		Tools: defs, System: investigationPrompt(defs),
+		Tools: defs, System: prompt,
 		MaxSteps: s.MaxSteps, ContextLimit: s.ContextLimit, MaxLLMAttempts: s.Attempts,
 		Headless: s.Headless, DenyInsteadOfPrompt: s.Deny, DoomLoopThreshold: s.Doom,
 		TraceRequests: s.Trace,
