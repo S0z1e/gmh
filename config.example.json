@@ -21,5 +21,17 @@
       ],
       "investigationModel": "example-reader"
     }
+  },
+  "webSearch": {
+    "provider": "brave",
+    "apiKey": "$BRAVE_API_KEY"
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^(write|edit|apply_patch)$",
+        "command": "gofmt -w . 2>/dev/null || true"
+      }
+    ]
   }
 }
