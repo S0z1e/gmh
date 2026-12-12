@@ -113,6 +113,8 @@ type Executor struct {
 	Hooks *hooks.Runner
 	// Todos holds the current session's structured task list (todo_write).
 	Todos *TodoStore
+	// WebSearchConfig configures the optional websearch backend.
+	WebSearchConfig *WebSearchConfig
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -935,6 +937,13 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			return ToolResult{}, err
 		}
 		out, err := e.Webfetch(ctx, a)
+		return ToolResult{Text: out}, err
+	case WebSearchTool:
+		a, err := decodeToolArgs[WebSearchArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		out, err := e.WebSearch(ctx, a)
 		return ToolResult{Text: out}, err
 	default:
 		if e.MCP != nil && e.MCP.Has(name) {

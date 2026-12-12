@@ -473,7 +473,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		return nil, fmt.Errorf("compile hooks: %w", err)
 	}
 	a.Hooks = hookRunner
-	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore}
+	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore, WebSearchConfig: cfg.WebSearch}
 	if trusted {
 		executor.Guidance = guidance.ForWorkspace(identity)
 	}

@@ -66,6 +66,7 @@ import (
 	"minimalharness/internal/hooks"
 	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
+	"minimalharness/internal/tools"
 	"minimalharness/internal/verification"
 )
 
@@ -232,6 +233,8 @@ type File struct {
 	// Hooks configures optional declarative shell hooks (PreToolUse,
 	// PostToolUse, Stop, SessionStart) that coexist with JS plugins.
 	Hooks hooks.Config `json:"hooks"`
+	// WebSearch configures the optional websearch tool backend (brave, tavily, searxng).
+	WebSearch *tools.WebSearchConfig `json:"webSearch"`
 }
 
 // GlobalPath returns ~/.minimal-harness/config.json.
@@ -408,6 +411,9 @@ func Merge(dst, src *File) {
 		for event, rules := range src.Hooks {
 			dst.Hooks[event] = append(dst.Hooks[event], rules...)
 		}
+	}
+	if src.WebSearch != nil {
+		dst.WebSearch = src.WebSearch
 	}
 	if src.Plugins != nil {
 		dst.Plugins = src.Plugins
