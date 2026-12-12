@@ -371,8 +371,12 @@ func (e *Executor) ForgetJob(job *Job) {
 	reg.mu.Unlock()
 }
 
-// SwitchSession selects the job registry for session id.
+// SwitchSession selects the job registry for session id and clears read snapshots.
 func (e *Executor) SwitchSession(id string) {
+	e.editMu.Lock()
+	e.snapshots = nil
+	e.editMu.Unlock()
+
 	e.jobsMu.Lock()
 	defer e.jobsMu.Unlock()
 	if e.sessionJobs == nil {
@@ -589,7 +593,17 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	cmd.Stdout = writer
 	cmd.Stderr = writer
 
-	if err := cmd.Start(); err != nil {
+	var startErr error
+	if reviewed := bashDirectoryFromContext(ctx); reviewed != nil {
+		startErr = reviewed.check(dir)
+	}
+	if startErr == nil {
+		startErr = ctx.Err()
+	}
+	if startErr == nil {
+		startErr = cmd.Start()
+	}
+	if startErr != nil {
 		_ = reader.Close()
 		_ = writer.Close()
 		if sandboxCleanup != nil {
@@ -598,7 +612,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 		cleanupScript()
 		cancel()
 		output.Close()
-		return nil, fmt.Errorf("start bash: %w", err)
+		return nil, fmt.Errorf("start bash: %w", startErr)
 	}
 	_ = writer.Close()
 	cleanupScript()
@@ -774,6 +788,9 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		cancel()
 		return nil, err
 	}
+	if reviewed := bashDirectoryFromContext(ctx); reviewed != nil {
+		commandCtx = WithBashDirectory(commandCtx, reviewed)
+	}
 	transferred := false
 	defer func() {
 		if !transferred {
@@ -799,11 +816,6 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		e.audit(ctx, AuditEntry{Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: -1, Error: err.Error()})
 		return nil, err
 	}
-	proc, err := e.startBashProcess(commandCtx, a.Command, timeout, output, dir)
-	if err != nil {
-		e.audit(ctx, AuditEntry{Kind: "bash", Tool: "bash", Args: truncate(a.Command, 500), ExitCode: -1, Error: err.Error()})
-		return nil, err
-	}
 
 	started := time.Now()
 	var deadline time.Time
@@ -823,7 +835,6 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		ID:           jobID,
 		Command:      a.Command,
 		Cwd:          filepath.Clean(dir),
-		PID:          proc.pid,
 		OutputFile:   output.publicPath(),
 		Started:      started,
 		Deadline:     deadline,
@@ -842,6 +853,23 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		defer finish()
 		defer cancel()
 		defer job.Detach()
+		proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir)
+		if startErr != nil {
+			if auditFn != nil {
+				entry := bashExecutionAudit(a.Command, -1, startErr)
+				entry.InvocationID = inv.id
+				entry.ToolCallID = inv.callID
+				auditFn(entry)
+			}
+			job.finish(JobResult{
+				Err:      startErr,
+				ExitCode: -1,
+			})
+			return
+		}
+		job.mu.Lock()
+		job.PID = proc.pid
+		job.mu.Unlock()
 		var prev BashOutputPreview
 		out, code, runErr := e.waitStartedBashCmd(commandCtx, proc, timeout, bashOutputDrainTimeout, output, dir, &prev)
 		if auditFn != nil {
