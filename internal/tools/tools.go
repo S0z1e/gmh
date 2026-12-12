@@ -111,6 +111,8 @@ type Executor struct {
 	Memory MemoryRunner
 	// Hooks runs optional declarative shell hooks (PreToolUse / PostToolUse).
 	Hooks *hooks.Runner
+	// Todos holds the current session's structured task list (todo_write).
+	Todos *TodoStore
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -912,6 +914,13 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			return ToolResult{}, fmt.Errorf("persistent memory is not configured")
 		}
 		out, err := e.Memory.Execute(a.Action, a.Scope, a.Key, a.Content, a.Query, a.Tags)
+		return ToolResult{Text: out}, err
+	case TodoWriteTool:
+		a, err := decodeToolArgs[TodoWriteArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		out, err := e.TodoWrite(a)
 		return ToolResult{Text: out}, err
 	case "load_skill":
 		a, err := decodeToolArgs[LoadSkillArgs](name, argsJSON)
