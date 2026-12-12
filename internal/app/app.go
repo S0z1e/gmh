@@ -247,12 +247,8 @@ type App struct {
 	// switch and persisted by the next runOnce with that snapshot.
 	pendingReminder string
 	// Writers with undelivered jobs remain owned across session switches.
-	retainedStores map[*session.Store]struct{}
-	orphansMu      sync.Mutex
-	// beforeSessionRelease runs after the next session is open and before the
-	// previous writer is closed. The RPC server commits the outgoing replay
-	// boundary there, while this process still holds the lease.
-	beforeSessionRelease func(oldID, newID string)
+	retainedStores    map[*session.Store]struct{}
+	orphansMu         sync.Mutex
 	noticesMu         sync.Mutex
 	onEventFn         func(agent.Event)
 	heartbeatWarnings *session.HeartbeatWarnings
