@@ -153,8 +153,6 @@ type Event struct {
 	Resumed        bool   `json:"resumed,omitempty"`
 	Messages       int    `json:"messages,omitempty"`
 	ResumedMessage string `json:"resumed_message,omitempty"`
-	// ReplayLog is durable-log health on ready: ok, capped, or failed.
-	ReplayLog string `json:"replay_log,omitempty"`
 	// text_delta, background_wait, turn_started: the text.
 	Text string `json:"text,omitempty"`
 	// step_usage, agent_settled.
@@ -248,11 +246,7 @@ func decodeRequest(line string) (Request, error) {
 	if req.Type == "" {
 		return req, fmt.Errorf("request has no type")
 	}
-	if req.Type == "replay" {
-		if !replayRequestIDFits(req.ID) {
-			return Request{}, fmt.Errorf("request id exceeds the output frame limit")
-		}
-	} else if !requestIDFits(req.ID) {
+	if !requestIDFits(req.ID) {
 		return Request{}, fmt.Errorf("request id exceeds the output frame limit")
 	}
 	return req, nil
@@ -266,27 +260,6 @@ func requestIDFits(id string) bool {
 		return true
 	}
 	line, err := json.Marshal(Response{ID: id, Type: "error", Sequence: math.MaxUint64, Error: "response exceeds the output frame limit"})
-	return err == nil && len(line)+1 <= maxOutputFrameBytes
-}
-
-// replayRequestIDFits reports whether a compact structured replay skip-hint
-// error response can echo id within one output frame.
-func replayRequestIDFits(id string) bool {
-	if id == "" {
-		return true
-	}
-	line, err := json.Marshal(Response{
-		ID:       id,
-		Type:     "error",
-		Sequence: math.MaxUint64,
-		Error:    replayCannotFitMessage(math.MaxUint64),
-		Data: map[string]any{
-			"sequence":            uint64(math.MaxUint64),
-			"next_after_sequence": uint64(math.MaxUint64),
-			"has_more":            true,
-			"latest_sequence":     uint64(math.MaxUint64),
-		},
-	})
 	return err == nil && len(line)+1 <= maxOutputFrameBytes
 }
 

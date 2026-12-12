@@ -27,5 +27,12 @@ func killProcessTree(cmd *exec.Cmd) error {
 	if errors.Is(err, syscall.ESRCH) {
 		return os.ErrProcessDone
 	}
+	if errors.Is(err, syscall.EPERM) {
+		// On Darwin, kill(-pgid, SIGKILL) returns EPERM when the session
+		// leader has already exited into a zombie waiting for Wait().
+		if kerr := cmd.Process.Kill(); kerr == nil || errors.Is(kerr, os.ErrProcessDone) || errors.Is(kerr, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+	}
 	return err
 }

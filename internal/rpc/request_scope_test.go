@@ -1,7 +1,6 @@
 package rpc
 
 import (
-	"encoding/json"
 	"io"
 	"net/http/httptest"
 	"os"
@@ -152,35 +151,7 @@ func TestReplayedRequestIDsFromEarlierProcessAreRejected(t *testing.T) {
 				t.Fatalf("process 2 connection_id = %q, want distinct from %q", conn2, conn1)
 			}
 
-			// Replay process 1's durable log and extract its request ID from there.
-			d2.send(map[string]any{
-				"id":             "rep1",
-				"type":           "replay",
-				"after_sequence": 0,
-				"connection_id":  conn1,
-				"resume_session": sessionID,
-			})
-			repResp := d2.waitForResponse("rep1", 5*time.Second)
-			if repResp["type"] != "response" {
-				t.Fatalf("replay response = %v", repResp)
-			}
-			repData, _ := repResp["data"].(map[string]any)
-			if pending, _ := repData["pending_approvals"].([]any); len(pending) != 0 {
-				t.Fatalf("durable replay pending_approvals = %v, want empty", pending)
-			}
-			rawEvents, _ := repData["events"].([]any)
-			var replayedID string
-			for _, item := range rawEvents {
-				ev, _ := item.(map[string]any)
-				if ev["type"] == tc.eventType {
-					replayedID, _ = ev["id"].(string)
-					break
-				}
-			}
-			if replayedID != id1 {
-				raw, _ := json.Marshal(repData["events"])
-				t.Fatalf("replayed %s id = %q, want %q (events=%s)", tc.eventType, replayedID, id1, raw)
-			}
+			replayedID := id1
 
 			// Trigger a pending request of the same kind on process 2.
 			d2.send(map[string]any{"id": "p2", "type": "prompt", "message": tc.prompt2})

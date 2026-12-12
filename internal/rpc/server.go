@@ -12,14 +12,12 @@ package rpc
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"slices"
 	"strconv"
@@ -41,27 +39,15 @@ const (
 	protocolVersion    = 1
 	maxQueue           = 64
 	maxToolOutputChars = 32 * 1024
-	maxReplayBytes     = 2 * maxOutputFrameBytes
-	maxReplayEventSize = maxOutputFrameBytes - 4096 // leave room for the response envelope
 	defaultDetachGrace = 5 * time.Second
 	// deltaCoalesceAt is the ordinary-queue fill at which streaming deltas
 	// start merging.
 	deltaCoalesceAt = 0.5
 )
 
-var maxReplayEvents = 2048
-
 // observeRPCServer, when set by tests, receives the server Run is about to
 // serve. Production leaves it nil.
 var observeRPCServer func(*Server)
-
-// loadReplayHook is a test seam around the durable replay read, which must
-// not hold writeMu. Production leaves it nil.
-var loadReplayHook func()
-
-// beforeWriteReplayPageHook is a test seam before writeReplayPage commits a
-// sized replay page. Production leaves it nil.
-var beforeWriteReplayPageHook func()
 
 var (
 	errAborted  = errors.New("turn aborted")
@@ -84,8 +70,6 @@ type serverState struct {
 	maxSteps                 int
 	// toolMode is the loop's tool mode ("default" or "plan").
 	toolMode string
-	// replayLog is durable-log health for this session: ok, capped, or failed.
-	replayLog string
 }
 
 type eventOrigin struct{ turnID, requestID, stepID string }
@@ -139,33 +123,14 @@ type Server struct {
 	in     io.Reader
 	out    io.Writer
 
-	mu                sync.Mutex // guards state, never output I/O
-	writeMu           sync.Mutex // orders frames, independent from state
-	output            *protocolOutput
-	outputFailed      bool
-	sequence          uint64
-	connectionID      string
-	eventHistory      []replayEvent // replay history and its size, guarded by writeMu
-	replayBytes       int
-	evictedSeq        uint64 // highest event sequence evicted from eventHistory, guarded by writeMu
-	replayLog         *replayLog
-	connectionCache   replayConnectionCache
-	replayLogID       string
-	boundReplayID     string // last session this connection was bound to, even if the handle is closed
-	replayRename      bool   // the current rebind follows a rename, which moves one file
-	replayHealth      string // ok, capped, or failed; guarded by writeMu
-	replayPaused      bool
-	replayHold        [][]byte
-	skippedSeqs       []uint64 // oversized events omitted individually, guarded by writeMu
-	replayGaps        map[string]*replayGap
-	pendingBoundaries map[string][][]byte
-	replayHandoff     bool   // a switch marker was committed and the destination copy is not bound yet
-	sealedDestination []byte // that destination copy; to_session is filled in when the id is known
-	replayWG          sync.WaitGroup
-	replayMu          sync.Mutex
-	replayClosed      bool
-	inputErr          error
-	state             serverState
+	mu           sync.Mutex // guards state, never output I/O
+	writeMu      sync.Mutex // orders frames, independent from state
+	output       *protocolOutput
+	outputFailed bool
+	sequence     uint64
+	connectionID string
+	inputErr     error
+	state        serverState
 
 	// Coalesce high-frequency streaming deltas only when output is under backpressure.
 	deltaPending bool
@@ -173,17 +138,7 @@ type Server struct {
 	deltaBuf     strings.Builder
 	deltaTimer   *time.Timer
 	// gap is the omitted streaming run waiting for its output_gap marker.
-	// The count and the origin are one value: a boundary must not be sent
-	// until this marker is admitted ahead of it. Guarded by writeMu.
 	gap *outputGap
-	// heldOut is stdout backlog for frames already committed to the durable
-	// log. A full queue or a dead connection does not drop the record. Guarded
-	// by writeMu.
-	heldOut    []wireFrame
-	heldHead   int
-	heldBytes  int
-	heldTimer  *time.Timer
-	outputDone bool // shutdown has finished the stdout catch-up; do not rearm
 	// detachCancels is read without the server lock. The default keeps a
 	// detached turn running. Tests and operators set it from
 	// HARNESS_RPC_DETACH_CANCEL before Run.
@@ -281,25 +236,6 @@ func (s *Server) run() error {
 	applyApprovalTimeout(s)
 	s.detachCancels.Store(rpcDetachCancels())
 	s.connectionID = rand.Text()
-	s.boundReplayID = s.app.Store.ID
-	if log, err := openReplayLog(s.app.Store.ID); err != nil {
-		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
-		s.replayHealth = replayHealthFailed
-	} else {
-		s.replayLog = log
-		s.replayLogID = s.app.Store.ID
-		s.boundReplayID = s.app.Store.ID
-		s.replayHealth = log.status()
-	}
-	defer func() {
-		s.writeMu.Lock()
-		s.recoverQueuedLogsLocked()
-		if s.replayLog != nil {
-			_ = s.replayLog.close()
-			s.replayLog = nil
-		}
-		s.writeMu.Unlock()
-	}()
 	s.output = newProtocolOutputWithPolicy(s.out, s.onOutputFailure, rpcOutputPolicy())
 	if observeRPCServer != nil {
 		observeRPCServer(s)
@@ -309,10 +245,6 @@ func (s *Server) run() error {
 	s.app.Cfg.ConfirmContinuation = s.confirmContinuation
 	s.app.Cfg.AskQuestion = s.askQuestion
 	s.app.Cfg.ReceiveSteering = s.receiveSteering
-	// A successful compaction (manual or automatic) is reported on
-	// stdout so the GUI learns the history was replaced by a
-	// summary; the CLI and TUI leave OnCompact nil and keep their
-	// [compact] print.
 	s.runner.OnCompact = func(messages, summaryTokens int) {
 		s.writeEvent(Event{Type: "compacted", Messages: messages, SummaryTokens: summaryTokens})
 	}
@@ -326,7 +258,6 @@ func (s *Server) run() error {
 		MaxSteps: &readyMaxSteps,
 		Resumed:  s.app.ResumedMessage != "", Messages: len(s.app.History),
 		ResumedMessage: s.app.ResumedMessage,
-		ReplayLog:      s.replayHealthLocked(),
 	})
 	s.noticeMu.Lock()
 	s.readySent = true
@@ -341,17 +272,11 @@ func (s *Server) run() error {
 	go s.readLoop()
 	s.agentLoop()
 	stopHeartbeatNotices()
-	// Replays already accepted must queue their reply before the final drain.
-	// A replay that finishes after outputDone cannot arm the hold timer, so its
-	// response would be held and then discarded.
-	s.finishReplays()
 	s.writeMu.Lock()
 	if s.gap != nil {
 		s.commitGapLocked()
 	}
 	s.flushDeltaLocked()
-	drainErr := s.drainHeldLocked()
-	s.outputDone = true
 	s.writeMu.Unlock()
 	s.doneOnce.Do(func() { close(s.done) })
 	if c, ok := s.in.(io.Closer); ok {
@@ -362,48 +287,7 @@ func (s *Server) run() error {
 	s.mu.Lock()
 	inputErr := s.inputErr
 	s.mu.Unlock()
-	return errors.Join(closeErr, outputErr, inputErr, drainErr)
-}
-
-type replayOmission struct {
-	seq  uint64
-	conn string
-}
-
-type replayGap struct {
-	payload []byte
-	items   []replayOmission
-}
-
-type replayPendingView struct {
-	sessionFailed bool
-	connSeen      bool
-	seqs          []uint64
-}
-
-func (s *Server) startReplay(req Request) {
-	s.startAsyncQuery(func() { s.handleReplay(req) })
-}
-
-func (s *Server) startAsyncQuery(fn func()) {
-	s.replayMu.Lock()
-	if s.replayClosed {
-		s.replayMu.Unlock()
-		return
-	}
-	s.replayWG.Add(1)
-	s.replayMu.Unlock()
-	go func() {
-		defer s.replayWG.Done()
-		fn()
-	}()
-}
-
-func (s *Server) finishReplays() {
-	s.replayMu.Lock()
-	s.replayClosed = true
-	s.replayMu.Unlock()
-	s.replayWG.Wait()
+	return errors.Join(closeErr, outputErr, inputErr)
 }
 
 // readLoop decodes stdin lines (LF only) until EOF, then shuts down.
@@ -457,10 +341,6 @@ func (s *Server) handleLine(line string) {
 		s.respond(req, map[string]any{"cancelled": s.app.Cfg.CancelSubtask(req.InvocationID)}, nil)
 	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
-	case "list_connections":
-		s.startAsyncQuery(func() { s.handleListConnections(req) })
-	case "replay":
-		s.startReplay(req)
 	case "prompt":
 		s.handlePrompt(req)
 	case "clear_queue":
@@ -779,8 +659,7 @@ func (s *Server) handleQuery(req Request) {
 			"queued":            queued, "messages": st.messages, "turns": st.turns,
 			"total_tokens":   st.sessionUsage.TotalTokens,
 			"context_window": st.contextWindow, "max_tokens": st.maxTokens,
-			"max_steps":  st.maxSteps,
-			"replay_log": s.replayHealthLocked(),
+			"max_steps": st.maxSteps,
 		}
 		s.respond(req, data, nil)
 	case "usage":
@@ -831,1209 +710,7 @@ func (s *Server) handleQuery(req Request) {
 			msgs = []llm.Message{}
 		}
 		s.respond(req, map[string]any{"session": id, "messages": msgs}, nil)
-	case "list_connections":
-		s.handleListConnections(req)
-	case "replay":
-		s.handleReplay(req)
 	}
-}
-
-type replayEvent struct {
-	sequence uint64
-	data     []byte
-	critical bool
-}
-
-type replayPage struct {
-	ConnectionID           string            `json:"connection_id"`
-	Session                string            `json:"session,omitempty"`
-	LatestSequence         uint64            `json:"latest_sequence"`
-	OldestSequence         uint64            `json:"oldest_sequence"`
-	NextAfterSequence      uint64            `json:"next_after_sequence"`
-	Truncated              bool              `json:"truncated"`
-	HasMore                bool              `json:"has_more"`
-	OutputOpen             bool              `json:"output_open"`
-	ReplayLog              string            `json:"replay_log,omitempty"`
-	StreamTailMayBeMissing bool              `json:"stream_tail_may_be_missing,omitempty"`
-	SkippedSequences       []uint64          `json:"skipped_sequences,omitempty"`
-	Events                 []json.RawMessage `json:"events"`
-	PendingApprovals       []string          `json:"pending_approvals"`
-}
-
-func (s *Server) handleReplay(req Request) {
-	s.approvalsMu.Lock()
-	pendingApprovals := make([]string, 0, len(s.approvals))
-	for id := range s.approvals {
-		pendingApprovals = append(pendingApprovals, id)
-	}
-	s.approvalsMu.Unlock()
-	slices.Sort(pendingApprovals)
-
-	connectionID := req.ConnectionID
-
-	// Snapshot the live buffer under writeMu, then parse a durable file without
-	// that lock. Stdin (abort, approval_response) must not wait on a 64 MiB read.
-	s.writeMu.Lock()
-	s.flushDeltaLocked()
-	s.mu.Lock()
-	liveSession := s.state.sessionID
-	s.mu.Unlock()
-	if connectionID == "" {
-		connectionID = s.connectionID
-	}
-	sessionID := req.ResumeSession
-	if sessionID == "" {
-		sessionID = liveSession
-	}
-	history, evicted, skipped, capAt, durable, replayLog, err := s.replaySourcePrepareLocked(sessionID, connectionID, liveSession)
-	pending := s.pendingViewLocked(sessionID, connectionID)
-	liveSequence := s.sequence
-	outputOpen := s.outputOpen()
-	s.writeMu.Unlock()
-	if err == nil && durable {
-		if loadReplayHook != nil {
-			loadReplayHook()
-		}
-		var fileHealth string
-		history, evicted, capAt, skipped, fileHealth, err = loadReplayLogChecked(sessionID, connectionID)
-		pendingApprovals = []string{}
-		// A connection that exists only in the pending snapshot still gets a page
-		// when the file cannot be read or does not know that connection yet.
-		if err != nil && pending.connSeen {
-			err = nil
-			history = nil
-			evicted = 0
-			capAt = 0
-			skipped = nil
-			fileHealth = replayHealthFailed
-		}
-		if fileHealth != "" && replayLog == "" {
-			replayLog = fileHealth
-		}
-		if pending.sessionFailed {
-			replayLog = replayHealthFailed
-		}
-		for _, seq := range pending.seqs {
-			if !slices.Contains(skipped, seq) {
-				skipped = append(skipped, seq)
-			}
-			if seq > evicted {
-				evicted = seq
-			}
-		}
-	}
-	if err != nil {
-		s.respond(req, nil, err)
-		return
-	}
-	slices.Sort(skipped)
-	var skippedAfter []uint64
-	for _, seq := range skipped {
-		if seq > req.AfterSequence {
-			skippedAfter = append(skippedAfter, seq)
-		}
-	}
-	page := replayPage{
-		ConnectionID: connectionID, Session: sessionID, LatestSequence: liveSequence,
-		NextAfterSequence: math.MaxUint64, Truncated: req.AfterSequence < evicted || capCovers(req.AfterSequence, capAt),
-		OutputOpen:             outputOpen,
-		ReplayLog:              replayLog,
-		StreamTailMayBeMissing: durable,
-		Events:                 []json.RawMessage{}, PendingApprovals: pendingApprovals,
-	}
-	if durable {
-		var latest uint64
-		for _, ev := range history {
-			if ev.sequence > latest {
-				latest = ev.sequence
-			}
-		}
-		for _, seq := range skipped {
-			if seq > latest {
-				latest = seq
-			}
-		}
-		if evicted > latest {
-			latest = evicted
-		}
-		if capAt > latest {
-			latest = capAt
-		}
-		page.LatestSequence = latest
-		page.ReplayLog = replayLog
-	}
-	if len(history) > 0 {
-		page.OldestSequence = history[0].sequence
-	}
-	page.NextAfterSequence = req.AfterSequence
-	var rest []replayEvent
-	for _, ev := range history {
-		if ev.sequence > req.AfterSequence {
-			rest = append(rest, ev)
-		}
-	}
-	pager := replayPager{
-		server:       s,
-		req:          req,
-		basePage:     page,
-		rest:         rest,
-		skippedAfter: skippedAfter,
-		terminalNext: max(req.AfterSequence, page.LatestSequence),
-		capAt:        capAt,
-	}
-	const maxWireAttempts = 4
-	for attempt := 0; attempt < maxWireAttempts; attempt++ {
-		candidatePage := pager.basePage
-		failedSeq, hasFailed, ok := pager.populate(&candidatePage)
-		if !ok {
-			pager.respondCannotFit(candidatePage, failedSeq, hasFailed)
-			return
-		}
-		if capAt > 0 && candidatePage.NextAfterSequence >= capAt {
-			candidatePage.Truncated = true
-		}
-		// A page is admitted only when it fits the frame cap and the bytes still
-		// available to a response. A page that does not fit is not sent and does
-		// not detach the connection. The error goes out on the reserved path, so
-		// a queue full of deltas cannot swallow it.
-		if beforeWriteReplayPageHook != nil {
-			beforeWriteReplayPageHook()
-		}
-		err := s.writeReplayPage(req, candidatePage)
-		if err == nil {
-			return
-		}
-		if !errors.Is(err, errReplayFrameLimit) {
-			s.respond(req, nil, err)
-			return
-		}
-	}
-	probe := pager.basePage
-	if pager.trySingleItem(&probe, 0, 0) {
-		if capAt > 0 && probe.NextAfterSequence >= capAt {
-			probe.Truncated = true
-		}
-		if err := s.writeReplayPage(req, probe); err == nil {
-			return
-		} else if !errors.Is(err, errReplayFrameLimit) {
-			s.respond(req, nil, err)
-			return
-		}
-		// The first item fits the frame limit at the current wire sequence, so
-		// concurrent sequence churn rather than an oversized item prevented sending.
-		s.respond(req, nil, errReplayDeferred)
-		return
-	}
-	seq, okSeq := pager.firstUnreported(0, 0)
-	pager.respondCannotFit(pager.basePage, seq, okSeq)
-}
-
-type replayPager struct {
-	server       *Server
-	req          Request
-	basePage     replayPage
-	rest         []replayEvent
-	skippedAfter []uint64
-	terminalNext uint64
-	capAt        uint64
-}
-
-func (p *replayPager) firstUnreported(ei, si int) (uint64, bool) {
-	if ei < len(p.rest) && (si >= len(p.skippedAfter) || p.rest[ei].sequence <= p.skippedAfter[si]) {
-		return p.rest[ei].sequence, true
-	}
-	if si < len(p.skippedAfter) {
-		return p.skippedAfter[si], true
-	}
-	return 0, false
-}
-
-func (p *replayPager) trySingleItem(page *replayPage, ei, si int) bool {
-	seq, ok := p.firstUnreported(ei, si)
-	if !ok {
-		return false
-	}
-	hasMoreAfter := (ei < len(p.rest) && p.rest[len(p.rest)-1].sequence > seq) ||
-		(si < len(p.skippedAfter) && p.skippedAfter[len(p.skippedAfter)-1] > seq)
-	cand := *page
-	cand.Events = []json.RawMessage{}
-	cand.SkippedSequences = nil
-	tiedEvent := ei < len(p.rest) && p.rest[ei].sequence == seq
-	tiedSkip := si < len(p.skippedAfter) && p.skippedAfter[si] == seq
-	if tiedEvent {
-		cand.Events = []json.RawMessage{json.RawMessage(p.rest[ei].data)}
-	}
-	if tiedSkip {
-		cand.SkippedSequences = []uint64{seq}
-	}
-	if !hasMoreAfter {
-		term := cand
-		term.HasMore = false
-		term.NextAfterSequence = p.terminalNext
-		if p.server.responseDataFitsWire(p.req, term) {
-			*page = term
-			return true
-		}
-	}
-	cand.HasMore = true
-	cand.NextAfterSequence = seq
-	if p.server.responseDataFitsWire(p.req, cand) {
-		*page = cand
-		return true
-	}
-	return false
-}
-
-func (p *replayPager) populate(page *replayPage) (uint64, bool, bool) {
-	// Fast path: if all remaining skipped sequences fit alongside at least the
-	// first unread event (or in the terminal envelope when no unread events remain),
-	// keep them on the page.
-	allSkippedFits := len(p.skippedAfter) == 0
-	if !allSkippedFits {
-		probe := *page
-		probe.SkippedSequences = p.skippedAfter
-		probe.Events = []json.RawMessage{}
-		probe.HasMore = len(p.rest) > 0
-		probe.NextAfterSequence = p.terminalNext
-		if len(p.rest) > 0 {
-			probe.Events = []json.RawMessage{json.RawMessage(p.rest[0].data)}
-			if len(p.rest) > 1 {
-				probe.NextAfterSequence = p.rest[0].sequence
-			}
-		}
-		if p.server.responseDataFitsWire(p.req, probe) {
-			allSkippedFits = true
-		}
-	}
-
-	if allSkippedFits {
-		seq, hasSeq, ok := p.populateFastPath(page)
-		if ok || len(p.skippedAfter) == 0 {
-			return seq, hasSeq, ok
-		}
-		// Fall back to merged paging without skippedAfter blocking rest[0].
-		page.SkippedSequences = nil
-		page.Events = []json.RawMessage{}
-		page.HasMore = false
-		page.NextAfterSequence = p.req.AfterSequence
-	}
-	return p.populateMergedPath(page)
-}
-
-func (p *replayPager) populateFastPath(page *replayPage) (uint64, bool, bool) {
-	page.SkippedSequences = p.skippedAfter
-	// Size the page from the encoded envelope plus each event's bytes. Encoding
-	// the whole page once per event copies hundreds of megabytes on a long log.
-	empty := *page
-	empty.Events = []json.RawMessage{}
-	empty.HasMore = true
-	empty.NextAfterSequence = p.req.AfterSequence
-	envelope, envErr := encodeLine(Response{ID: p.req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
-	if envErr != nil {
-		seq, hasSeq := p.firstUnreported(0, 0)
-		return seq, hasSeq, false
-	}
-	// The empty page already contains "events":[]. Event bytes replace the
-	// brackets' interior. has_more false is one byte longer than true.
-	interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
-	if interior < 0 {
-		interior = 0
-	}
-	used := 0
-	for i, ev := range p.rest {
-		extra := len(ev.data)
-		if len(page.Events) > 0 {
-			extra++
-		}
-		if used+extra > interior {
-			page.HasMore = true
-			break
-		}
-		page.Events = append(page.Events, json.RawMessage(ev.data))
-		page.NextAfterSequence = ev.sequence
-		page.HasMore = i < len(p.rest)-1
-		used += extra
-	}
-	for len(page.Events) > 0 && !replayPageFits(p.req, *page) {
-		page.Events = page.Events[:len(page.Events)-1]
-		page.HasMore = true
-		if n := len(page.Events); n > 0 {
-			page.NextAfterSequence = p.rest[n-1].sequence
-		} else {
-			page.NextAfterSequence = p.req.AfterSequence
-		}
-	}
-	if page.HasMore && len(page.Events) == 0 {
-		if len(p.skippedAfter) == 0 && p.trySingleItem(page, 0, 0) {
-			return 0, false, true
-		}
-		seq, hasSeq := p.firstUnreported(0, 0)
-		return seq, hasSeq, false
-	}
-	if !page.HasMore {
-		if p.terminalNext > page.NextAfterSequence {
-			candidate := *page
-			candidate.NextAfterSequence = p.terminalNext
-			if p.server.responseDataFitsWire(p.req, candidate) {
-				*page = candidate
-			} else if len(page.Events) > 0 {
-				// Preserve the fitting events and let the next replay advance
-				// through the remaining snapshot cursor without skipping an event.
-				page.HasMore = true
-			} else {
-				page.NextAfterSequence = p.terminalNext
-			}
-		} else {
-			page.NextAfterSequence = p.terminalNext
-		}
-	}
-	if !p.server.responseDataFitsWire(p.req, *page) {
-		seq, hasSeq := p.firstUnreported(0, 0)
-		return seq, hasSeq, false
-	}
-	return 0, false, true
-}
-
-func (p *replayPager) populateMergedPath(page *replayPage) (uint64, bool, bool) {
-	// Merged paging path: interleave retained events and skipped sequences in
-	// sequence order, budgeting for the continuation cursor and has_more=true
-	// so terminal field growth never forces a fitting item to be skipped.
-	base := *page
-	base.SkippedSequences = nil
-	base.Events = []json.RawMessage{}
-	base.HasMore = true
-	base.NextAfterSequence = p.req.AfterSequence
-	baseEnvelope, baseErr := encodeLine(Response{ID: p.req.ID, Type: "response", Sequence: math.MaxUint64, Data: base})
-	if baseErr != nil {
-		seq, hasSeq := p.firstUnreported(0, 0)
-		return seq, hasSeq, false
-	}
-	if len(baseEnvelope) > maxOutputFrameBytes {
-		if p.server.responseDataFitsWire(p.req, base) {
-			wireLine, err := p.server.encodeWithWireSeq(p.req, base)
-			if err != nil {
-				seq, hasSeq := p.firstUnreported(0, 0)
-				return seq, hasSeq, false
-			}
-			baseEnvelope = wireLine
-		} else {
-			seq, hasSeq := p.firstUnreported(0, 0)
-			return seq, hasSeq, false
-		}
-	}
-	var numBuf [32]byte
-	reqCursorDigits := len(strconv.AppendUint(numBuf[:0], p.req.AfterSequence, 10))
-	usedBytes := len(baseEnvelope)
-	ei, si := 0, 0
-	lastCursor := p.req.AfterSequence
-	type mergedEntry struct {
-		isEvent    bool
-		prevCursor uint64
-	}
-	var added []mergedEntry
-	for ei < len(p.rest) || si < len(p.skippedAfter) {
-		takeEvent := si >= len(p.skippedAfter) || (ei < len(p.rest) && p.rest[ei].sequence <= p.skippedAfter[si])
-		if takeEvent {
-			ev := p.rest[ei]
-			extra := len(ev.data)
-			if len(page.Events) > 0 {
-				extra++
-			}
-			newCursor := lastCursor
-			if si >= len(p.skippedAfter) || p.skippedAfter[si] > ev.sequence {
-				newCursor = ev.sequence
-			}
-			cursorGrowth := len(strconv.AppendUint(numBuf[:0], newCursor, 10)) - reqCursorDigits
-			if usedBytes+extra+cursorGrowth > maxOutputFrameBytes {
-				break
-			}
-			added = append(added, mergedEntry{isEvent: true, prevCursor: lastCursor})
-			page.Events = append(page.Events, json.RawMessage(ev.data))
-			usedBytes += extra
-			lastCursor = newCursor
-			ei++
-		} else {
-			seq := p.skippedAfter[si]
-			digits := len(strconv.AppendUint(numBuf[:0], seq, 10))
-			extra := digits
-			if len(page.SkippedSequences) == 0 {
-				extra += len(`,"skipped_sequences":[]`)
-			} else {
-				extra++
-			}
-			cursorGrowth := digits - reqCursorDigits
-			if usedBytes+extra+cursorGrowth > maxOutputFrameBytes {
-				// Avoid splitting a synthetic tie where an event at seq fit
-				// but its matching skipped entry did not.
-				if ei > 0 && p.rest[ei-1].sequence == seq {
-					ei--
-					page.Events = page.Events[:len(page.Events)-1]
-					lastCursor = added[len(added)-1].prevCursor
-					added = added[:len(added)-1]
-				}
-				break
-			}
-			added = append(added, mergedEntry{isEvent: false, prevCursor: lastCursor})
-			page.SkippedSequences = append(page.SkippedSequences, seq)
-			usedBytes += extra
-			lastCursor = seq
-			si++
-		}
-	}
-	page.HasMore = ei < len(p.rest) || si < len(p.skippedAfter)
-	if page.HasMore {
-		if len(page.Events) == 0 && len(page.SkippedSequences) == 0 {
-			if p.trySingleItem(page, ei, si) {
-				return 0, false, true
-			}
-			seq, hasSeq := p.firstUnreported(ei, si)
-			return seq, hasSeq, false
-		}
-		page.NextAfterSequence = lastCursor
-		return 0, false, true
-	}
-
-	// All remaining items fit in continuation form; check whether the terminal
-	// cursor and has_more=false fit too.
-	candidate := *page
-	candidate.HasMore = false
-	candidate.NextAfterSequence = p.terminalNext
-	if p.server.responseDataFitsWire(p.req, candidate) {
-		*page = candidate
-		return 0, false, true
-	}
-	if lastCursor == p.terminalNext && len(added) > 1 {
-		last := added[len(added)-1]
-		if last.isEvent {
-			page.Events = page.Events[:len(page.Events)-1]
-		} else {
-			page.SkippedSequences = page.SkippedSequences[:len(page.SkippedSequences)-1]
-		}
-		lastCursor = last.prevCursor
-	}
-	page.HasMore = true
-	page.NextAfterSequence = lastCursor
-	if !p.server.responseDataFitsWire(p.req, *page) {
-		seq, hasSeq := p.firstUnreported(0, 0)
-		return seq, hasSeq, false
-	}
-	return 0, false, true
-}
-
-func replayCannotFitMessage(seq uint64) string {
-	return fmt.Sprintf("replay page cannot fit the output frame limit at sequence %d (pass after_sequence=%d to skip)", seq, seq)
-}
-
-func (p *replayPager) respondCannotFit(page replayPage, failedSeq uint64, hasFailed bool) {
-	if !hasFailed {
-		errMsg := "replay page cannot fit the output frame limit"
-		full := map[string]any{
-			"connection_id":       page.ConnectionID,
-			"session":             page.Session,
-			"next_after_sequence": page.NextAfterSequence,
-			"has_more":            false,
-			"latest_sequence":     page.LatestSequence,
-		}
-		minimal := map[string]any{
-			"next_after_sequence": page.NextAfterSequence,
-			"has_more":            false,
-			"latest_sequence":     page.LatestSequence,
-		}
-		p.server.sendStructuredReplayError(p.req, errMsg, full, minimal)
-		return
-	}
-	hasMore := (len(p.rest) > 0 && p.rest[len(p.rest)-1].sequence > failedSeq) ||
-		(len(p.skippedAfter) > 0 && p.skippedAfter[len(p.skippedAfter)-1] > failedSeq) ||
-		p.capAt > failedSeq
-	errMsg := replayCannotFitMessage(failedSeq)
-	full := map[string]any{
-		"connection_id":       page.ConnectionID,
-		"session":             page.Session,
-		"sequence":            failedSeq,
-		"next_after_sequence": failedSeq,
-		"has_more":            hasMore,
-		"latest_sequence":     page.LatestSequence,
-	}
-	minimal := map[string]any{
-		"sequence":            failedSeq,
-		"next_after_sequence": failedSeq,
-		"has_more":            hasMore,
-		"latest_sequence":     page.LatestSequence,
-	}
-	p.server.sendStructuredReplayError(p.req, errMsg, full, minimal)
-}
-
-func (s *Server) sendStructuredReplayError(req Request, errMsg string, full, minimal map[string]any) {
-	fits := func(resp Response) bool {
-		probe := resp
-		probe.Sequence = math.MaxUint64
-		line, err := encodeLine(probe)
-		return err == nil && len(line) <= maxOutputFrameBytes
-	}
-	if full != nil {
-		resp := Response{ID: req.ID, Type: "error", Error: errMsg, Data: full}
-		if fits(resp) {
-			s.writeJSON(resp)
-			return
-		}
-	}
-	if minimal != nil {
-		resp := Response{ID: req.ID, Type: "error", Error: errMsg, Data: minimal}
-		if fits(resp) {
-			s.writeJSON(resp)
-			return
-		}
-		noID := Response{Type: "error", Error: errMsg, Data: minimal}
-		if fits(noID) {
-			s.writeJSON(noID)
-			return
-		}
-	}
-	s.writeJSON(Response{ID: req.ID, Type: "error", Error: errMsg})
-}
-
-type listConnectionsPage struct {
-	Session             string                    `json:"session"`
-	ReplayLog           string                    `json:"replay_log,omitempty"`
-	Connections         []replayConnectionSummary `json:"connections"`
-	HasMore             bool                      `json:"has_more"`
-	NextAfterConnection string                    `json:"next_after_connection,omitempty"`
-}
-
-func (s *Server) handleListConnections(req Request) {
-	s.writeMu.Lock()
-	s.flushDeltaLocked()
-	s.mu.Lock()
-	liveSession := s.state.sessionID
-	s.mu.Unlock()
-	if s.replayPaused {
-		s.writeMu.Unlock()
-		s.respond(req, nil, errors.New("replay is paused while the session is being renamed"))
-		return
-	}
-	sessionID := req.Session
-	if sessionID == "" {
-		sessionID = req.ResumeSession
-	}
-	if sessionID == "" {
-		sessionID = liveSession
-	}
-	if err := session.ValidateSessionID(sessionID); err != nil {
-		s.writeMu.Unlock()
-		s.respond(req, nil, err)
-		return
-	}
-	owner := s.replayLogID
-	if owner == "" {
-		owner = liveSession
-	}
-	isLiveSession := sessionID == owner || (owner != "" && sameReplaySession(sessionID, owner))
-	var liveConn replayConnectionSummary
-	if isLiveSession && s.connectionID != "" {
-		var oldest uint64
-		if len(s.eventHistory) > 0 {
-			oldest = s.eventHistory[0].sequence
-		}
-		latest := max(s.sequence, s.evictedSeq)
-		for _, seq := range s.skippedSeqs {
-			if seq > latest {
-				latest = seq
-			}
-		}
-		liveConn = replayConnectionSummary{
-			ConnectionID:   s.connectionID,
-			Current:        true,
-			OldestSequence: oldest,
-			LatestSequence: latest,
-			Truncated:      s.evictedSeq > 0,
-		}
-	}
-	liveHealth := s.replayHealth
-	if liveHealth == "" {
-		liveHealth = replayHealthFailed
-	}
-	pendingFailed, pendingConns := s.pendingConnectionsLocked(sessionID)
-	s.writeMu.Unlock()
-
-	fileConns, fileHealth, fileExists, err := s.connectionCache.list(sessionID)
-	if err != nil {
-		s.respond(req, nil, err)
-		return
-	}
-	if !fileExists && !isLiveSession && !pendingFailed && len(pendingConns) == 0 {
-		exists, statErr := sessionTranscriptExists(sessionID)
-		if statErr != nil {
-			s.respond(req, nil, statErr)
-			return
-		}
-		if !exists {
-			s.respond(req, nil, fmt.Errorf("unknown session %q", sessionID))
-			return
-		}
-	}
-
-	byID := map[string]int{}
-	out := make([]replayConnectionSummary, 0, len(fileConns)+len(pendingConns)+1)
-	for _, c := range fileConns {
-		byID[c.ConnectionID] = len(out)
-		out = append(out, c)
-	}
-	for _, p := range pendingConns {
-		if idx, ok := byID[p.ConnectionID]; ok {
-			if p.LatestSequence > out[idx].LatestSequence {
-				out[idx].LatestSequence = p.LatestSequence
-			}
-			if p.Truncated {
-				out[idx].Truncated = true
-			}
-			continue
-		}
-		byID[p.ConnectionID] = len(out)
-		out = append(out, p)
-	}
-	if isLiveSession && liveConn.ConnectionID != "" {
-		if idx, ok := byID[liveConn.ConnectionID]; ok {
-			out[idx] = liveConn
-		} else {
-			out = append(out, liveConn)
-		}
-	}
-
-	if req.AfterConnection != "" {
-		idx := -1
-		for i, c := range out {
-			if c.ConnectionID == req.AfterConnection {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
-			s.respond(req, nil, fmt.Errorf("unknown after_connection %q", req.AfterConnection))
-			return
-		}
-		out = out[idx+1:]
-	}
-
-	health := fileHealth
-	if isLiveSession {
-		health = liveHealth
-	} else if pendingFailed {
-		health = replayHealthFailed
-	}
-	type listConnectionsRawPage struct {
-		Session             string          `json:"session"`
-		ReplayLog           string          `json:"replay_log,omitempty"`
-		Connections         json.RawMessage `json:"connections"`
-		HasMore             bool            `json:"has_more"`
-		NextAfterConnection string          `json:"next_after_connection,omitempty"`
-	}
-	rawPage := listConnectionsRawPage{
-		Session:     sessionID,
-		ReplayLog:   health,
-		Connections: json.RawMessage("[]"),
-	}
-	empty := rawPage
-	empty.HasMore = true
-	envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
-	if envErr != nil {
-		s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
-		return
-	}
-	// Reserve room for "has_more":false (+1 byte over true) and optional next_after_connection.
-	interior := maxOutputFrameBytes - (len(envelope) - 2) - 1
-	if interior < 0 {
-		interior = 0
-	}
-	var connBuf []byte
-	connBuf = append(connBuf, '[')
-	var itemEnds []int
-	var included int
-	var connScratch []byte
-	var idScratch []byte
-	for i, conn := range out {
-		connScratch = appendReplayConnJSON(connScratch[:0], conn)
-		extra := len(connScratch)
-		if included > 0 {
-			extra++ // comma
-		}
-		nextFieldLen := 0
-		if i < len(out)-1 {
-			idScratch = appendJSONString(idScratch[:0], conn.ConnectionID)
-			nextFieldLen = len(`,"next_after_connection":`) + len(idScratch)
-		}
-		if (len(connBuf)-1)+extra+nextFieldLen > interior {
-			rawPage.HasMore = true
-			break
-		}
-		if included > 0 {
-			connBuf = append(connBuf, ',')
-		}
-		connBuf = append(connBuf, connScratch...)
-		included++
-		itemEnds = append(itemEnds, len(connBuf))
-		rawPage.HasMore = i < len(out)-1
-		if rawPage.HasMore {
-			rawPage.NextAfterConnection = conn.ConnectionID
-		} else {
-			rawPage.NextAfterConnection = ""
-		}
-	}
-	setRawCount := func(n int) {
-		if n == 0 {
-			rawPage.Connections = json.RawMessage("[]")
-			rawPage.HasMore = len(out) > 0
-			rawPage.NextAfterConnection = ""
-			return
-		}
-		end := itemEnds[n-1]
-		if end < len(connBuf) {
-			connBuf[end] = ']'
-			rawPage.Connections = json.RawMessage(connBuf[:end+1])
-		} else {
-			connBuf = append(connBuf, ']')
-			rawPage.Connections = json.RawMessage(connBuf)
-		}
-		rawPage.HasMore = n < len(out)
-		if rawPage.HasMore {
-			rawPage.NextAfterConnection = out[n-1].ConnectionID
-		} else {
-			rawPage.NextAfterConnection = ""
-		}
-	}
-	setRawCount(included)
-	// Fast path: interior was computed against Sequence: math.MaxUint64 and
-	// "has_more":false (+1 byte), so any included > 0 page already fits the wire
-	// frame limit without re-marshaling the entire multi-MB payload twice.
-	if included == 0 && len(out) > 0 {
-		one := append([]byte{'['}, appendReplayConnJSON(nil, out[0])...)
-		one = append(one, ']')
-		cand := rawPage
-		cand.Connections = json.RawMessage(one)
-		cand.HasMore = len(out) > 1
-		if cand.HasMore {
-			cand.NextAfterConnection = out[0].ConnectionID
-		} else {
-			cand.NextAfterConnection = ""
-		}
-		if s.responseDataFitsWire(req, cand) {
-			rawPage = cand
-			included = 1
-			connBuf = one
-			itemEnds = []int{len(one) - 1}
-		}
-	}
-	if rawPage.HasMore && included == 0 {
-		s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
-		return
-	}
-	for {
-		err := s.writeSizedResponse(req, rawPage)
-		if err == nil {
-			return
-		}
-		if !errors.Is(err, errReplayFrameLimit) || included <= 1 {
-			if errors.Is(err, errReplayFrameLimit) {
-				s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
-				return
-			}
-			s.respond(req, nil, err)
-			return
-		}
-		included--
-		setRawCount(included)
-	}
-}
-
-// replayPageFits reports whether page, once encoded as this request's
-// response, stays inside one output frame.
-func replayPageFits(req Request, page replayPage) bool {
-	return responseDataFits(req, page)
-}
-
-func responseDataFits(req Request, data any) bool {
-	line, err := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: data})
-	return err == nil && len(line) <= maxOutputFrameBytes
-}
-
-func (s *Server) nextResponseSeqLocked(resp Response) uint64 {
-	if s.gap != nil && s.responseFollowsGapLocked(resp) {
-		return s.sequence + 2
-	}
-	return s.sequence + 1
-}
-
-// nextSizedResponseSeqLocked returns the wire sequence used to judge whether a
-// sized response (replay or list_connections) fits the output frame limit.
-// Temporary output backpressure defers the response rather than forcing
-// gap-first sequence growth to fail the frame-limit check.
-func (s *Server) nextSizedResponseSeqLocked(resp Response) uint64 {
-	if s.gap == nil || s.output == nil || !s.output.usable() {
-		return s.sequence + 1
-	}
-	size1 := s.responseSizeLocked(resp)
-	if len(s.heldOut) > 0 || !s.output.canAdmit(size1, true) {
-		return s.sequence + 1
-	}
-	return s.nextResponseSeqLocked(resp)
-}
-
-func (s *Server) encodeWithWireSeq(req Request, data any) ([]byte, error) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	resp := Response{ID: req.ID, Type: "response", Data: data}
-	resp.Sequence = s.nextSizedResponseSeqLocked(resp)
-	return encodeLine(resp)
-}
-
-func (s *Server) responseDataFitsWire(req Request, data any) bool {
-	if responseDataFits(req, data) {
-		return true
-	}
-	line, err := s.encodeWithWireSeq(req, data)
-	return err == nil && len(line) <= maxOutputFrameBytes
-}
-
-func loadReplayLogChecked(sessionID, connectionID string) ([]replayEvent, uint64, uint64, []uint64, string, error) {
-	events, evicted, capAt, oversized, known, err := loadReplayLog(sessionID, connectionID)
-	if err != nil {
-		return nil, 0, 0, nil, "", err
-	}
-	if !known {
-		return nil, 0, 0, nil, "", fmt.Errorf("%w %q", errReplayLogUnknown, connectionID)
-	}
-	health := replayHealthOK
-	if capAt > 0 {
-		health = replayHealthCapped
-	}
-	return events, evicted, capAt, oversized, health, nil
-}
-
-func (s *Server) pendingViewLocked(sessionID, conn string) replayPendingView {
-	var view replayPendingView
-	for _, key := range s.replayQueueKeysLocked(sessionID) {
-		if g := s.replayGaps[key]; g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
-			view.sessionFailed = true
-			for _, item := range g.items {
-				if item.conn == conn {
-					view.connSeen = true
-					if item.seq > 0 {
-						view.seqs = append(view.seqs, item.seq)
-					}
-				}
-			}
-		}
-		for _, boundary := range s.pendingBoundaries[key] {
-			view.sessionFailed = true
-			var head struct {
-				ConnectionID string `json:"connection_id"`
-			}
-			if json.Unmarshal(boundary, &head) == nil && head.ConnectionID == conn {
-				view.connSeen = true
-			}
-		}
-	}
-	return view
-}
-
-func (s *Server) pendingConnectionsLocked(sessionID string) (bool, []replayConnectionSummary) {
-	var sessionFailed bool
-	byID := map[string]int{}
-	var conns []replayConnectionSummary
-	note := func(conn string, seq uint64, truncated bool) {
-		if conn == "" {
-			return
-		}
-		if idx, ok := byID[conn]; ok {
-			if seq > conns[idx].LatestSequence {
-				conns[idx].LatestSequence = seq
-			}
-			if truncated {
-				conns[idx].Truncated = true
-			}
-			return
-		}
-		byID[conn] = len(conns)
-		conns = append(conns, replayConnectionSummary{
-			ConnectionID:   conn,
-			LatestSequence: seq,
-			Truncated:      truncated,
-		})
-	}
-	for _, key := range s.replayQueueKeysLocked(sessionID) {
-		if g := s.replayGaps[key]; g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
-			sessionFailed = true
-			for _, item := range g.items {
-				note(item.conn, item.seq, true)
-			}
-		}
-		for _, boundary := range s.pendingBoundaries[key] {
-			sessionFailed = true
-			var head struct {
-				ConnectionID string `json:"connection_id"`
-				Sequence     uint64 `json:"sequence"`
-			}
-			if json.Unmarshal(boundary, &head) == nil {
-				note(head.ConnectionID, head.Sequence, false)
-			}
-		}
-	}
-	return sessionFailed, conns
-}
-
-func replayFileExists(sessionID string) bool {
-	path, err := replayLogPath(sessionID)
-	if err != nil {
-		return false
-	}
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return false
-	}
-	return true
-}
-
-func (s *Server) recoverQueuedLogsLocked() {
-	ids := map[string]bool{}
-	for id, queued := range s.pendingBoundaries {
-		if len(queued) > 0 {
-			ids[id] = true
-		}
-	}
-	for id, g := range s.replayGaps {
-		if g != nil && (len(g.payload) > 0 || len(g.items) > 0) {
-			ids[id] = true
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	savedLog, savedID, savedHealth := s.replayLog, s.replayLogID, s.replayHealth
-	for id := range ids {
-		var log *replayLog
-		closeAfter := false
-		own := id == savedID && savedLog != nil
-		if own {
-			log = savedLog
-		} else {
-			var err error
-			// Never create a path that rename or delete already removed. A session
-			// that still exists may get its first file, because the boundary has
-			// nowhere else to go. The liveness check holds the management lock
-			// across that create.
-			if replayFileExists(id) {
-				log, err = openReplayLogExisting(id)
-			} else {
-				alive, liveErr := session.SessionAlive(id, func(canonical string) error {
-					if replayFileExists(canonical) {
-						opened, openErr := openReplayLogExisting(canonical)
-						log = opened
-						return openErr
-					}
-					opened, openErr := openReplayLog(canonical)
-					log = opened
-					return openErr
-				})
-				if liveErr != nil || !alive {
-					continue
-				}
-			}
-			if err != nil || log == nil {
-				continue
-			}
-			closeAfter = true
-		}
-		s.replayLog = log
-		s.replayLogID = id
-		// The current log can still rotate around this connection. A file another
-		// process may have resumed is only appended, so its newest connection stays.
-		s.drainBoundariesLocked(id, !own)
-		s.flushGapLocked(id, nil, !own)
-		if closeAfter {
-			_ = log.close()
-		}
-	}
-	s.replayLog = savedLog
-	s.replayLogID = savedID
-	s.replayHealth = savedHealth
-	if savedLog != nil && savedID != "" {
-		s.noteOpenHealthLocked()
-	}
-}
-
-func (s *Server) moveReplayQueueLocked(from, to string) {
-	if from == "" || to == "" || from == to {
-		return
-	}
-	if s.replayGaps != nil {
-		if g := s.replayGaps[from]; g != nil {
-			s.replayGaps[to] = g
-			delete(s.replayGaps, from)
-		}
-	}
-	if len(s.pendingBoundaries[from]) > 0 {
-		if s.pendingBoundaries == nil {
-			s.pendingBoundaries = map[string][][]byte{}
-		}
-		s.pendingBoundaries[to] = append(s.pendingBoundaries[to], s.pendingBoundaries[from]...)
-		delete(s.pendingBoundaries, from)
-	}
-}
-
-func (s *Server) clearReplayQueueLocked(id string) {
-	if id == "" {
-		return
-	}
-	for _, key := range s.replayQueueKeysLocked(id) {
-		delete(s.replayGaps, key)
-		delete(s.pendingBoundaries, key)
-	}
-}
-
-// replayQueueKeysLocked returns queued ids that name this session. On a
-// case-sensitive volume two ids that differ only by case are different
-// sessions, so a case alias is included only when it is the same transcript.
-// The caller holds writeMu.
-func (s *Server) replayQueueKeysFor(ids ...string) []string {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	seen := map[string]bool{}
-	var keys []string
-	for _, id := range ids {
-		for _, key := range s.replayQueueKeysLocked(id) {
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			keys = append(keys, key)
-		}
-	}
-	return keys
-}
-
-func (s *Server) moveReplayQueues(keys []string, to string) {
-	if canonical, err := session.CanonicalSessionID(to); err == nil && canonical != "" {
-		to = canonical
-	}
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	seen := map[string]bool{}
-	for _, key := range keys {
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		s.moveReplayQueueLocked(key, to)
-	}
-}
-
-func (s *Server) replayStoreID() string {
-	if s.app == nil || s.app.Store == nil {
-		return ""
-	}
-	return s.app.Store.ID
-}
-
-// finishReplayHandoff binds the destination before any later event. The
-// release hook already did this when the switch succeeded; this covers a
-// switch whose hook was not installed and refreshes the reported session.
-func (s *Server) finishReplayHandoff(before string) {
-	storeID := s.replayStoreID()
-	s.writeMu.Lock()
-	pending := s.replayHandoff || (storeID != "" && s.replayLogID != storeID)
-	s.writeMu.Unlock()
-	if pending || storeID != before {
-		s.rebindReplayLog()
-	}
-	// Resume of the same session resets runner totals without rebinding.
-	// The reported state still has to match.
-	s.refreshState()
-}
-
-func (s *Server) replayQueueKeysLocked(id string) []string {
-	if id == "" {
-		return nil
-	}
-	keys := []string{id}
-	seen := map[string]bool{id: true}
-	consider := func(key string) {
-		if key == "" || seen[key] {
-			return
-		}
-		if key != id && !sameReplaySession(key, id) {
-			return
-		}
-		seen[key] = true
-		keys = append(keys, key)
-	}
-	for key := range s.replayGaps {
-		consider(key)
-	}
-	for key := range s.pendingBoundaries {
-		consider(key)
-	}
-	return keys
-}
-
-func sameReplaySession(a, b string) bool {
-	return session.SameSessionFile(a, b)
-}
-
-func capCovers(after, capAt uint64) bool {
-	// capAt is the first sequence that was not stored. A cursor that has already
-	// consumed every earlier event (after+1 >= capAt) has reached that gap.
-	if capAt == 0 {
-		return false
-	}
-	return after >= capAt-1
-}
-
-func (s *Server) outputOpen() bool {
-	s.mu.Lock()
-	failed := s.outputFailed
-	s.mu.Unlock()
-	if failed {
-		return false
-	}
-	return s.output == nil || s.output.usable()
-}
-
-// replaySourcePrepareLocked returns the in-memory buffer for the live
-// connection. A durable read only records which session to load; the file is
-// parsed after writeMu is released. writeMu is already held.
-func (s *Server) replaySourcePrepareLocked(sessionID, connectionID, liveSession string) (history []replayEvent, evicted uint64, skipped []uint64, capAt uint64, durable bool, replayLog string, err error) {
-	if s.replayPaused {
-		return nil, 0, nil, 0, false, "", errors.New("replay is paused while the session is being renamed")
-	}
-	replayLog = s.replayHealth
-	if replayLog == "" {
-		replayLog = replayHealthFailed
-	}
-	sameConnection := connectionID == s.connectionID || (connectionID == "" && s.connectionID == "")
-	owner := s.replayLogID
-	if owner == "" {
-		owner = liveSession
-	}
-	sameSession := sessionID == "" || sessionID == owner || (owner != "" && sameReplaySession(sessionID, owner))
-	live := sameConnection && sameSession
-	if live {
-		history = append([]replayEvent(nil), s.eventHistory...)
-		// The durable file cap does not apply to events still in memory.
-		return history, s.evictedSeq, append([]uint64(nil), s.skippedSeqs...), 0, false, replayLog, nil
-	}
-	if !sameSession {
-		// Health comes from the file this page reads, not the live writer.
-		replayLog = ""
-	}
-	return nil, 0, nil, 0, true, replayLog, nil
-}
-
-func (s *Server) replayHealthLocked() string {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.replayHealth == "" {
-		return replayHealthFailed
-	}
-	return s.replayHealth
 }
 
 // pluginsList renders the registry's discovery outcome for
@@ -2708,13 +1385,8 @@ func (s *Server) doControl(req Request) {
 	switch req.Type {
 	case "prune_artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
-		replayDeleted, replayBytes, replayErr := pruneReplayLogs(time.Now())
-		if err == nil {
-			err = replayErr
-		}
 		s.respond(req, map[string]any{
-			"deleted_blobs": report.DeletedBlobs, "reclaimed_bytes": report.ReclaimedBytes + replayBytes,
-			"deleted_replay_logs": replayDeleted,
+			"deleted_blobs": report.DeletedBlobs, "reclaimed_bytes": report.ReclaimedBytes,
 		}, err)
 	case "clear":
 		if err := s.runner.ClearHistory(); err != nil {
@@ -2744,15 +1416,12 @@ func (s *Server) doControl(req Request) {
 		s.refreshState()
 		s.respond(req, map[string]any{"rolled_back": n, "dropped": dropped, "messages": len(s.app.History), "archive": archive}, nil)
 	case "new_session":
-		before := s.replayStoreID()
-		s.armReplayHandoff()
 		id, err := s.runner.NewSession()
-		s.disarmReplayHandoff()
-		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
+		s.refreshState()
 		s.respond(req, map[string]any{"session": id}, nil)
 	case "skill":
 		n, err := s.runner.LoadSkill(req.Name)
@@ -2800,30 +1469,7 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("rename_session needs {\"name\": old, \"new\": new}"))
 			return
 		}
-		sourceID := req.Name
-		if canonical, canonErr := session.CanonicalSessionID(req.Name); canonErr == nil && canonical != "" {
-			sourceID = canonical
-		}
-		queueKeys := s.replayQueueKeysFor(sourceID, req.Name)
-		current := s.app.Store != nil && s.app.Store.Owns(req.Name)
-		if current {
-			// The current file is renamed in place. There is no second session, so
-			// the replay handle pauses and follows the new id. A retained session is
-			// not the active log: its queue moves with the file and this handle stays.
-			s.pauseReplay()
-			s.replayRename = true
-		}
-		err := s.app.RenameSession(req.Name, req.New)
-		if err == nil {
-			// Active and inactive renames both keep every captured queue, including
-			// a third case spelling. The active rebind then drains the moved queue.
-			s.moveReplayQueues(queueKeys, req.New)
-		}
-		if current {
-			s.refreshState()
-			s.rebindReplayLog()
-		}
-		if err != nil {
+		if err := s.app.RenameSession(req.Name, req.New); err != nil {
 			s.respond(req, nil, err)
 			return
 		}
@@ -2834,42 +1480,31 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("resume_session needs {\"session\": id}"))
 			return
 		}
-		before := s.replayStoreID()
-		s.armReplayHandoff()
 		n, err := s.runner.ResumeSession(req.Session)
-		s.disarmReplayHandoff()
-		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
+		s.refreshState()
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n,
 			"resumed_message": s.app.ResumedMessage,
 		}, nil)
-		s.emitPendingAppNotices()
 	case "steal_session":
 		if req.Session == "" {
 			s.respond(req, nil, fmt.Errorf("steal_session needs {\"session\": id}"))
 			return
 		}
-		// The request itself is the confirmation: the lock is taken and the
-		// session reopened together. A resume that finds the session busy
-		// returns ErrSessionBusy and does not steal.
-		before := s.replayStoreID()
-		s.armReplayHandoff()
 		n, err := s.runner.StealSession(req.Session, req.Rebind)
-		s.disarmReplayHandoff()
-		s.finishReplayHandoff(before)
 		if err != nil {
 			s.respond(req, nil, err)
 			return
 		}
+		s.refreshState()
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n, "stolen": true,
 			"resumed_message": s.app.ResumedMessage,
 		}, nil)
-		s.emitPendingAppNotices()
 	case "delete_session":
 		if req.Session == "" {
 			s.respond(req, nil, fmt.Errorf("delete_session needs {\"session\": id}"))
@@ -2879,25 +1514,10 @@ func (s *Server) doControl(req Request) {
 			s.respond(req, nil, fmt.Errorf("cannot delete the current session %q (resume or start another session first)", s.app.Store.ID))
 			return
 		}
-		deletedID := req.Session
-		if canonical, canonErr := session.CanonicalSessionID(req.Session); canonErr == nil && canonical != "" {
-			deletedID = canonical
-		}
-		queueKeys := s.replayQueueKeysFor(deletedID, req.Session)
 		if err := session.DeleteSession(req.Session); err != nil {
 			s.respond(req, nil, err)
 			return
 		}
-		s.writeMu.Lock()
-		seen := map[string]bool{}
-		for _, key := range queueKeys {
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			s.clearReplayQueueLocked(key)
-		}
-		s.writeMu.Unlock()
 		s.respond(req, map[string]any{"deleted": true, "session": req.Session}, nil)
 	case "set_tool_mode":
 		if err := s.app.SetToolMode(agent.ToolMode(req.Mode)); err != nil {
@@ -2943,234 +1563,6 @@ func (s *Server) doControl(req Request) {
 		s.respond(req, map[string]any{"ok": true, "output": out}, nil)
 	default:
 		s.respond(req, nil, fmt.Errorf("unknown control request %q", req.Type))
-	}
-}
-
-func (s *Server) pauseReplay() {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.replayLog != nil {
-		_ = s.replayLog.close()
-		s.replayLog = nil
-	}
-	s.replayLogID = ""
-	s.replayPaused = true
-}
-
-// armReplayHandoff commits the outgoing boundary only if the session switch
-// succeeds. A rejected resume or steal never calls the hook, so the active
-// log stays open and records no false switch.
-func (s *Server) armReplayHandoff() {
-	if s.app == nil {
-		return
-	}
-	s.app.SetBeforeSessionRelease(func(oldID, newID string) {
-		s.sealReplayBoundary(newID)
-		s.rebindReplayLog()
-	})
-}
-
-func (s *Server) disarmReplayHandoff() {
-	if s.app == nil {
-		return
-	}
-	s.app.SetBeforeSessionRelease(nil)
-}
-
-// sealReplayBoundary writes the outgoing switch marker before the session
-// writer is released. to is the destination; an empty id is filled in later.
-func (s *Server) sealReplayBoundary(to string) {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if s.replayLog == nil || s.replayLogID == "" || s.replayLogID == to {
-		return
-	}
-	from := s.replayLogID
-	s.sequence++
-	s.replayHandoff = true
-	boundary, err := json.Marshal(map[string]any{
-		"type": "replay_boundary", "sequence": s.sequence, "connection_id": s.connectionID,
-		"from_session": from, "to_session": to,
-	})
-	if err != nil {
-		return
-	}
-	s.queueBoundaryLocked(from, boundary)
-	s.sealedDestination = append([]byte(nil), boundary...)
-	s.flushGapLocked(from, nil, false)
-	s.drainBoundariesLocked(from, false)
-	_ = s.replayLog.close()
-	s.replayLog = nil
-	s.replayLogID = ""
-}
-
-func (s *Server) rebindReplayLog() {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.replayPaused = false
-	renamed := s.replayRename
-	s.replayRename = false
-	if s.app == nil || s.app.Store == nil {
-		s.replayHealth = replayHealthFailed
-		s.dropReplayHoldLocked()
-		return
-	}
-	id := s.app.Store.ID
-	if s.replayLog != nil && s.replayLogID == id {
-		s.flushReplayHoldLocked()
-		return
-	}
-	from := s.replayLogID
-	if from == "" {
-		from = s.boundReplayID
-	}
-	if renamed {
-		// The file moved. Queues captured before the rename already followed it;
-		// this also covers a key that was stored only under the live id.
-		oldID := s.replayLogID
-		if oldID == "" {
-			oldID = s.boundReplayID
-		}
-		s.moveReplayQueueLocked(oldID, id)
-		from = ""
-	}
-	if s.replayHandoff {
-		// sealReplayBoundary already wrote the source copy. The destination copy
-		// is kept aside, because that drain removed it from the source queue.
-		// A notice emitted before this rebind does not cancel the handoff.
-		if len(s.sealedDestination) > 0 {
-			var fields map[string]any
-			if json.Unmarshal(s.sealedDestination, &fields) == nil {
-				if fields["to_session"] == "" {
-					fields["to_session"] = id
-					if rewritten, mErr := json.Marshal(fields); mErr == nil {
-						s.sealedDestination = rewritten
-					}
-				}
-				s.queueBoundaryLocked(id, s.sealedDestination)
-			}
-			s.sealedDestination = nil
-		}
-		s.replayHandoff = false
-		from = ""
-	}
-	s.sequence++
-	seq := s.sequence
-	boundary, bErr := json.Marshal(map[string]any{
-		"type": "replay_boundary", "sequence": seq, "connection_id": s.connectionID,
-		"from_session": from, "to_session": id,
-	})
-	if bErr == nil && from != "" && from != id {
-		s.queueBoundaryLocked(from, boundary)
-		s.queueBoundaryLocked(id, boundary)
-	}
-	if s.replayLog != nil && from != "" && from != id {
-		s.replayLogID = from
-		// The session writer was released before this rebind. Another process may
-		// already have resumed the file, so this drain must not rotate it.
-		s.flushGapLocked(from, nil, true)
-		s.drainBoundariesLocked(from, true)
-		_ = s.replayLog.close()
-		s.replayLog = nil
-		s.replayLogID = ""
-	} else if from != "" && from != id && len(s.pendingBoundaries[from]) > 0 {
-		if old, err := openReplayLogExisting(from); err == nil {
-			s.replayLog = old
-			s.replayLogID = from
-			s.flushGapLocked(from, nil, true)
-			s.drainBoundariesLocked(from, true)
-			_ = old.close()
-			s.replayLog = nil
-			s.replayLogID = ""
-		}
-	} else if s.replayLog != nil {
-		_ = s.replayLog.close()
-		s.replayLog = nil
-		s.replayLogID = ""
-	}
-	log, err := openReplayLog(id)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
-		s.boundReplayID = id
-		s.replayHealth = replayHealthFailed
-		s.dropReplayHoldLocked()
-		return
-	}
-	s.replayLog = log
-	s.replayLogID = id
-	s.boundReplayID = id
-	s.drainBoundariesLocked(id, false)
-	s.noteOpenHealthLocked()
-	s.recoverQueuedLogsLocked()
-	s.flushReplayHoldLocked()
-}
-
-func (s *Server) queueBoundaryLocked(id string, boundary []byte) {
-	if id == "" || len(boundary) == 0 {
-		return
-	}
-	if s.pendingBoundaries == nil {
-		s.pendingBoundaries = map[string][][]byte{}
-	}
-	s.pendingBoundaries[id] = append(s.pendingBoundaries[id], append([]byte(nil), boundary...))
-}
-
-// drainBoundariesLocked writes every queued switch marker for id, in order,
-// before any later event. A failure leaves that marker and the ones after it
-// queued, and the open log stays failed.
-func (s *Server) drainBoundariesLocked(id string, preserve bool) bool {
-	if s.replayLog == nil || s.replayLogID != id || len(s.pendingBoundaries[id]) == 0 {
-		return len(s.pendingBoundaries[id]) == 0
-	}
-	write := func(boundary []byte) error {
-		if preserve {
-			return s.replayLog.appendPreserving(boundary, true)
-		}
-		return s.replayLog.appendRotated(boundary, true, s.connectionID)
-	}
-	pending := s.pendingBoundaries[id]
-	for i, boundary := range pending {
-		err := write(boundary)
-		if err != nil {
-			err = write(boundary)
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "harness rpc replay boundary failed: %v\n", err)
-			s.noteReplayWriteErrorLocked(err)
-			s.pendingBoundaries[id] = append([][]byte(nil), pending[i:]...)
-			s.replayHealth = replayHealthFailed
-			return false
-		}
-	}
-	delete(s.pendingBoundaries, id)
-	return true
-}
-
-func (s *Server) noteOpenHealthLocked() {
-	id := s.replayLogID
-	if s.replayLog == nil {
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	if s.replayGaps[id] != nil || len(s.pendingBoundaries[id]) > 0 {
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	s.replayHealth = s.replayLog.status()
-}
-
-func (s *Server) dropReplayHoldLocked() {
-	if len(s.replayHold) > 0 {
-		fmt.Fprintf(os.Stderr, "harness rpc dropped %d replay events while the log was unavailable\n", len(s.replayHold))
-	}
-	s.replayHold = nil
-}
-
-func (s *Server) flushReplayHoldLocked() {
-	lines := s.replayHold
-	s.replayHold = nil
-	for _, line := range lines {
-		s.writeReplayLocked(line, true)
 	}
 }
 
@@ -3434,9 +1826,6 @@ func (s *Server) shouldDropDeltaLocked(ev Event) bool {
 	if s.output == nil || !s.output.usable() || s.output.disconnectOnSaturation() {
 		return false
 	}
-	if len(s.heldOut) > 0 {
-		return true
-	}
 	return !s.output.canAdmit(deltaWireSize(ev), false)
 }
 
@@ -3485,761 +1874,68 @@ func (s *Server) writeJSON(v any) {
 	s.writeFrameLocked(v)
 }
 
-// writeFrameLocked commits an event to the durable log, then queues it for
-// stdout. A delta that does not fit is not committed: it becomes part of the
-// pending output_gap. Anything else is committed even when stdout is full or
-// already dead, and the encoded bytes wait in heldOut until they can be written
-// in order.
-func (s *Server) writeFrameLocked(v any) bool {
-	s.flushHeldLocked()
-	if isStreamingDelta(v) && s.shouldDropDeltaLocked(v.(Event)) {
-		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
-		return false
-	}
-	if s.gap != nil && (gapBefore(v) || s.responseFollowsGapLocked(v)) {
-		// The gap goes out on its own when the following frame is too large for
-		// both of them to share the reserve. A response goes first only when the
-		// reserve cannot hold both; otherwise the gap precedes it.
-		s.commitGapLocked()
-	}
-	return s.commitAndSendLocked(v)
-}
-
-// responseFollowsGapLocked reports whether this response should wait for the
-// pending gap. It waits when both fit, or when the response itself cannot go
-// out yet, so the gap stays ahead of it in the hold queue.
-func (s *Server) responseFollowsGapLocked(v any) bool {
-	resp, ok := v.(Response)
-	if !ok || s.gap == nil || s.output == nil || !s.output.usable() {
-		return false
-	}
-	if len(s.heldOut) > 0 || !s.output.canAdmit(s.responseSizeLocked(resp), true) {
-		return true
-	}
-	gap := gapEvent(*s.gap)
-	gap.Sequence = s.sequence + 1
-	gapLine, err1 := encodeLine(gap)
-	resp.Sequence = s.sequence + 2
-	replyLine, err2 := encodeLine(resp)
-	if err1 != nil || err2 != nil || len(gapLine) > maxOutputFrameBytes || len(replyLine) > maxOutputFrameBytes {
-		return false
-	}
-	return s.output.canAdmitTwo(len(gapLine), len(replyLine))
-}
-
-func (s *Server) responseSizeLocked(resp Response) int {
-	resp.Sequence = s.sequence + 1
-	line, err := encodeLine(resp)
-	if err != nil {
-		return maxOutputFrameBytes + 1
-	}
-	return len(line)
-}
-
 func isStreamingDelta(v any) bool {
 	ev, ok := v.(Event)
 	return ok && (ev.Type == "text_delta" || ev.Type == "thinking_delta")
 }
 
-// commitGapLocked records the pending gap and queues it ahead of the next
-// frame. The marker is in the durable log even if stdout cannot take it yet.
+func gapEvent(g outputGap) Event {
+	return Event{
+		Type:         "output_gap",
+		Session:      g.session,
+		ConnectionID: g.connection,
+		TurnID:       g.turn,
+		RequestID:    g.request,
+		StepID:       g.step,
+		Count:        g.dropped,
+	}
+}
+
 func (s *Server) commitGapLocked() {
 	if s.gap == nil {
 		return
 	}
 	g := *s.gap
-	frame, ok := s.commitLocked(gapEvent(g))
-	if !ok {
-		// Nothing was recorded. Leave the pending gap for the next attempt.
-		return
-	}
-	// The marker is in the durable log. Do not restore it if stdout then
-	// refuses the frame: the next lifecycle event would record it again.
 	s.gap = nil
-	s.sendCommittedLocked(frame)
+	s.sendFrameLocked(gapEvent(g), true)
 }
 
-func (s *Server) commitAndSendLocked(v any) bool {
-	frame, ok := s.commitLocked(v)
-	if !ok {
+func (s *Server) writeFrameLocked(v any) bool {
+	if isStreamingDelta(v) && s.shouldDropDeltaLocked(v.(Event)) {
+		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
 		return false
 	}
-	return s.sendCommittedLocked(frame)
+	if s.gap != nil && !isStreamingDelta(v) {
+		s.commitGapLocked()
+	}
+	return s.sendFrameLocked(v, !isStreamingDelta(v))
 }
 
-func (s *Server) sendCommittedLocked(frame wireFrame) bool {
-	if s.output == nil {
-		_, _ = s.out.Write(frame.data)
-		return true
-	}
-	if !s.output.usable() {
-		// The durable record is already committed. There is no live stdout left
-		// to catch up, so do not keep a retry timer alive.
-		return true
-	}
-	if len(s.heldOut) > 0 || !s.output.canAdmit(len(frame.data), frame.critical) {
-		if s.holdFrameLocked(frame) {
-			return true
-		}
-		return s.refuseUndeliveredLocked(frame)
-	}
-	if s.enqueueFrameLocked(frame) {
-		return true
-	}
-	if s.holdFrameLocked(frame) {
-		return true
-	}
-	return s.refuseUndeliveredLocked(frame)
-}
-
-// commitLocked assigns the sequence and, for an event, writes the durable
-// record. A streaming delta that does not fit is not assigned a sequence.
-func (s *Server) commitLocked(v any) (wireFrame, bool) {
+func (s *Server) sendFrameLocked(v any, critical bool) bool {
 	s.sequence++
 	seq := s.sequence
-	switch value := v.(type) {
+	switch x := v.(type) {
 	case Event:
-		value.Sequence = seq
-		v = value
+		x.Sequence = seq
+		v = x
 	case Response:
-		value.Sequence = seq
-		v = value
+		x.Sequence = seq
+		v = x
 	}
-	b, err := encodeLine(v)
+	line, err := encodeLine(v)
 	if err != nil {
-		s.sequence--
-		if s.output != nil {
-			s.output.fail(fmt.Errorf("encode rpc output: %w", err))
-		}
-		return wireFrame{}, false
-	}
-	_, isEvent := v.(Event)
-	critical := !isEvent || criticalEventType(eventTypeOf(v))
-	if isEvent && isStreamingDelta(v) && s.output != nil && !s.output.canAdmit(len(b), false) {
-		s.sequence--
-		if s.output.disconnectOnSaturation() {
-			s.output.fail(errOutputBackpressure)
-			return wireFrame{}, false
-		}
-		s.noteDeltaDropLocked(len(v.(Event).Text), v.(Event))
-		return wireFrame{}, false
-	}
-	if isEvent {
-		s.retainReplayEvent(b[:len(b)-1])
-	} else if len(b) > maxOutputFrameBytes {
-		// A response larger than one frame can never be written. Say so with a
-		// small error instead of parking it at the head of the hold queue.
-		resp, _ := v.(Response)
-		short, err := encodeLine(Response{ID: resp.ID, Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
-		if err != nil || len(short) > maxOutputFrameBytes {
-			short, err = encodeLine(Response{Type: "error", Sequence: seq, Error: "response exceeds the output frame limit"})
-		}
-		if err != nil || len(short) > maxOutputFrameBytes {
-			return wireFrame{}, false
-		}
-		b = short
-	}
-	return wireFrame{data: b, critical: critical, reply: !isEvent, gap: isEvent && eventTypeOf(v) == "output_gap"}, true
-}
-
-func (s *Server) enqueueFrameLocked(frame wireFrame) bool {
-	if frame.critical {
-		return s.output.enqueueCritical(frame.data)
-	}
-	return s.output.enqueueNormal(frame.data)
-}
-
-// holdFrameLocked queues a frame for a later stdout write. The hold shares
-// one 16 MiB budget. Ordinary events already stored for replay may be dropped
-// to stay inside it. A response, output_gap, or critical lifecycle frame is
-// never dropped; if it does not fit, the caller fails the connection.
-func (s *Server) holdFrameLocked(frame wireFrame) bool {
-	if len(frame.data) > maxOutputFrameBytes || len(frame.data) > maxHeldBytes {
+		fmt.Fprintf(os.Stderr, "harness rpc encode error: %v\n", err)
 		return false
 	}
-	if s.heldBytes+len(frame.data) > maxHeldBytes {
-		s.compactHeldLocked(len(frame.data))
-	}
-	if s.heldBytes+len(frame.data) > maxHeldBytes {
-		if frame.reply || frame.gap || frame.critical {
+	if s.output == nil {
+		if s.out == nil {
 			return false
 		}
-		return true
+		_, err := s.out.Write(line)
+		return err == nil
 	}
-	s.heldOut = append(s.heldOut, frame)
-	s.heldBytes += len(frame.data)
-	s.armHeldTimerLocked()
-	return true
-}
-
-// compactHeldLocked drops ordinary replayable events, oldest first, in one
-// pass. Replies, gaps, and critical lifecycle frames stay.
-func (s *Server) compactHeldLocked(need int) {
-	drop := s.heldBytes + need - maxHeldBytes
-	if drop <= 0 {
-		return
+	if critical {
+		return s.output.enqueueCritical(line)
 	}
-	kept := make([]wireFrame, 0, s.heldLen())
-	n := 0
-	for _, old := range s.heldOut[s.heldHead:] {
-		if drop > 0 && !old.reply && !old.gap && !old.critical {
-			drop -= len(old.data)
-			continue
-		}
-		kept = append(kept, old)
-		n += len(old.data)
-	}
-	s.heldOut = kept
-	s.heldHead = 0
-	s.heldBytes = n
-}
-
-func (s *Server) drainHeldLocked() error {
-	// Replies are not the only frames the client still needs. A gap and the
-	// lifecycle events behind it are in this queue too, so keep going until the
-	// queue is empty or the deadline passes.
-	deadline := time.Now().Add(outputDrainTimeout)
-	for s.heldLen() > 0 && time.Now().Before(deadline) {
-		before := s.heldLen()
-		s.flushHeldLocked()
-		if s.heldLen() == 0 {
-			break
-		}
-		if s.heldLen() == before && s.output != nil && !s.output.usable() {
-			break
-		}
-		s.writeMu.Unlock()
-		time.Sleep(5 * time.Millisecond)
-		s.writeMu.Lock()
-	}
-	if s.heldTimer != nil {
-		s.heldTimer.Stop()
-		s.heldTimer = nil
-	}
-	if s.protectedHeldLocked() {
-		return fmt.Errorf("rpc output drain timed out: %w", errOutputBackpressure)
-	}
-	return nil
-}
-
-// outputDrainTimeout is how long shutdown waits for a held response to reach
-// the writer. Tests shorten it. The production value matches the write timeout.
-var outputDrainTimeout = outputWriteTimeout
-
-func (s *Server) protectedHeldLocked() bool {
-	for _, frame := range s.heldOut {
-		if frame.reply || frame.gap || frame.critical {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) refuseUndeliveredLocked(frame wireFrame) bool {
-	if (frame.reply || frame.gap || frame.critical) && s.output != nil && s.output.usable() {
-		s.output.fail(fmt.Errorf("rpc output hold is full: %w", errOutputBackpressure))
-	}
-	return false
-}
-
-func (s *Server) armHeldTimerLocked() {
-	if s.outputDone || s.heldTimer != nil || (s.output != nil && !s.output.usable()) {
-		return
-	}
-	s.heldTimer = time.AfterFunc(10*time.Millisecond, s.flushHeldAsync)
-}
-
-func (s *Server) flushHeldAsync() {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.heldTimer = nil
-	if s.outputDone {
-		return
-	}
-	if s.output != nil && !s.output.usable() {
-		s.heldOut = nil
-		s.heldHead = 0
-		s.heldBytes = 0
-		return
-	}
-	s.flushHeldLocked()
-	if len(s.heldOut) > 0 {
-		s.armHeldTimerLocked()
-	}
-}
-
-func (s *Server) flushHeldLocked() {
-	if s.output != nil && !s.output.usable() {
-		s.heldOut = nil
-		s.heldHead = 0
-		s.heldBytes = 0
-		return
-	}
-	for s.heldLen() > 0 {
-		frame := s.heldOut[s.heldHead]
-		if len(frame.data) > maxOutputFrameBytes {
-			s.popHeldLocked()
-			continue
-		}
-		if s.output != nil && !s.output.canAdmit(len(frame.data), frame.critical) {
-			return
-		}
-		if s.output != nil && !s.enqueueFrameLocked(frame) {
-			return
-		}
-		if s.output == nil {
-			_, _ = s.out.Write(frame.data)
-		}
-		s.popHeldLocked()
-	}
-}
-
-func (s *Server) heldLen() int {
-	if s.heldHead >= len(s.heldOut) {
-		return 0
-	}
-	return len(s.heldOut) - s.heldHead
-}
-
-// popHeldLocked drops the oldest held frame in constant time and releases its
-// buffer. The dead prefix is reclaimed once it is half the slice.
-func (s *Server) popHeldLocked() {
-	if s.heldHead >= len(s.heldOut) {
-		return
-	}
-	s.heldBytes -= len(s.heldOut[s.heldHead].data)
-	if s.heldBytes < 0 {
-		s.heldBytes = 0
-	}
-	s.heldOut[s.heldHead] = wireFrame{}
-	s.heldHead++
-	if s.heldHead == len(s.heldOut) {
-		s.heldOut = nil
-		s.heldHead = 0
-		return
-	}
-	if s.heldHead > 64 && s.heldHead*2 >= len(s.heldOut) {
-		s.heldOut = append([]wireFrame(nil), s.heldOut[s.heldHead:]...)
-		s.heldHead = 0
-	}
-}
-
-type wireFrame struct {
-	data     []byte
-	critical bool
-	reply    bool // a response, which replay cannot reconstruct
-	gap      bool // output_gap; never evicted ahead of a later lifecycle frame
-}
-
-// gapBefore reports whether this frame is a boundary the client must not see
-// before learning that deltas were omitted. Streaming deltas themselves are
-// not a boundary: the marker follows the dropped run, ahead of the next
-// lifecycle or response frame. A response may still go out first when the
-// reserve cannot hold the gap and the response together; the gap then
-// precedes the next lifecycle event.
-func gapBefore(v any) bool {
-	if isStreamingDelta(v) {
-		return false
-	}
-	ev, ok := v.(Event)
-	return ok && ev.Type != "output_gap"
-}
-
-func gapEvent(g outputGap) Event {
-	return Event{
-		Type: "output_gap", Count: g.dropped, TurnID: g.turn, RequestID: g.request, StepID: g.step,
-		Session: g.session, ConnectionID: g.connection,
-		Text: "output skipped streaming deltas while the client was behind",
-	}
-}
-
-func eventTypeOf(v any) string {
-	ev, ok := v.(Event)
-	if !ok {
-		return ""
-	}
-	return ev.Type
-}
-
-var (
-	errReplayFrameLimit = errors.New("replay page cannot fit the output frame limit")
-	errReplayDeferred   = errors.New("replay deferred: output has no room for this page")
-)
-
-// writeReplayPage sends one replay response only when the encoded page fits
-// both the frame cap and the bytes still waiting on stdout. It does not
-// detach the connection when the page does not fit; the caller returns an
-// error the client can retry or skip.
-func (s *Server) writeReplayPage(req Request, page replayPage) error {
-	return s.writeSizedResponse(req, page)
-}
-
-func (s *Server) writeSizedResponse(req Request, data any) error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	// Held frames are already committed. Send the ones that fit before judging
-	// whether this page still has room, so the check and the enqueue see the
-	// same queue.
-	s.flushHeldLocked()
-	// First check whether the response fits maxOutputFrameBytes at s.sequence+1
-	// before letting temporary queue pressure defer it.
-	resp1 := Response{ID: req.ID, Type: "response", Sequence: s.sequence + 1, Data: data}
-	line1, err := encodeLine(resp1)
-	if err != nil || len(line1) > maxOutputFrameBytes {
-		return errReplayFrameLimit
-	}
-	if len(s.heldOut) > 0 || (s.output != nil && !s.output.canAdmit(len(line1), true)) {
-		return errReplayDeferred
-	}
-	resp := Response{ID: req.ID, Type: "response", Data: data}
-	resp.Sequence = s.nextResponseSeqLocked(resp)
-	line, err := encodeLine(resp)
-	if err != nil || len(line) > maxOutputFrameBytes {
-		return errReplayFrameLimit
-	}
-	if s.output != nil && !s.output.canAdmit(len(line), true) {
-		return errReplayDeferred
-	}
-	if !s.writeFrameLocked(Response{ID: req.ID, Type: "response", Data: data}) {
-		return errReplayDeferred
-	}
-	return nil
-}
-
-// retainReplayEvent records an encoded event while writeMu is held.
-// An oversized event is skipped by itself. Earlier history stays replayable,
-// and the sequence is reported as a gap rather than clearing the buffer.
-// Non-critical deltas never displace a retained lifecycle event.
-func (s *Server) retainReplayEvent(data []byte) {
-	copied := append([]byte(nil), data...)
-	critical := criticalReplayType(copied)
-	if len(copied) > maxReplayEventSize {
-		s.noteEvicted(s.sequence)
-		s.skippedSeqs = append(s.skippedSeqs, s.sequence)
-		s.appendReplayLocked(s.omissionMarker(len(copied)), true)
-		return
-	}
-	incoming := replayEvent{sequence: s.sequence, data: copied, critical: critical}
-	var evicted uint64
-	s.eventHistory, s.replayBytes, evicted = admitReplayEvent(s.eventHistory, s.replayBytes, incoming)
-	s.noteEvicted(evicted)
-	s.appendReplayLocked(copied, critical)
-}
-
-func (s *Server) noteEvicted(seq uint64) {
-	if seq > s.evictedSeq {
-		s.evictedSeq = seq
-	}
-}
-
-func replayLineSequence(data []byte, fallback uint64) uint64 {
-	var head struct {
-		Sequence uint64 `json:"sequence"`
-	}
-	if json.Unmarshal(data, &head) == nil && head.Sequence > 0 {
-		return head.Sequence
-	}
-	return fallback
-}
-
-func (s *Server) omissionMarker(size int) []byte {
-	marker, err := json.Marshal(map[string]any{
-		"sequence": s.sequence, "connection_id": s.connectionID,
-		"type": "replay_omitted", "bytes": size,
-	})
-	if err != nil {
-		return nil
-	}
-	return marker
-}
-
-func (s *Server) appendReplayLocked(data []byte, sync bool) {
-	if len(data) == 0 {
-		return
-	}
-	if s.replayPaused {
-		s.replayHold = append(s.replayHold, append([]byte(nil), data...))
-		return
-	}
-	s.writeReplayLocked(data, sync)
-}
-
-func (s *Server) gapForLocked(id string) *replayGap {
-	if id == "" {
-		return nil
-	}
-	if s.replayGaps == nil {
-		s.replayGaps = map[string]*replayGap{}
-	}
-	g := s.replayGaps[id]
-	if g == nil {
-		g = &replayGap{}
-		s.replayGaps[id] = g
-	}
-	return g
-}
-
-func (s *Server) noteOmittedForLocked(id string, data []byte) {
-	g := s.gapForLocked(id)
-	if g == nil {
-		return
-	}
-	if len(g.payload) == 0 {
-		g.payload = append([]byte(nil), data...)
-	}
-	seq := replayLineSequence(data, 0)
-	conn := s.connectionID
-	var head struct {
-		ConnectionID string `json:"connection_id"`
-	}
-	if json.Unmarshal(data, &head) == nil && head.ConnectionID != "" {
-		conn = head.ConnectionID
-	}
-	if seq == 0 {
-		return
-	}
-	for _, have := range g.items {
-		if have.seq == seq && have.conn == conn {
-			return
-		}
-	}
-	g.items = append(g.items, replayOmission{seq: seq, conn: conn})
-}
-
-func (s *Server) flushGapLocked(id string, next []byte, preserve bool) bool {
-	if s.replayGaps == nil || s.replayLog == nil || id == "" || s.replayLogID != id {
-		return true
-	}
-	g := s.replayGaps[id]
-	if g == nil || len(g.payload) == 0 || bytes.Equal(g.payload, next) {
-		return true
-	}
-	conn := s.connectionID
-	var head struct {
-		ConnectionID string `json:"connection_id"`
-	}
-	if json.Unmarshal(g.payload, &head) == nil && head.ConnectionID != "" {
-		conn = head.ConnectionID
-	}
-	seqs := g.items
-	if len(seqs) == 0 {
-		if seq := replayLineSequence(g.payload, 0); seq > 0 {
-			seqs = []replayOmission{{seq: seq, conn: conn}}
-		}
-	}
-	for _, item := range seqs {
-		who := item.conn
-		if who == "" {
-			who = conn
-		}
-		marker, mErr := json.Marshal(map[string]any{
-			"type": "replay_omitted", "sequence": item.seq, "connection_id": who,
-		})
-		if mErr != nil {
-			return false
-		}
-		var err error
-		if preserve {
-			err = s.replayLog.appendPreserving(marker, true)
-		} else {
-			err = s.replayLog.appendRotated(marker, true, conn)
-		}
-		if err != nil {
-			return false
-		}
-	}
-	delete(s.replayGaps, id)
-	return true
-}
-
-func (s *Server) writeReplayLocked(data []byte, sync bool) {
-	if len(data) == 0 {
-		return
-	}
-	if s.replayLog == nil || s.replayLogID == "" {
-		if s.replayHealth == replayHealthFailed {
-			s.retryReplayLogLocked()
-		}
-		if s.replayLog == nil || s.replayLogID == "" {
-			id := s.boundReplayID
-			if id == "" {
-				id = s.replayLogID
-			}
-			s.noteOmittedForLocked(id, data)
-			s.replayHealth = replayHealthFailed
-			return
-		}
-	}
-	if !s.drainBoundariesLocked(s.replayLogID, false) {
-		s.noteOmittedForLocked(s.replayLogID, data)
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	if !s.flushGapLocked(s.replayLogID, data, false) {
-		s.noteOmittedForLocked(s.replayLogID, data)
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	g := s.replayGaps[s.replayLogID]
-	if g != nil && len(g.payload) > 0 && !bytes.Equal(g.payload, data) {
-		s.noteOmittedForLocked(s.replayLogID, data)
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	if err := s.replayLog.appendRotated(data, sync, s.connectionID); err != nil {
-		if errors.Is(err, errReplayLogFull) {
-			// The event itself did not fit. Record the gap for this connection and
-			// keep the log writable for a later, smaller event.
-			marker, mErr := json.Marshal(map[string]any{
-				"type": "replay_capped", "sequence": replayLineSequence(data, s.sequence), "connection_id": s.connectionID,
-			})
-			if mErr == nil {
-				_ = s.replayLog.append(marker, true)
-			}
-			s.replayHealth = replayHealthCapped
-			fmt.Fprintf(os.Stderr, "harness rpc replay log reached its %d byte cap; the latest connection stays readable\n", replayLogByteCap)
-			return
-		}
-		s.noteReplayWriteErrorLocked(err)
-		_ = s.replayLog.close()
-		left := s.replayLog.failWrites
-		s.replayLog = nil
-		s.replayLogID = ""
-		if !s.retryReplayLogLocked() {
-			s.noteOmittedForLocked(s.boundReplayID, data)
-			s.replayHealth = replayHealthFailed
-			return
-		}
-		s.replayLog.failWrites += left
-		if err := s.replayLog.appendRotated(data, sync, s.connectionID); err != nil {
-			if errors.Is(err, errReplayLogFull) {
-				s.replayHealth = replayHealthCapped
-				return
-			}
-			s.noteReplayWriteErrorLocked(err)
-			s.noteOmittedForLocked(s.replayLogID, data)
-			_ = s.replayLog.close()
-			s.replayLog = nil
-			s.replayLogID = ""
-			s.replayHealth = replayHealthFailed
-			return
-		}
-		if g := s.replayGaps[s.replayLogID]; g != nil && bytes.Equal(g.payload, data) {
-			delete(s.replayGaps, s.replayLogID)
-		}
-		s.replayHealth = replayHealthFailed
-		return
-	}
-	if g := s.replayGaps[s.replayLogID]; g != nil && bytes.Equal(g.payload, data) {
-		delete(s.replayGaps, s.replayLogID)
-	}
-	s.noteOpenHealthLocked()
-	s.recoverQueuedLogsLocked()
-}
-
-func (s *Server) noteReplayWriteErrorLocked(err error) {
-	if err == nil {
-		return
-	}
-	if errors.Is(err, errReplayLogFull) {
-		s.replayHealth = replayHealthCapped
-		fmt.Fprintf(os.Stderr, "harness rpc replay log reached its %d byte cap; the latest connection stays readable\n", replayLogByteCap)
-		return
-	}
-	s.replayHealth = replayHealthFailed
-	fmt.Fprintf(os.Stderr, "harness rpc replay log write failed: %v\n", err)
-}
-
-// retryReplayLogLocked reopens the current session's log after a write
-// failure. writeMu is already held. It returns false when the log stays closed.
-func (s *Server) retryReplayLogLocked() bool {
-	if s.app == nil || s.app.Store == nil || s.replayPaused {
-		return false
-	}
-	id := s.app.Store.ID
-	log, err := openReplayLog(id)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "harness rpc replay log unavailable: %v\n", err)
-		s.replayHealth = replayHealthFailed
-		return false
-	}
-	s.replayLog = log
-	s.replayLogID = id
-	s.boundReplayID = id
-	if !s.drainBoundariesLocked(id, false) {
-		s.replayHealth = replayHealthFailed
-		return false
-	}
-	s.noteOpenHealthLocked()
-	return true
-}
-
-func criticalReplayType(data []byte) bool {
-	var head struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(data, &head); err != nil {
-		return false
-	}
-	return criticalEventType(head.Type)
-}
-
-// criticalEventType is the lifecycle set that keeps a reserved output lane
-// and is never displaced by a delta. output_gap is included so the marker for
-// dropped deltas is not itself dropped.
-func criticalEventType(typ string) bool {
-	switch typ {
-	case "turn_started", "tool_start", "subtask_started", "subtask_done", "tool_end", "approval_request", "continuation_request", "question_request", "agent_settled", "output_gap", "step_discard":
-		return true
-	default:
-		return false
-	}
-}
-
-// admitReplayEvent applies the replay window to one retained event.
-// Critical lifecycle events displace the oldest non-critical event. A
-// non-critical event is dropped itself before it displaces a lifecycle event.
-// The returned sequence is the highest event removed, never a regression.
-func admitReplayEvent(events []replayEvent, bytes int, ev replayEvent) ([]replayEvent, int, uint64) {
-	var evicted uint64
-	note := func(seq uint64) {
-		if seq > evicted {
-			evicted = seq
-		}
-	}
-	dropAt := func(i int) {
-		note(events[i].sequence)
-		bytes -= len(events[i].data)
-		events[i] = replayEvent{}
-		events = append(events[:i], events[i+1:]...)
-	}
-	// Prefer dropping non-critical history when either cap would be exceeded.
-	needsRoom := func() bool {
-		return len(events) >= maxReplayEvents || (len(events) > 0 && bytes+len(ev.data) > maxReplayBytes)
-	}
-	for needsRoom() {
-		dropped := false
-		for i, item := range events {
-			if item.critical {
-				continue
-			}
-			dropAt(i)
-			dropped = true
-			break
-		}
-		if dropped {
-			continue
-		}
-		if ev.critical && len(events) > 0 {
-			dropAt(0)
-			continue
-		}
-		return events, bytes, ev.sequence
-	}
-	if len(ev.data) > maxReplayBytes {
-		return events, bytes, ev.sequence
-	}
-	events = append(events, ev)
-	bytes += len(ev.data)
-	return events, bytes, evicted
+	return s.output.enqueueNormal(line)
 }

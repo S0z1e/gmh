@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	"minimalharness/internal/llm"
+	"minimalharness/internal/tools"
 )
 
 const notExecutedKind = "not_executed"
@@ -56,6 +59,17 @@ func (c *Config) requestContext(ctx context.Context, operation string, attempt i
 			}
 		}
 		if c.TraceRequests {
+			if c.Session != nil && c.worker == nil {
+				if raw, err := json.Marshal(tr); err == nil {
+					_ = c.Session.Audit(tools.AuditEntry{
+						TS:       time.Now(),
+						Kind:     "llm_request",
+						Tool:     operation,
+						Args:     string(raw),
+						ExitCode: -1,
+					})
+				}
+			}
 			c.emit(Event{
 				Kind:      EventLLMRequest,
 				Operation: operation,

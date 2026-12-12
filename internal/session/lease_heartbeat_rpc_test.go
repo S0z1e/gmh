@@ -175,32 +175,27 @@ func TestRPCDrainsHeartbeatBacklogAcrossWriterHandoffs(t *testing.T) {
 		}
 
 		// EOF arrives immediately, while stdout remains writable. Every
-		// accepted warning must go through both live output and replay.
+		// accepted warning must go through live output.
 		var out bytes.Buffer
 		if err := rpc.Run(a, &app.Runner{App: a}, strings.NewReader(""), &out); err != nil {
 			t.Fatal(err)
 		}
-		replay, err := os.ReadFile(filepath.Join(session.Dir(), "rpc-replay", current.ID+".jsonl"))
-		if err != nil {
-			t.Fatal(err)
+		_ = current
+		counts := make(map[string]int)
+		dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
+		for {
+			var ev rpc.Event
+			if err := dec.Decode(&ev); err == io.EOF {
+				break
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if ev.Type == "notice" && strings.Contains(ev.Text, "heartbeat failed") {
+				counts[ev.Session]++
+			}
 		}
-		for name, data := range map[string][]byte{"stdout": out.Bytes(), "replay": replay} {
-			counts := make(map[string]int)
-			dec := json.NewDecoder(bytes.NewReader(data))
-			for {
-				var ev rpc.Event
-				if err := dec.Decode(&ev); err == io.EOF {
-					break
-				} else if err != nil {
-					t.Fatal(err)
-				}
-				if ev.Type == "notice" && strings.Contains(ev.Text, "heartbeat failed") {
-					counts[ev.Session]++
-				}
-			}
-			if len(counts) != 2 || counts["editor"] != outages || counts["renamed"] != outages {
-				t.Fatalf("%s warning counts = %v, want %d per writer", name, counts, outages)
-			}
+		if len(counts) != 2 || counts["editor"] != outages || counts["renamed"] != outages {
+			t.Fatalf("stdout warning counts = %v, want %d per writer", counts, outages)
 		}
 	})
 }
