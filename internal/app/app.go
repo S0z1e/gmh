@@ -21,6 +21,7 @@ import (
 	"minimalharness/internal/config"
 	"minimalharness/internal/guidance"
 	"minimalharness/internal/llm"
+	"minimalharness/internal/mcp"
 	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
@@ -234,6 +235,8 @@ type App struct {
 	// Kept so later commands can list plugins; the executor holds
 	// the same registry for dispatch.
 	Plugins *plugins.Registry
+	// MCP manages connected Model Context Protocol servers (nil = none configured).
+	MCP *mcp.Manager
 	// toolMode is the loop's active tool set (agent.ToolModeDefault
 	// or ToolModePlan — NOT Cfg.Mode, the approval mode). Set only
 	// between turns, via SetToolMode; the registry's ModeSetter
@@ -561,12 +564,24 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		maxTokens = config.DefaultMaxTokens
 	}
 
+	// MCP servers: connect configured servers and expose their tools.
+	var mcpTools []llm.ToolDef
+	if len(cfg.MCPServers) > 0 {
+		mgr := mcp.Connect(ctx, cfg.MCPServers, absRoot)
+		for _, err := range mgr.Errors() {
+			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+		}
+		a.MCP = mgr
+		executor.MCP = mgr
+		mcpTools = mgr.ToolDefs()
+	}
+
 	a.Model = mdl
 	a.Config = cfg
 	a.Provider = provName
 	// The tool mode starts at default, with the full tool list.
 	a.toolMode = agent.ToolModeDefault
-	a.allTools = append(agent.ToolDefs(), pluginTools...)
+	a.allTools = append(append(agent.ToolDefs(), pluginTools...), mcpTools...)
 	if !trusted {
 		a.allTools = slices.DeleteFunc(a.allTools, func(d llm.ToolDef) bool {
 			return d.Function.Name == tools.GuidanceTool || d.Function.Name == tools.GitStatusTool
