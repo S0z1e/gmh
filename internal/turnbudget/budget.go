@@ -355,6 +355,9 @@ func (b *Tracker) SeedSessionLowerBound(tokens int64, costUSD *big.Rat, tokensCo
 }
 
 func (b *Tracker) seedSessionUsage(tokens int64, costUSD *big.Rat, tokensComplete, costComplete, allowStrictLowerBound bool) error {
+	if costUSD == nil {
+		costUSD = new(big.Rat)
+	}
 	amount, _ := costUSD.Float64()
 	if tokens < 0 || costUSD.Sign() < 0 || !finiteNonnegative(amount) {
 		b.state.SessionTokensComplete = false
@@ -443,7 +446,7 @@ func (b *Tracker) CheckRequest(now time.Time) error {
 	if l.CostUSD > 0 && s.CostCapEnforced && b.cost.Cmp(&b.costLimit) >= 0 {
 		return &Exceeded{Resource: "cost_usd", Limit: l.CostUSD, Used: s.RecordedCostUSD}
 	}
-	if l.SessionCostUSD > 0 && s.SessionCostCapEnforced && b.sessionCost.Cmp(&b.sessionCostLimit) >= 0 {
+	if l.SessionCostUSD > 0 && b.sessionCost.Cmp(&b.sessionCostLimit) >= 0 {
 		return &Exceeded{Resource: "session_cost_usd", Limit: l.SessionCostUSD, Used: s.SessionRecordedCostUSD}
 	}
 	return nil
@@ -485,7 +488,8 @@ func (b *Tracker) CheckJobLaunch(running int64) error {
 func (b *Tracker) RecordUsage(u Usage) error {
 	missingTokens := false
 	missingCost := false
-	malformed := false
+	malformedTokens := false
+	malformedCost := false
 	if u.Tokens == nil {
 		if !u.CostNotMetered {
 			b.state.TokensComplete = false
@@ -495,7 +499,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 	} else if *u.Tokens < 0 || *u.Tokens > math.MaxInt64-b.state.ReportedTokens || *u.Tokens > math.MaxInt64-b.state.SessionReportedTokens {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
-		malformed = true
+		malformedTokens = true
 		b.noteMeteringGap(true, false)
 		if *u.Tokens >= 0 && *u.Tokens <= math.MaxInt64-b.state.ReportedTokens {
 			b.state.ReportedTokens += *u.Tokens
@@ -504,7 +508,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		b.state.ReportedTokens += *u.Tokens
 		b.state.SessionReportedTokens += *u.Tokens
 	}
-	if u.TokensPartial && !malformed {
+	if u.TokensPartial && !malformedTokens {
 		b.state.TokensComplete = false
 		b.state.SessionTokensComplete = false
 		missingTokens = true
@@ -528,7 +532,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 		} else {
 			b.state.CostComplete = false
 			b.state.SessionCostComplete = false
-			malformed = true
+			malformedCost = true
 			b.noteMeteringGap(false, true)
 		}
 	} else if cost == nil {
@@ -552,7 +556,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 				if !finiteNonnegative(sessionAmount) {
 					b.state.SessionCostComplete = false
 				}
-				malformed = true
+				malformedCost = true
 				b.noteMeteringGap(false, true)
 			}
 		} else {
@@ -564,14 +568,16 @@ func (b *Tracker) RecordUsage(u Usage) error {
 			b.state.SessionRecordedCostUSD = sessionAmount
 		}
 	}
+	malformed := malformedTokens || malformedCost
+	hasCompleteTokens := u.Tokens != nil && !u.TokensPartial && !malformedTokens
 	if missingTokens || missingCost || malformed {
 		b.state.UnmeteredAttempts++
 		if !u.FailedAttempt {
 			b.consecutiveUnmetered++
 		}
 		b.state.ConsecutiveUnmetered = b.consecutiveUnmetered
-		b.noteMeteringGap(missingTokens || (malformed && (u.Tokens == nil || *u.Tokens < 0)), missingCost || (malformed && u.Tokens != nil && *u.Tokens >= 0))
-	} else if !u.FailedAttempt && (!u.CostNotMetered || !missingTokens && !malformed) {
+		b.noteMeteringGap(missingTokens || malformedTokens, missingCost || malformedCost)
+	} else if !u.FailedAttempt && (!u.CostNotMetered || hasCompleteTokens) {
 		// A failed or rejected attempt is not a complete report, so it must
 		// not wipe the run of missing usage that came before it. A report the
 		// caller declined to price ends the run only when its tokens were
@@ -585,7 +591,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 			resource := "tokens"
 			reason := "provider usage is incomplete"
 			if malformed {
-				resource = malformedResource(u, missingCost, invalidCost, cost, s)
+				resource = malformedResource(malformedTokens, malformedCost)
 				reason = "provider usage is malformed"
 			} else if missingTokens && u.Tokens == nil && !u.TokensPartial && l.Tokens == 0 && l.SessionTokens > 0 {
 				resource = "session_tokens"
@@ -612,7 +618,7 @@ func (b *Tracker) RecordUsage(u Usage) error {
 	} else if b.consecutiveUnmetered > MaxConsecutiveUnmetered {
 		resource := "tokens"
 		if malformed {
-			resource = malformedResource(u, missingCost, invalidCost, cost, b.state)
+			resource = malformedResource(malformedTokens, malformedCost)
 		} else if !missingTokens {
 			resource = "cost_usd"
 		}
@@ -634,19 +640,16 @@ func (b *Tracker) RecordUsage(u Usage) error {
 	if l.CostUSD > 0 && s.CostCapEnforced && b.cost.Cmp(&b.costLimit) > 0 {
 		return &Exceeded{Resource: "cost_usd", Limit: l.CostUSD, Used: s.RecordedCostUSD}
 	}
-	if l.SessionCostUSD > 0 && s.SessionCostCapEnforced && b.sessionCost.Cmp(&b.sessionCostLimit) > 0 {
+	if l.SessionCostUSD > 0 && b.sessionCost.Cmp(&b.sessionCostLimit) > 0 {
 		return &Exceeded{Resource: "session_cost_usd", Limit: l.SessionCostUSD, Used: s.SessionRecordedCostUSD}
 	}
 	return nil
 }
 
-// malformedResource names the counter a bad report broke. Cost wins when
-// the token count itself was usable and only the price was not.
-func malformedResource(u Usage, missingCost, invalidCost bool, cost *big.Rat, s State) string {
-	if u.Tokens != nil && *u.Tokens >= 0 && (missingCost || invalidCost || (cost != nil && (!s.CostComplete || !s.SessionCostComplete))) {
-		return "cost_usd"
-	}
-	if u.Tokens == nil && (invalidCost || missingCost) {
+// malformedResource names the counter a bad report broke. Cost wins only when
+// cost itself was malformed and tokens were usable.
+func malformedResource(malformedTokens, malformedCost bool) string {
+	if malformedCost && !malformedTokens {
 		return "cost_usd"
 	}
 	return "tokens"

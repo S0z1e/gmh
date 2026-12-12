@@ -136,6 +136,65 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 	} else if !os.IsNotExist(err) {
 		return report, err
 	}
+	base, err := os.OpenRoot(filepath.Dir(Dir()))
+	if err != nil {
+		return report, err
+	}
+	defer base.Close()
+	for _, name := range []string{"blobs", filepath.Join("blobs", "sha256")} {
+		st, err := base.Lstat(name)
+		if os.IsNotExist(err) {
+			return report, nil
+		}
+		if err != nil {
+			return report, err
+		}
+		if !st.IsDir() {
+			return report, fmt.Errorf("image blob directory must not be an alias")
+		}
+	}
+	root, err := base.OpenRoot(filepath.Join("blobs", "sha256"))
+	if err != nil {
+		return report, err
+	}
+	defer root.Close()
+	dir, err := root.Open(".")
+	if err != nil {
+		return report, err
+	}
+	defer dir.Close()
+	// Enumerate expired candidate blobs BEFORE scanning transcripts: when there
+	// are no expired candidates, no transcript scan is needed.
+	candidates := map[string]os.FileInfo{}
+	count := 0
+	for {
+		batch, err := dir.ReadDir(256)
+		count += len(batch)
+		if count > maxArtifactScan {
+			return report, fmt.Errorf("too many image blobs")
+		}
+		for _, entry := range batch {
+			if !validImageDigest(entry.Name()) {
+				continue
+			}
+			st, err := entry.Info()
+			if err != nil {
+				return report, err
+			}
+			if st.Mode().IsRegular() && !st.ModTime().After(now.Add(-artifactRetention)) {
+				candidates[entry.Name()] = st
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return report, err
+		}
+	}
+	if len(candidates) == 0 {
+		return report, nil
+	}
 	paths, err := retentionPaths()
 	if err != nil {
 		return report, err
@@ -184,21 +243,9 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 				visitErr = err
 				return
 			}
-			dec := json.NewDecoder(bytes.NewReader(line))
-			for {
-				tok, err := dec.Token()
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					visitErr = err
-					return
-				}
-				if digest, ok := tok.(string); ok && validImageDigest(digest) {
-					if visitErr = add(digest); visitErr != nil {
-						return
-					}
-				}
+			if err := scanJSONHexDigests(line, add); err != nil {
+				visitErr = err
+				return
 			}
 			visitErr = collectCheckpointImageRefs(line, msg, add)
 		})
@@ -214,62 +261,10 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 			return report, fmt.Errorf("artifact reference scan incomplete")
 		}
 	}
-	base, err := os.OpenRoot(filepath.Dir(Dir()))
-	if err != nil {
-		return report, err
-	}
-	defer base.Close()
-	for _, name := range []string{"blobs", filepath.Join("blobs", "sha256")} {
-		st, err := base.Lstat(name)
-		if os.IsNotExist(err) {
-			return report, nil
-		}
-		if err != nil {
-			return report, err
-		}
-		if !st.IsDir() {
-			return report, fmt.Errorf("image blob directory must not be an alias")
-		}
-	}
-	root, err := base.OpenRoot(filepath.Join("blobs", "sha256"))
-	if err != nil {
-		return report, err
-	}
-	defer root.Close()
-	dir, err := root.Open(".")
-	if err != nil {
-		return report, err
-	}
-	defer dir.Close()
-	// Collect and bound candidates before the first deletion.
-	candidates := map[string]os.FileInfo{}
-	count := 0
-	for {
-		batch, err := dir.ReadDir(256)
-		count += len(batch)
-		if count > maxArtifactScan {
-			return report, fmt.Errorf("too many image blobs")
-		}
-		for _, entry := range batch {
-			if !validImageDigest(entry.Name()) || refs[entry.Name()] {
-				continue
-			}
-			st, err := entry.Info()
-			if err != nil {
-				return report, err
-			}
-			if st.Mode().IsRegular() && !st.ModTime().After(now.Add(-artifactRetention)) {
-				candidates[entry.Name()] = st
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return report, err
-		}
-	}
 	for name, before := range candidates {
+		if refs[name] {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
@@ -296,4 +291,62 @@ func PruneArtifacts(ctx context.Context, now time.Time) (PruneReport, error) {
 	}
 
 	return report, nil
+}
+
+// scanJSONHexDigests extracts 64-char lowercase hex SHA-256 JSON string tokens
+// directly from raw JSON bytes without allocating boxed json.Token values,
+// falling back to json.Decoder if a string contains escape sequences.
+func scanJSONHexDigests(line []byte, add func(string) error) error {
+	for i := 0; i < len(line); {
+		q := bytes.IndexByte(line[i:], '"')
+		if q < 0 {
+			break
+		}
+		start := i + q + 1
+		end := start
+		escaped := false
+		for end < len(line) {
+			c := line[end]
+			if c == '\\' {
+				escaped = true
+				end += 2
+				continue
+			}
+			if c == '"' {
+				break
+			}
+			end++
+		}
+		if end >= len(line) {
+			return fmt.Errorf("unterminated JSON string")
+		}
+		if !escaped {
+			if end-start == 64 && validImageDigestBytes(line[start:end]) {
+				if err := add(string(line[start:end])); err != nil {
+					return err
+				}
+			}
+		} else {
+			var s string
+			if err := json.Unmarshal(line[start-1:end+1], &s); err == nil && validImageDigest(s) {
+				if err := add(s); err != nil {
+					return err
+				}
+			}
+		}
+		i = end + 1
+	}
+	return nil
+}
+
+func validImageDigestBytes(b []byte) bool {
+	if len(b) != 64 {
+		return false
+	}
+	for _, c := range b {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }

@@ -46,11 +46,8 @@ const (
 	maxReplayEventSize = maxOutputFrameBytes - 4096 // leave room for the response envelope
 	defaultDetachGrace = 5 * time.Second
 	// deltaCoalesceAt is the ordinary-queue fill at which streaming deltas
-	// start merging. deltaDropAt is the fill at which a merged delta that
-	// still cannot be queued is dropped, with an output_gap, instead of
-	// failing the connection.
+	// start merging.
 	deltaCoalesceAt = 0.5
-	deltaDropAt     = 0.85
 )
 
 var maxReplayEvents = 2048
@@ -821,9 +818,6 @@ func (s *Server) handleQuery(req Request) {
 		}
 		s.respond(req, data, nil)
 	case "usage":
-		s.mu.Lock()
-		st := s.state
-		s.mu.Unlock()
 		data := map[string]any{
 			"metering_available":         st.meteringAvailable,
 			"session_usage_complete":     st.sessionUsageComplete,
@@ -1118,9 +1112,12 @@ func (p *replayPager) trySingleItem(page *replayPage, ei, si int) bool {
 	cand := *page
 	cand.Events = []json.RawMessage{}
 	cand.SkippedSequences = nil
-	if ei < len(p.rest) && (si >= len(p.skippedAfter) || p.rest[ei].sequence <= p.skippedAfter[si]) {
+	tiedEvent := ei < len(p.rest) && p.rest[ei].sequence == seq
+	tiedSkip := si < len(p.skippedAfter) && p.skippedAfter[si] == seq
+	if tiedEvent {
 		cand.Events = []json.RawMessage{json.RawMessage(p.rest[ei].data)}
-	} else {
+	}
+	if tiedSkip {
 		cand.SkippedSequences = []uint64{seq}
 	}
 	if !hasMoreAfter {
@@ -1577,12 +1574,19 @@ func (s *Server) handleListConnections(req Request) {
 	} else if pendingFailed {
 		health = replayHealthFailed
 	}
-	page := listConnectionsPage{
+	type listConnectionsRawPage struct {
+		Session             string          `json:"session"`
+		ReplayLog           string          `json:"replay_log,omitempty"`
+		Connections         json.RawMessage `json:"connections"`
+		HasMore             bool            `json:"has_more"`
+		NextAfterConnection string          `json:"next_after_connection,omitempty"`
+	}
+	rawPage := listConnectionsRawPage{
 		Session:     sessionID,
 		ReplayLog:   health,
-		Connections: []replayConnectionSummary{},
+		Connections: json.RawMessage("[]"),
 	}
-	empty := page
+	empty := rawPage
 	empty.HasMore = true
 	envelope, envErr := encodeLine(Response{ID: req.ID, Type: "response", Sequence: math.MaxUint64, Data: empty})
 	if envErr != nil {
@@ -1594,48 +1598,71 @@ func (s *Server) handleListConnections(req Request) {
 	if interior < 0 {
 		interior = 0
 	}
-	used := 0
+	var connBuf []byte
+	connBuf = append(connBuf, '[')
+	var itemEnds []int
+	var included int
+	var connScratch []byte
+	var idScratch []byte
 	for i, conn := range out {
-		encodedConn, mErr := json.Marshal(conn)
-		if mErr != nil {
-			s.respond(req, nil, mErr)
-			return
-		}
-		extra := len(encodedConn)
-		if len(page.Connections) > 0 {
-			extra++
+		connScratch = appendReplayConnJSON(connScratch[:0], conn)
+		extra := len(connScratch)
+		if included > 0 {
+			extra++ // comma
 		}
 		nextFieldLen := 0
 		if i < len(out)-1 {
-			if nextJSON, nErr := json.Marshal(conn.ConnectionID); nErr == nil {
-				nextFieldLen = len(`,"next_after_connection":`) + len(nextJSON)
-			}
+			idScratch = appendJSONString(idScratch[:0], conn.ConnectionID)
+			nextFieldLen = len(`,"next_after_connection":`) + len(idScratch)
 		}
-		if used+extra+nextFieldLen > interior {
-			page.HasMore = true
+		if (len(connBuf)-1)+extra+nextFieldLen > interior {
+			rawPage.HasMore = true
 			break
 		}
-		page.Connections = append(page.Connections, conn)
-		page.HasMore = i < len(out)-1
-		if page.HasMore {
-			page.NextAfterConnection = conn.ConnectionID
-		} else {
-			page.NextAfterConnection = ""
+		if included > 0 {
+			connBuf = append(connBuf, ',')
 		}
-		used += extra
-	}
-	for len(page.Connections) > 0 && !s.responseDataFitsWire(req, page) {
-		page.Connections = page.Connections[:len(page.Connections)-1]
-		page.HasMore = true
-		if n := len(page.Connections); n > 0 {
-			page.NextAfterConnection = page.Connections[n-1].ConnectionID
+		connBuf = append(connBuf, connScratch...)
+		included++
+		itemEnds = append(itemEnds, len(connBuf))
+		rawPage.HasMore = i < len(out)-1
+		if rawPage.HasMore {
+			rawPage.NextAfterConnection = conn.ConnectionID
 		} else {
-			page.NextAfterConnection = ""
+			rawPage.NextAfterConnection = ""
 		}
 	}
-	if len(page.Connections) == 0 && len(out) > 0 {
-		cand := page
-		cand.Connections = []replayConnectionSummary{out[0]}
+	setRawCount := func(n int) {
+		if n == 0 {
+			rawPage.Connections = json.RawMessage("[]")
+			rawPage.HasMore = len(out) > 0
+			rawPage.NextAfterConnection = ""
+			return
+		}
+		end := itemEnds[n-1]
+		if end < len(connBuf) {
+			connBuf[end] = ']'
+			rawPage.Connections = json.RawMessage(connBuf[:end+1])
+		} else {
+			connBuf = append(connBuf, ']')
+			rawPage.Connections = json.RawMessage(connBuf)
+		}
+		rawPage.HasMore = n < len(out)
+		if rawPage.HasMore {
+			rawPage.NextAfterConnection = out[n-1].ConnectionID
+		} else {
+			rawPage.NextAfterConnection = ""
+		}
+	}
+	setRawCount(included)
+	// Fast path: interior was computed against Sequence: math.MaxUint64 and
+	// "has_more":false (+1 byte), so any included > 0 page already fits the wire
+	// frame limit without re-marshaling the entire multi-MB payload twice.
+	if included == 0 && len(out) > 0 {
+		one := append([]byte{'['}, appendReplayConnJSON(nil, out[0])...)
+		one = append(one, ']')
+		cand := rawPage
+		cand.Connections = json.RawMessage(one)
 		cand.HasMore = len(out) > 1
 		if cand.HasMore {
 			cand.NextAfterConnection = out[0].ConnectionID
@@ -1643,25 +1670,31 @@ func (s *Server) handleListConnections(req Request) {
 			cand.NextAfterConnection = ""
 		}
 		if s.responseDataFitsWire(req, cand) {
-			page = cand
+			rawPage = cand
+			included = 1
+			connBuf = one
+			itemEnds = []int{len(one) - 1}
 		}
 	}
+	if rawPage.HasMore && included == 0 {
+		s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
+		return
+	}
 	for {
-		if !s.responseDataFitsWire(req, page) || (page.HasMore && len(page.Connections) == 0) {
-			s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
-			return
-		}
-		err := s.writeSizedResponse(req, page)
+		err := s.writeSizedResponse(req, rawPage)
 		if err == nil {
 			return
 		}
-		if !errors.Is(err, errReplayFrameLimit) || len(page.Connections) <= 1 {
+		if !errors.Is(err, errReplayFrameLimit) || included <= 1 {
+			if errors.Is(err, errReplayFrameLimit) {
+				s.respond(req, nil, fmt.Errorf("list_connections page cannot fit the output frame limit"))
+				return
+			}
 			s.respond(req, nil, err)
 			return
 		}
-		page.Connections = page.Connections[:len(page.Connections)-1]
-		page.HasMore = true
-		page.NextAfterConnection = page.Connections[len(page.Connections)-1].ConnectionID
+		included--
+		setRawCount(included)
 	}
 }
 
@@ -2190,11 +2223,31 @@ func (s *Server) jobsList() []map[string]any {
 	return list
 }
 
+func (s *Server) waitInteractiveResult(ctx context.Context, kind, id string, ready func() bool, wait func(<-chan time.Time) (bool, error)) error {
+	var timeoutCh <-chan time.Time
+	if s.approvalTimeout > 0 {
+		timer := time.NewTimer(s.approvalTimeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+	if ok, err := wait(timeoutCh); ok {
+		return err
+	}
+	if s.isDetached() {
+		return agent.ErrApprovalDetached
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if ready() {
+		return errShutdown
+	}
+	return fmt.Errorf("%w: %s request %s after %s", agent.ErrApprovalTimedOut, kind, id, s.approvalTimeout)
+}
+
 // ask is Config.Ask for RPC mode: it emits the approval_request (with
 // the id the GUI must echo) and blocks until the GUI answers, the turn
-// is aborted, or the server shuts down. The loop emits EventApproval
-// before calling ask; onEvent deliberately ignores that event, or the
-// request would go out twice.
+// is aborted, or the server shuts down.
 func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	ctx := req.Context
 	if ctx == nil {
@@ -2222,35 +2275,31 @@ func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	s.approvalsMu.Unlock()
 	defer func() { s.approvalsMu.Lock(); delete(s.approvals, id); s.approvalsMu.Unlock() }()
 	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, SubtaskID: req.SubtaskID, StepID: req.StepID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
-	var timeoutCh <-chan time.Time
-	if s.approvalTimeout > 0 {
-		timer := time.NewTimer(s.approvalTimeout)
-		defer timer.Stop()
-		timeoutCh = timer.C
-	}
-	select {
-	case ans := <-ch:
-		return ans.approved, ans.err
-	case <-timeoutCh:
-		return false, fmt.Errorf("%w: approval request %s after %s", agent.ErrApprovalTimedOut, id, s.approvalTimeout)
-	case <-ctx.Done():
-		if s.isDetached() {
-			return false, agent.ErrApprovalDetached
+	var approved bool
+	err := s.waitInteractiveResult(ctx, "approval", id, func() bool {
+		select {
+		case <-s.done:
+			return true
+		default:
+			return false
 		}
-		return false, ctx.Err()
-	case <-s.done:
-		if s.isDetached() {
-			return false, agent.ErrApprovalDetached
+	}, func(timeoutCh <-chan time.Time) (bool, error) {
+		select {
+		case ans := <-ch:
+			approved = ans.approved
+			return true, ans.err
+		case <-timeoutCh:
+			return false, nil
+		case <-ctx.Done():
+			return false, nil
+		case <-s.done:
+			return false, nil
 		}
-		return false, errShutdown
-	}
+	})
+	return approved, err
 }
 
-// confirmContinuation is Config.ConfirmContinuation for RPC mode: it
-// emits a continuation_request (with the id the GUI must echo) and
-// blocks until the GUI answers, the turn is aborted, or the server
-// shuts down. It is a separate channel from approval_request on
-// purpose: the doom-loop question is not a permission.
+// confirmContinuation is Config.ConfirmContinuation for RPC mode.
 func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.ContinuationDecision, error) {
 	s.turnMu.Lock()
 	ctx := s.turnCtx
@@ -2261,16 +2310,17 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	deny := agent.ContinuationDecision{Outcome: agent.ContinuationDeny}
 	if s.isDetached() {
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, agent.ErrApprovalDetached
+		return deny, agent.ErrApprovalDetached
 	}
 	if err := ctx.Err(); err != nil {
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, err
+		return deny, err
 	}
 	s.continuationsMu.Lock()
 	if s.isDetached() {
 		s.continuationsMu.Unlock()
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, agent.ErrApprovalDetached
+		return deny, agent.ErrApprovalDetached
 	}
 	s.contSeq++
 	id := s.scopedRequestID("cont", s.contSeq)
@@ -2278,39 +2328,35 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 	errCh := make(chan error, 1)
 	s.continuations[id] = continuationWait{ch: ch, err: errCh}
 	s.continuationsMu.Unlock()
-	defer func() {
-		s.continuationsMu.Lock()
-		delete(s.continuations, id)
-		s.continuationsMu.Unlock()
-	}()
+	defer func() { s.continuationsMu.Lock(); delete(s.continuations, id); s.continuationsMu.Unlock() }()
 	s.writeEvent(Event{
 		Type: "continuation_request", ID: id, Tool: req.ToolName, SubtaskID: req.SubtaskID, StepID: req.StepID,
 		Prompt: req.InputPreview, RepeatCount: req.RepeatCount, Threshold: req.Threshold,
 	})
-	var timeoutCh <-chan time.Time
-	if s.approvalTimeout > 0 {
-		timer := time.NewTimer(s.approvalTimeout)
-		defer timer.Stop()
-		timeoutCh = timer.C
-	}
-	select {
-	case dec := <-ch:
-		return dec, nil
-	case err := <-errCh:
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, err
-	case <-timeoutCh:
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, fmt.Errorf("%w: continuation request %s after %s", agent.ErrApprovalTimedOut, id, s.approvalTimeout)
-	case <-ctx.Done():
-		if s.isDetached() {
-			return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, agent.ErrApprovalDetached
+	dec := deny
+	err := s.waitInteractiveResult(ctx, "continuation", id, func() bool {
+		select {
+		case <-s.done:
+			return true
+		default:
+			return false
 		}
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, ctx.Err()
-	case <-s.done:
-		if s.isDetached() {
-			return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, agent.ErrApprovalDetached
+	}, func(timeoutCh <-chan time.Time) (bool, error) {
+		select {
+		case d := <-ch:
+			dec = d
+			return true, nil
+		case e := <-errCh:
+			return true, e
+		case <-timeoutCh:
+			return false, nil
+		case <-ctx.Done():
+			return false, nil
+		case <-s.done:
+			return false, nil
 		}
-		return agent.ContinuationDecision{Outcome: agent.ContinuationDeny}, errShutdown
-	}
+	})
+	return dec, err
 }
 
 func (s *Server) handleContinuationResponse(req Request) {
@@ -2344,9 +2390,7 @@ func (s *Server) handleContinuationResponse(req Request) {
 	s.respond(req, map[string]any{"ok": true}, nil)
 }
 
-// askQuestion is Config.AskQuestion for RPC mode: it emits a
-// question_request and blocks until the GUI answers with
-// question_response, the turn is aborted, or the server shuts down.
+// askQuestion is Config.AskQuestion for RPC mode.
 func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, error) {
 	ctx := req.Context
 	if ctx == nil {
@@ -2370,28 +2414,28 @@ func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, 
 	s.questionsMu.Unlock()
 	defer func() { s.questionsMu.Lock(); delete(s.questions, id); s.questionsMu.Unlock() }()
 	s.writeEvent(Event{Type: "question_request", ID: id, Questions: req.Questions})
-	var timeoutCh <-chan time.Time
-	if s.approvalTimeout > 0 {
-		timer := time.NewTimer(s.approvalTimeout)
-		defer timer.Stop()
-		timeoutCh = timer.C
-	}
-	select {
-	case qa := <-ch:
-		return qa.ans, qa.err
-	case <-timeoutCh:
-		return agent.QuestionAnswers{}, fmt.Errorf("%w: question request %s after %s", agent.ErrApprovalTimedOut, id, s.approvalTimeout)
-	case <-ctx.Done():
-		if s.isDetached() {
-			return agent.QuestionAnswers{}, agent.ErrApprovalDetached
+	var ans agent.QuestionAnswers
+	err := s.waitInteractiveResult(ctx, "question", id, func() bool {
+		select {
+		case <-s.done:
+			return true
+		default:
+			return false
 		}
-		return agent.QuestionAnswers{}, ctx.Err()
-	case <-s.done:
-		if s.isDetached() {
-			return agent.QuestionAnswers{}, agent.ErrApprovalDetached
+	}, func(timeoutCh <-chan time.Time) (bool, error) {
+		select {
+		case qa := <-ch:
+			ans = qa.ans
+			return true, qa.err
+		case <-timeoutCh:
+			return false, nil
+		case <-ctx.Done():
+			return false, nil
+		case <-s.done:
+			return false, nil
 		}
-		return agent.QuestionAnswers{}, errShutdown
-	}
+	})
+	return ans, err
 }
 
 func (s *Server) handleQuestionResponse(req Request) {
@@ -3656,7 +3700,9 @@ func (s *Server) responseFollowsGapLocked(v any) bool {
 	if len(s.heldOut) > 0 || !s.output.canAdmit(s.responseSizeLocked(resp), true) {
 		return true
 	}
-	gapLine, err1 := encodeLine(gapEvent(*s.gap))
+	gap := gapEvent(*s.gap)
+	gap.Sequence = s.sequence + 1
+	gapLine, err1 := encodeLine(gap)
 	resp.Sequence = s.sequence + 2
 	replyLine, err2 := encodeLine(resp)
 	if err1 != nil || err2 != nil || len(gapLine) > maxOutputFrameBytes || len(replyLine) > maxOutputFrameBytes {

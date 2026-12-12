@@ -285,26 +285,31 @@ func (c *Config) Summarize(ctx context.Context, history []llm.Message, extras []
 
 // estimatePromptTokens is a conservative local guard, not provider usage.
 // Schema and framing overhead count too; image cost varies by provider.
-func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
+func estimatePromptStats(msgs []llm.Message, defs []llm.ToolDef) (int, int) {
 	schemas, _ := json.Marshal(defs)
-	bytes, images := len(schemas), 0
+	totalBytes, images := len(schemas), 0
 	for _, m := range msgs {
-		bytes += len(m.Content) + len(m.Role) + len(m.ToolCallID) + 24
+		totalBytes += len(m.Content) + len(m.Role) + len(m.ToolCallID) + 24
 		for _, file := range m.Files {
-			bytes += len(file.Content) + len(file.Path) + 64
+			totalBytes += len(file.Content) + len(file.Path) + 64
 		}
 		if len(m.AnthropicContent) > 0 {
 			// Text and tool input are already counted through shared fields.
 			for _, block := range m.AnthropicContent {
-				bytes += len(block.Thinking) + len(block.Signature) + len(block.Data) + 24
+				totalBytes += len(block.Thinking) + len(block.Signature) + len(block.Data) + 24
 			}
 		}
 		images += len(m.Images)
 		for _, tc := range m.ToolCalls {
-			bytes += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID) + 24
+			totalBytes += len(tc.Function.Arguments) + len(tc.Function.Name) + len(tc.ID) + 24
 		}
 	}
-	return (bytes+2)/3 + images*2048
+	return totalBytes, images
+}
+
+func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
+	totalBytes, images := estimatePromptStats(msgs, defs)
+	return (totalBytes+2)/3 + images*2048
 }
 
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
@@ -442,7 +447,17 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 	}
 	target := c.contextBudget() * 3 / 5
-	fits := receiptsChanged && c.contextTokens(c.promptView(out), defs) <= target
+	pv := c.promptView(out)
+	totalBytes, totalImages := estimatePromptStats(pv, defs)
+	tokensFor := func(nBytes int) int {
+		estimated := (nBytes+2)/3 + totalImages*2048
+		projected := c.LastPromptTokens
+		if c.lastPromptEstimate > 0 {
+			projected += estimated - c.lastPromptEstimate
+		}
+		return max(estimated, projected)
+	}
+	fits := receiptsChanged && tokensFor(totalBytes) <= target
 	callNames := make(map[string]string)
 	for i := 0; !fits && i < newestBatch; i++ {
 		for _, call := range view[i].ToolCalls {
@@ -457,7 +472,15 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 		view[i].Content = prunedToolResultPlaceholder
 		out[i].Content = prunedToolResultPlaceholder
-		fits = c.contextTokens(c.promptView(out), defs) <= target
+		if i < len(pv) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID {
+			totalBytes += len(prunedToolResultPlaceholder) - len(pv[i].Content)
+			pv[i].Content = prunedToolResultPlaceholder
+			if tokensFor(totalBytes) <= target {
+				fits = c.contextTokens(c.promptView(out), defs) <= target
+			}
+		} else {
+			fits = c.contextTokens(c.promptView(out), defs) <= target
+		}
 	}
 	if !fits || c.Session != nil && !session.CheckpointFits(out) {
 		return nil, false

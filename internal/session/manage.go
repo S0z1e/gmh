@@ -207,30 +207,41 @@ func List() ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []Info
+	type sessionCandidate struct {
+		id       string
+		path     string
+		modified time.Time
+	}
+	candidates := make([]sessionCandidate, 0, len(ids))
 	for _, id := range ids {
-		info, err := readInfo(filepath.Join(dir, id+".jsonl"), id)
+		path := filepath.Join(dir, id+".jsonl")
+		st, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		candidates = append(candidates, sessionCandidate{id: id, path: path, modified: st.ModTime()})
+	}
+	sort.SliceStable(candidates, func(i, j int) bool { return candidates[i].modified.After(candidates[j].modified) })
+	limit := min(len(candidates), maxListSessions)
+	out := make([]Info, 0, limit)
+	for _, cand := range candidates {
+		info, err := readInfoWithModTime(cand.id, cand.modified)
 		if err != nil {
 			continue
 		}
 		out = append(out, info)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Modified.After(out[j].Modified) })
-	if len(out) > maxListSessions {
-		out = out[:maxListSessions]
+		if len(out) >= maxListSessions {
+			break
+		}
 	}
 	return out, nil
 }
 
-// readInfo counts the messages a --resume would load (a /clear or
+// readInfoWithModTime counts the messages a --resume would load (a /clear or
 // /compact marker resets the count, like Load) and takes the first
 // user message as the preview.
-func readInfo(path, id string) (Info, error) {
-	st, err := os.Stat(path)
-	if err != nil {
-		return Info{}, err
-	}
-	info := Info{ID: id, Modified: st.ModTime()}
+func readInfoWithModTime(id string, modified time.Time) (Info, error) {
+	info := Info{ID: id, Modified: modified}
 	msgs, err := Load(id)
 	if err != nil {
 		return Info{}, err

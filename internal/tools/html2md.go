@@ -44,17 +44,13 @@ const (
 )
 
 type mdToken struct {
-	kind      mdTokKind
-	name      string // lowercased tag name
-	attrs     map[string]string
-	selfClose bool
-	text      string // mdText only
-}
-
-var mdVoid = map[string]bool{
-	"area": true, "base": true, "br": true, "col": true, "embed": true,
-	"hr": true, "img": true, "input": true, "link": true, "meta": true,
-	"param": true, "source": true, "track": true, "wbr": true,
+	kind  mdTokKind
+	name  string // lowercased tag name
+	class string
+	href  string
+	src   string
+	alt   string
+	text  string // mdText only
 }
 
 // mdTokenize splits s into tags and text. It is a tolerant scanner,
@@ -182,7 +178,7 @@ func mdReadName(s string, i int) (string, int) {
 // tag (the old regex stripper got this wrong).
 func mdReadTag(s string, i int) (mdToken, int, bool) {
 	name, j := mdReadName(s, i+1)
-	tok := mdToken{kind: mdStartTag, name: name, attrs: map[string]string{}}
+	tok := mdToken{kind: mdStartTag, name: name}
 	for j < len(s) {
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
 			j++
@@ -194,7 +190,6 @@ func mdReadTag(s string, i int) (mdToken, int, bool) {
 			return tok, j + 1, true
 		}
 		if s[j] == '/' && j+1 < len(s) && s[j+1] == '>' {
-			tok.selfClose = true
 			return tok, j + 2, true
 		}
 		// Attribute name.
@@ -206,11 +201,12 @@ func mdReadTag(s string, i int) (mdToken, int, bool) {
 			j++
 			continue
 		}
-		attr := strings.ToLower(s[j:k])
+		attrRaw := s[j:k]
 		j = k
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
 			j++
 		}
+		val := ""
 		if j < len(s) && s[j] == '=' {
 			j++
 			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
@@ -219,7 +215,6 @@ func mdReadTag(s string, i int) (mdToken, int, bool) {
 			if j >= len(s) {
 				return tok, 0, false
 			}
-			var val string
 			if s[j] == '"' || s[j] == '\'' {
 				q := s[j]
 				j++
@@ -238,23 +233,61 @@ func mdReadTag(s string, i int) (mdToken, int, bool) {
 				}
 				val = s[start:j]
 			}
-			tok.attrs[attr] = val
-		} else {
-			tok.attrs[attr] = ""
+		}
+		switch len(attrRaw) {
+		case 3:
+			if strings.EqualFold(attrRaw, "src") {
+				tok.src = val
+			} else if strings.EqualFold(attrRaw, "alt") {
+				tok.alt = val
+			}
+		case 4:
+			if strings.EqualFold(attrRaw, "href") {
+				tok.href = val
+			}
+		case 5:
+			if strings.EqualFold(attrRaw, "class") {
+				tok.class = val
+			}
 		}
 	}
 	return tok, 0, false
 }
 
-// mdIndexFold finds needle in s case-insensitively.
+// mdIndexFold finds ASCII needle in s case-insensitively.
 func mdIndexFold(s, needle string) int {
-	if needle == "" {
+	n := len(needle)
+	if n == 0 {
 		return 0
 	}
-	for i := 0; i+len(needle) <= len(s); i++ {
-		if strings.EqualFold(s[i:i+len(needle)], needle) {
-			return i
+	first := needle[0]
+	for pos := 0; pos+n <= len(s); {
+		rel := strings.IndexByte(s[pos:], first)
+		if rel < 0 {
+			return -1
 		}
+		pos += rel
+		if pos+n > len(s) {
+			return -1
+		}
+		match := true
+		for k := 1; k < n; k++ {
+			a, b := s[pos+k], needle[k]
+			if a >= 'A' && a <= 'Z' {
+				a += 'a' - 'A'
+			}
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return pos
+		}
+		pos++
 	}
 	return -1
 }
@@ -435,13 +468,13 @@ func (c *mdConv) start(t mdToken) {
 		if c.top().kind == mdBufPre {
 			return
 		}
-		c.preLang = mdCodeLang(t.attrs["class"])
+		c.preLang = mdCodeLang(t.class)
 		c.push(mdBufPre)
 		return
 	case "code":
 		if c.top().kind == mdBufPre {
 			if c.preLang == "" {
-				c.preLang = mdCodeLang(t.attrs["class"])
+				c.preLang = mdCodeLang(t.class)
 			}
 			return
 		}
@@ -505,13 +538,13 @@ func (c *mdConv) start(t mdToken) {
 		mdEnsureBlankLine(c.top().b)
 		c.push(mdBufNormal)
 	case "a":
-		if href := strings.TrimSpace(t.attrs["href"]); href != "" {
+		if href := strings.TrimSpace(t.href); href != "" {
 			b := c.push(mdBufLink)
 			b.href = href
 		}
 	case "img":
-		src := strings.TrimSpace(t.attrs["src"])
-		alt := strings.TrimSpace(t.attrs["alt"])
+		src := strings.TrimSpace(t.src)
+		alt := strings.TrimSpace(t.alt)
 		if src == "" {
 			if alt != "" {
 				c.top().b.WriteString(alt)

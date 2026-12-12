@@ -439,13 +439,17 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 		traceUsage(ctx, usage, complete, complete)
 	}
 	type acc struct {
-		id    string
-		name  string
-		kind  string
-		args  strings.Builder
-		block AnthropicContentBlock
-		done  bool
+		id        string
+		name      string
+		kind      string
+		args      strings.Builder
+		text      strings.Builder
+		thinking  strings.Builder
+		signature strings.Builder
+		block     AnthropicContentBlock
+		done      bool
 	}
+	var contentBuf strings.Builder
 	accs := map[int]*acc{}
 	order := []int{}
 
@@ -510,13 +514,22 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 			a.name = ev.ContentBlock.Name
 			a.block = ev.ContentBlock
 			if a.kind == "text" && a.block.Text != "" {
-				msg.Content += a.block.Text
+				a.text.WriteString(a.block.Text)
+				contentBuf.WriteString(a.block.Text)
 				if onText != nil {
 					onText(a.block.Text)
 				}
 			}
-			if a.kind == "thinking" && a.block.Thinking != "" && onThinking != nil {
-				onThinking(a.block.Thinking)
+			if a.kind == "thinking" {
+				if a.block.Thinking != "" {
+					a.thinking.WriteString(a.block.Thinking)
+					if onThinking != nil {
+						onThinking(a.block.Thinking)
+					}
+				}
+				if a.block.Signature != "" {
+					a.signature.WriteString(a.block.Signature)
+				}
 			}
 		case "content_block_delta":
 			current, ok := accs[idx]
@@ -528,11 +541,9 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 				if current.kind != "text" {
 					return protocolError("anthropic", "text delta in non-text block")
 				}
-				if a := accs[idx]; a != nil {
-					a.block.Text += ev.Delta.Text
-				}
 				if ev.Delta.Text != "" {
-					msg.Content += ev.Delta.Text
+					current.text.WriteString(ev.Delta.Text)
+					contentBuf.WriteString(ev.Delta.Text)
 					if onText != nil {
 						onText(ev.Delta.Text)
 					}
@@ -541,13 +552,13 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 				if current.kind != "thinking" {
 					return protocolError("anthropic", "thinking delta in non-thinking block")
 				}
-				if a := accs[idx]; a != nil {
-					a.block.Thinking += ev.Delta.Thinking
-				}
-				// Thinking is display-only: forward it, never add
-				// it to the answer.
-				if ev.Delta.Thinking != "" && onThinking != nil {
-					onThinking(ev.Delta.Thinking)
+				if ev.Delta.Thinking != "" {
+					current.thinking.WriteString(ev.Delta.Thinking)
+					// Thinking is display-only: forward it, never add
+					// it to the answer.
+					if onThinking != nil {
+						onThinking(ev.Delta.Thinking)
+					}
 				}
 			case "signature_delta":
 				if current.kind != "thinking" {
@@ -555,8 +566,8 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 				}
 				// Opaque replay data, not text: accumulate it and
 				// never forward it to onThinking.
-				if a := accs[idx]; a != nil {
-					a.block.Signature += ev.Delta.Signature
+				if ev.Delta.Signature != "" {
+					current.signature.WriteString(ev.Delta.Signature)
 				}
 			case "input_json_delta":
 				if current.kind != "tool_use" && current.kind != "server_tool_use" {
@@ -591,11 +602,23 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 	if !sawStop {
 		return protocolError("anthropic", "stream ended without message_stop")
 	}
+	msg.Content = contentBuf.String()
 	usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	for _, idx := range order {
 		a := accs[idx]
 		if !a.done && msg.FinishReason != "max_tokens" {
 			return protocolError("anthropic", "content block %d is unfinished", idx)
+		}
+		if a.kind == "text" && a.text.Len() > 0 {
+			a.block.Text = a.text.String()
+		}
+		if a.kind == "thinking" {
+			if a.thinking.Len() > 0 {
+				a.block.Thinking = a.thinking.String()
+			}
+			if a.signature.Len() > 0 {
+				a.block.Signature = a.signature.String()
+			}
 		}
 		if a.kind == "tool_use" && (a.id == "" || a.name == "") {
 			return protocolError("anthropic", "tool_use is missing its id or name")

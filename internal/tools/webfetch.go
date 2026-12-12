@@ -142,7 +142,11 @@ func (e *Executor) Webfetch(ctx context.Context, a WebfetchArgs) (string, error)
 		timeout = e.WebfetchTimeout
 	}
 	if a.Timeout > 0 {
-		timeout = time.Duration(a.Timeout) * time.Second
+		if a.Timeout >= MaxWebfetchTimeoutSeconds {
+			timeout = MaxWebfetchTimeoutSeconds * time.Second
+		} else {
+			timeout = time.Duration(a.Timeout) * time.Second
+		}
 	}
 	if timeout > MaxWebfetchTimeoutSeconds*time.Second {
 		timeout = MaxWebfetchTimeoutSeconds * time.Second

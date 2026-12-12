@@ -10,44 +10,118 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
+
+const (
+	typeObject uint8 = 1 << iota
+	typeArray
+	typeString
+	typeInteger
+	typeNumber
+	typeBoolean
+	typeNull
+)
+
+type compiledSchema struct {
+	isBool      bool
+	boolVal     bool
+	hasType     bool
+	typeMask    uint8
+	typeDesc    any
+	enum        []any
+	hasConst    bool
+	constVal    any
+	allOf       []*compiledSchema
+	anyOf       []*compiledSchema
+	oneOf       []*compiledSchema
+	not         *compiledSchema
+	required    []string
+	properties  map[string]*compiledSchema
+	addlProps   *compiledSchema
+	items       *compiledSchema
+	minItems    *big.Rat
+	maxItems    *big.Rat
+	minLength   *big.Rat
+	maxLength   *big.Rat
+	pattern     *regexp.Regexp
+	minimum     *big.Rat
+	maximum     *big.Rat
+	exclMinimum *big.Rat
+	exclMaximum *big.Rat
+}
+
+type cachedSchema struct {
+	compiled *compiledSchema
+	err      error
+}
+
+var (
+	schemaCache      sync.Map
+	schemaCacheCount atomic.Int64
+)
+
+const maxSchemaCacheEntries = 1024
+
+func compileCached(raw json.RawMessage) (*compiledSchema, error) {
+	key := string(raw)
+	if v, ok := schemaCache.Load(key); ok {
+		entry := v.(cachedSchema)
+		return entry.compiled, entry.err
+	}
+	var schema any
+	if err := decodeJSON(raw, &schema); err != nil {
+		err = fmt.Errorf("invalid schema: %w", err)
+		return nil, err
+	}
+	cs, err := compileSchema(schema, 0)
+	if err == nil {
+		if schemaCacheCount.Load() >= maxSchemaCacheEntries {
+			schemaCache.Clear()
+			schemaCacheCount.Store(0)
+		}
+		if _, loaded := schemaCache.LoadOrStore(key, cachedSchema{compiled: cs}); !loaded {
+			schemaCacheCount.Add(1)
+		}
+	}
+	return cs, err
+}
 
 // Schema checks the supported subset: types, object properties/required,
 // additionalProperties, array items and bounds, string bounds/pattern, numeric
 // bounds, enum/const, and allOf/anyOf/oneOf/not. Local/remote references and other
 // assertions are deliberately rejected. Metadata keywords have no assertions.
 func Schema(raw json.RawMessage) error {
-	var schema any
-	if err := decodeJSON(raw, &schema); err != nil {
-		return fmt.Errorf("invalid schema: %w", err)
-	}
-	return checkSchema(schema, 0)
+	_, err := compileCached(raw)
+	return err
 }
 
 func Validate(raw json.RawMessage, args string) error {
-	if err := Schema(raw); err != nil {
+	cs, err := compileCached(raw)
+	if err != nil {
 		return err
 	}
-	var schema, value any
-	_ = decodeJSON(raw, &schema)
+	var value any
 	if err := decodeJSON([]byte(args), &value); err != nil {
 		return fmt.Errorf("invalid tool arguments: %w", err)
 	}
-	return validate(schema, value, "arguments", 0)
+	return cs.validate(value, "arguments", 0)
 }
 
-func checkSchema(value any, depth int) error {
+func compileSchema(value any, depth int) (*compiledSchema, error) {
 	if depth > 64 {
-		return fmt.Errorf("schema nesting exceeds 64")
+		return nil, fmt.Errorf("schema nesting exceeds 64")
 	}
-	if _, ok := value.(bool); ok {
-		return nil
+	if b, ok := value.(bool); ok {
+		return &compiledSchema{isBool: true, boolVal: b}, nil
 	}
 	s, ok := value.(map[string]any)
 	if !ok {
-		return fmt.Errorf("schema must be an object or boolean")
+		return nil, fmt.Errorf("schema must be an object or boolean")
 	}
+	cs := &compiledSchema{}
 	for key, v := range s {
 		switch key {
 		case "$schema", "$id", "$comment", "title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly":
@@ -58,215 +132,302 @@ func checkSchema(value any, depth int) error {
 			} else {
 				types, ok = v.([]any)
 				if !ok || len(types) == 0 {
-					return fmt.Errorf("schema type must be a name or nonempty array")
+					return nil, fmt.Errorf("schema type must be a name or nonempty array")
 				}
 			}
+			var mask uint8
 			for _, name := range types {
 				switch name {
-				case "object", "array", "string", "integer", "number", "boolean", "null":
+				case "object":
+					mask |= typeObject
+				case "array":
+					mask |= typeArray
+				case "string":
+					mask |= typeString
+				case "integer":
+					mask |= typeInteger
+				case "number":
+					mask |= typeNumber
+				case "boolean":
+					mask |= typeBoolean
+				case "null":
+					mask |= typeNull
 				default:
-					return fmt.Errorf("unsupported schema type %v", name)
+					return nil, fmt.Errorf("unsupported schema type %v", name)
 				}
 			}
+			cs.hasType = true
+			cs.typeMask = mask
+			cs.typeDesc = v
 		case "properties":
 			props, ok := v.(map[string]any)
 			if !ok {
-				return fmt.Errorf("schema properties must be an object")
+				return nil, fmt.Errorf("schema properties must be an object")
 			}
-			for _, child := range props {
-				if err := checkSchema(child, depth+1); err != nil {
-					return err
+			cs.properties = make(map[string]*compiledSchema, len(props))
+			for k, child := range props {
+				compiled, err := compileSchema(child, depth+1)
+				if err != nil {
+					return nil, err
 				}
+				cs.properties[k] = compiled
 			}
 		case "items", "additionalProperties", "not":
-			if err := checkSchema(v, depth+1); err != nil {
-				return err
+			compiled, err := compileSchema(v, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			switch key {
+			case "items":
+				cs.items = compiled
+			case "additionalProperties":
+				cs.addlProps = compiled
+			case "not":
+				cs.not = compiled
 			}
 		case "required":
 			names, ok := v.([]any)
 			if !ok {
-				return fmt.Errorf("schema required must be an array")
+				return nil, fmt.Errorf("schema required must be an array")
 			}
-			for _, name := range names {
-				if _, ok := name.(string); !ok {
-					return fmt.Errorf("schema required entries must be strings")
+			cs.required = make([]string, len(names))
+			for i, name := range names {
+				str, ok := name.(string)
+				if !ok {
+					return nil, fmt.Errorf("schema required entries must be strings")
 				}
+				cs.required[i] = str
 			}
 		case "allOf", "anyOf", "oneOf":
 			children, ok := v.([]any)
 			if !ok || len(children) == 0 {
-				return fmt.Errorf("schema %s must be a nonempty array", key)
+				return nil, fmt.Errorf("schema %s must be a nonempty array", key)
 			}
-			for _, child := range children {
-				if err := checkSchema(child, depth+1); err != nil {
-					return err
+			compiled := make([]*compiledSchema, len(children))
+			for i, child := range children {
+				c, err := compileSchema(child, depth+1)
+				if err != nil {
+					return nil, err
 				}
+				compiled[i] = c
+			}
+			switch key {
+			case "allOf":
+				cs.allOf = compiled
+			case "anyOf":
+				cs.anyOf = compiled
+			case "oneOf":
+				cs.oneOf = compiled
 			}
 		case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum":
-			if _, ok := number(v); !ok {
-				return fmt.Errorf("schema %s must be a number", key)
+			n, ok := number(v)
+			if !ok {
+				return nil, fmt.Errorf("schema %s must be a number", key)
+			}
+			switch key {
+			case "minimum":
+				cs.minimum = n
+			case "maximum":
+				cs.maximum = n
+			case "exclusiveMinimum":
+				cs.exclMinimum = n
+			case "exclusiveMaximum":
+				cs.exclMaximum = n
 			}
 		case "minItems", "maxItems", "minLength", "maxLength":
 			n, ok := number(v)
 			if !ok || n.Sign() < 0 || !n.IsInt() {
-				return fmt.Errorf("schema %s must be a nonnegative integer", key)
+				return nil, fmt.Errorf("schema %s must be a nonnegative integer", key)
+			}
+			switch key {
+			case "minItems":
+				cs.minItems = n
+			case "maxItems":
+				cs.maxItems = n
+			case "minLength":
+				cs.minLength = n
+			case "maxLength":
+				cs.maxLength = n
 			}
 		case "pattern":
 			pattern, ok := v.(string)
 			if !ok {
-				return fmt.Errorf("schema pattern must be a string")
+				return nil, fmt.Errorf("schema pattern must be a string")
 			}
-			if _, err := regexp.Compile(pattern); err != nil {
-				return fmt.Errorf("invalid schema pattern: %w", err)
+			re, err := regexp.Compile(pattern)
+			if err != nil {
+				return nil, fmt.Errorf("invalid schema pattern: %w", err)
 			}
+			cs.pattern = re
 		case "enum":
 			options, ok := v.([]any)
 			if !ok || len(options) == 0 {
-				return fmt.Errorf("schema enum must be a nonempty array")
+				return nil, fmt.Errorf("schema enum must be a nonempty array")
 			}
+			cs.enum = options
 		case "const":
+			cs.hasConst = true
+			cs.constVal = v
 		default:
-			return fmt.Errorf("unsupported schema keyword %q", key)
+			return nil, fmt.Errorf("unsupported schema keyword %q", key)
 		}
 	}
-	return nil
+	return cs, nil
 }
 
-func validate(schema, value any, path string, depth int) error {
+func (cs *compiledSchema) validate(value any, path string, depth int) error {
 	if depth > 64 {
 		return fmt.Errorf("%s exceeds schema nesting limit", path)
 	}
-	if accept, ok := schema.(bool); ok {
-		if !accept {
+	if cs.isBool {
+		if !cs.boolVal {
 			return fmt.Errorf("%s is forbidden", path)
 		}
 		return nil
 	}
-	s := schema.(map[string]any)
-	if kind, ok := s["type"]; ok {
-		matches := func(kind any) bool {
-			switch kind {
-			case "object":
-				_, ok := value.(map[string]any)
-				return ok
-			case "array":
-				_, ok := value.([]any)
-				return ok
-			case "string":
-				_, ok := value.(string)
-				return ok
-			case "number":
-				_, ok := value.(json.Number)
-				return ok
-			case "integer":
+	if cs.hasType {
+		matched := false
+		switch value.(type) {
+		case map[string]any:
+			matched = cs.typeMask&typeObject != 0
+		case []any:
+			matched = cs.typeMask&typeArray != 0
+		case string:
+			matched = cs.typeMask&typeString != 0
+		case json.Number:
+			if cs.typeMask&typeNumber != 0 {
+				matched = true
+			} else if cs.typeMask&typeInteger != 0 {
 				n, ok := number(value)
-				return ok && n.IsInt()
-			case "boolean":
-				_, ok := value.(bool)
-				return ok
-			case "null":
-				return value == nil
+				matched = ok && n.IsInt()
 			}
-			return false
-		}
-		matched := matches(kind)
-		if kinds, ok := kind.([]any); ok {
-			for _, k := range kinds {
-				matched = matched || matches(k)
-			}
+		case bool:
+			matched = cs.typeMask&typeBoolean != 0
+		case nil:
+			matched = cs.typeMask&typeNull != 0
 		}
 		if !matched {
-			return fmt.Errorf("%s must have type %v", path, kind)
+			return fmt.Errorf("%s must have type %v", path, cs.typeDesc)
 		}
 	}
-	if options, ok := s["enum"].([]any); ok {
+	if len(cs.enum) > 0 {
 		matched := false
-		for _, option := range options {
-			matched = matched || equalJSON(option, value)
+		for _, option := range cs.enum {
+			if equalJSON(option, value) {
+				matched = true
+				break
+			}
 		}
 		if !matched {
 			return fmt.Errorf("%s must match an enum value", path)
 		}
 	}
-	if constant, ok := s["const"]; ok && !equalJSON(constant, value) {
+	if cs.hasConst && !equalJSON(cs.constVal, value) {
 		return fmt.Errorf("%s must match its constant", path)
 	}
-	for _, key := range []string{"allOf", "anyOf", "oneOf"} {
-		if children, ok := s[key].([]any); ok {
-			matched := 0
-			for _, child := range children {
-				if validate(child, value, path, depth+1) == nil {
-					matched++
-				}
-			}
-			if (key == "allOf" && matched != len(children)) || (key == "anyOf" && matched == 0) || (key == "oneOf" && matched != 1) {
-				return fmt.Errorf("%s fails %s", path, key)
+	if len(cs.allOf) > 0 {
+		for _, child := range cs.allOf {
+			if child.validate(value, path, depth+1) != nil {
+				return fmt.Errorf("%s fails allOf", path)
 			}
 		}
 	}
-	if child, ok := s["not"]; ok && validate(child, value, path, depth+1) == nil {
+	if len(cs.anyOf) > 0 {
+		matched := false
+		for _, child := range cs.anyOf {
+			if child.validate(value, path, depth+1) == nil {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return fmt.Errorf("%s fails anyOf", path)
+		}
+	}
+	if len(cs.oneOf) > 0 {
+		matched := 0
+		for _, child := range cs.oneOf {
+			if child.validate(value, path, depth+1) == nil {
+				matched++
+			}
+		}
+		if matched != 1 {
+			return fmt.Errorf("%s fails oneOf", path)
+		}
+	}
+	if cs.not != nil && cs.not.validate(value, path, depth+1) == nil {
 		return fmt.Errorf("%s matches a forbidden schema", path)
 	}
 	switch v := value.(type) {
 	case map[string]any:
-		if required, ok := s["required"].([]any); ok {
-			for _, name := range required {
-				if _, ok := v[name.(string)]; !ok {
-					return fmt.Errorf("%s.%s is required", path, name)
-				}
+		for _, name := range cs.required {
+			if _, ok := v[name]; !ok {
+				return fmt.Errorf("%s.%s is required", path, name)
 			}
 		}
-		props, _ := s["properties"].(map[string]any)
 		for name, item := range v {
-			child, known := props[name]
+			child, known := cs.properties[name]
 			if !known {
-				var restricted bool
-				child, restricted = s["additionalProperties"]
-				if !restricted {
+				if cs.addlProps == nil {
 					continue
 				}
+				child = cs.addlProps
 			}
-			if err := validate(child, item, path+"."+name, depth+1); err != nil {
+			if err := child.validate(item, path+"."+name, depth+1); err != nil {
 				return err
 			}
 		}
 	case []any:
-		if err := bounds(s, "Items", len(v), path); err != nil {
+		if err := checkBounds(cs.minItems, cs.maxItems, "Items", len(v), path); err != nil {
 			return err
 		}
-		if child, ok := s["items"]; ok {
+		if cs.items != nil {
 			for i, item := range v {
-				if err := validate(child, item, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
+				if err := cs.items.validate(item, fmt.Sprintf("%s[%d]", path, i), depth+1); err != nil {
 					return err
 				}
 			}
 		}
 	case string:
-		if err := bounds(s, "Length", utf8.RuneCountInString(v), path); err != nil {
-			return err
-		}
-		if pattern, ok := s["pattern"].(string); ok {
-			re, _ := regexp.Compile(pattern)
-			if !re.MatchString(v) {
-				return fmt.Errorf("%s does not match pattern", path)
+		if cs.minLength != nil || cs.maxLength != nil {
+			if err := checkBounds(cs.minLength, cs.maxLength, "Length", utf8.RuneCountInString(v), path); err != nil {
+				return err
 			}
 		}
+		if cs.pattern != nil && !cs.pattern.MatchString(v) {
+			return fmt.Errorf("%s does not match pattern", path)
+		}
 	case json.Number:
-		n, _ := number(v)
-		for _, key := range []string{"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"} {
-			if limit, ok := number(s[key]); ok && ((key == "minimum" && n.Cmp(limit) < 0) || (key == "maximum" && n.Cmp(limit) > 0) || (key == "exclusiveMinimum" && n.Cmp(limit) <= 0) || (key == "exclusiveMaximum" && n.Cmp(limit) >= 0)) {
-				return fmt.Errorf("%s violates %s", path, key)
+		if cs.minimum != nil || cs.maximum != nil || cs.exclMinimum != nil || cs.exclMaximum != nil {
+			n, _ := number(v)
+			if cs.minimum != nil && n.Cmp(cs.minimum) < 0 {
+				return fmt.Errorf("%s violates minimum", path)
+			}
+			if cs.maximum != nil && n.Cmp(cs.maximum) > 0 {
+				return fmt.Errorf("%s violates maximum", path)
+			}
+			if cs.exclMinimum != nil && n.Cmp(cs.exclMinimum) <= 0 {
+				return fmt.Errorf("%s violates exclusiveMinimum", path)
+			}
+			if cs.exclMaximum != nil && n.Cmp(cs.exclMaximum) >= 0 {
+				return fmt.Errorf("%s violates exclusiveMaximum", path)
 			}
 		}
 	}
 	return nil
 }
 
-func bounds(schema map[string]any, suffix string, size int, path string) error {
-	for _, prefix := range []string{"min", "max"} {
-		if limit, ok := number(schema[prefix+suffix]); ok && ((prefix == "min" && big.NewRat(int64(size), 1).Cmp(limit) < 0) || (prefix == "max" && big.NewRat(int64(size), 1).Cmp(limit) > 0)) {
-			return fmt.Errorf("%s violates %s%s", path, prefix, suffix)
-		}
+func checkBounds(minLimit, maxLimit *big.Rat, suffix string, size int, path string) error {
+	if minLimit == nil && maxLimit == nil {
+		return nil
+	}
+	var sz big.Rat
+	sz.SetInt64(int64(size))
+	if minLimit != nil && sz.Cmp(minLimit) < 0 {
+		return fmt.Errorf("%s violates min%s", path, suffix)
+	}
+	if maxLimit != nil && sz.Cmp(maxLimit) > 0 {
+		return fmt.Errorf("%s violates max%s", path, suffix)
 	}
 	return nil
 }
@@ -279,7 +440,14 @@ func number(value any) (*big.Rat, bool) {
 	if !ok {
 		return nil, false
 	}
-	f, err := strconv.ParseFloat(n.String(), 64)
+	s := n.String()
+	// Fast path for plain base-10 integers up to 18 digits (no decimal point or exponent).
+	if len(s) > 0 && len(s) <= 18 {
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return new(big.Rat).SetInt64(iv), true
+		}
+	}
+	f, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return nil, false
 	}
@@ -287,7 +455,7 @@ func number(value any) (*big.Rat, bool) {
 		// ParseFloat allows underflow and enormous exponents on zero.
 		// Handle zero without expanding the exponent; reject underflow
 		// before constructing a potentially enormous denominator.
-		for _, digit := range n.String() {
+		for _, digit := range s {
 			if digit == 'e' || digit == 'E' {
 				break
 			}
@@ -297,7 +465,7 @@ func number(value any) (*big.Rat, bool) {
 		}
 		return new(big.Rat), true
 	}
-	r, ok := new(big.Rat).SetString(n.String())
+	r, ok := new(big.Rat).SetString(s)
 	return r, ok
 }
 

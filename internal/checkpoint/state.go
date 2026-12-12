@@ -10,11 +10,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"minimalharness/internal/textutil"
 	"minimalharness/internal/verification"
 )
 
@@ -211,7 +213,14 @@ type EvictionStats struct {
 }
 
 func (e EvictionStats) Total() int {
-	return e.Constraints + e.Artifacts + e.Jobs + e.Decisions + e.InterruptedFailures + e.Failures
+	sum := 0
+	for _, v := range []int{e.Constraints, e.Artifacts, e.Jobs, e.Decisions, e.InterruptedFailures, e.Failures} {
+		if v > math.MaxInt-sum {
+			return math.MaxInt
+		}
+		sum += v
+	}
+	return sum
 }
 
 func (e *EvictionStats) Add(other EvictionStats) {
@@ -335,24 +344,22 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, skipBo
 	if skipBounds {
 		out = Clone(previous)
 	} else {
-		encoded, err := Encode(previous)
-		if err != nil {
+		if _, err := Encode(previous); err != nil {
 			return State{}, err
 		}
-		var decErr error
-		out, decErr = Decode(encoded)
-		if decErr != nil {
-			return State{}, decErr
-		}
+		out = Clone(previous)
 	}
 	var err error
 	nextActive := out.ActiveTask
 	if d.ActiveTask != nil {
-		nextActive = d.ActiveTask
+		cp := *d.ActiveTask
+		nextActive = &cp
 	}
-	constraints := append([]Text(nil), d.Constraints...)
+	constraints := d.Constraints
 	if d.ActiveTask != nil {
-		constraints = append(constraints, *d.ActiveTask)
+		constraints = make([]Text, len(d.Constraints)+1)
+		copy(constraints, d.Constraints)
+		constraints[len(d.Constraints)] = *d.ActiveTask
 	}
 	if out.Constraints, err = mergeConstraints(out.Constraints, constraints, nextActive); err != nil {
 		return State{}, err
@@ -361,23 +368,37 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, skipBo
 		return State{}, err
 	}
 	if d.ActiveTask != nil {
-		out.ActiveTask = d.ActiveTask
+		out.ActiveTask = nextActive
 	}
-	out.Verification = upsert(out.Verification, d.Verification, func(e verification.Evidence) string { return e.Check })
+	if len(d.Verification) > 0 {
+		addedVer := make([]verification.Evidence, len(d.Verification))
+		for i, v := range d.Verification {
+			if v.ExitCode != nil {
+				code := *v.ExitCode
+				v.ExitCode = &code
+			}
+			addedVer[i] = v
+		}
+		out.Verification = upsertKey(out.Verification, addedVer, func(e verification.Evidence) string { return e.Check })
+	}
 	out.Failures = removeFailures(out.Failures, d.ResolvedFailures)
 	out.Failures = upsertFailures(out.Failures, d.Failures)
-	out.Pending = remove(out.Pending, d.ResolvedCalls, func(p PendingCall) string { return p.ID })
-	knownCalls := make(map[string]PendingCall, len(out.Pending)+len(d.Pending))
-	for _, old := range out.Pending {
-		knownCalls[old.ID] = old
+	if len(d.ResolvedCalls) > 0 {
+		out.Pending = remove(out.Pending, d.ResolvedCalls, func(p PendingCall) string { return p.ID })
 	}
-	for _, added := range d.Pending {
-		if old, ok := knownCalls[added.ID]; ok && old != added {
-			return State{}, fmt.Errorf("pending checkpoint call identity changed")
+	if len(d.Pending) > 0 {
+		knownCalls := make(map[string]PendingCall, len(out.Pending)+len(d.Pending))
+		for _, old := range out.Pending {
+			knownCalls[old.ID] = old
 		}
-		knownCalls[added.ID] = added
+		for _, added := range d.Pending {
+			if old, ok := knownCalls[added.ID]; ok && old != added {
+				return State{}, fmt.Errorf("pending checkpoint call identity changed")
+			}
+			knownCalls[added.ID] = added
+		}
+		out.Pending = upsertKey(out.Pending, d.Pending, func(p PendingCall) string { return p.ID })
 	}
-	out.Pending = upsert(out.Pending, d.Pending, func(p PendingCall) string { return p.ID })
 	if d.RefreshJobs {
 		seen := make(map[string]bool, len(d.Jobs))
 		for _, job := range d.Jobs {
@@ -389,12 +410,22 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, skipBo
 			}
 		}
 	}
-	out.Jobs = upsert(out.Jobs, d.Jobs, jobKey)
-	out.Artifacts = upsert(out.Artifacts, d.Artifacts, func(a Artifact) string { b, _ := json.Marshal(a); return string(b) })
+	if len(d.Jobs) > 0 {
+		addedJobs := make([]Job, len(d.Jobs))
+		for i, j := range d.Jobs {
+			if j.ExitCode != nil {
+				code := *j.ExitCode
+				j.ExitCode = &code
+			}
+			addedJobs[i] = j
+		}
+		out.Jobs = upsertKey(out.Jobs, addedJobs, jobKey)
+	}
+	if len(d.Artifacts) > 0 {
+		out.Artifacts = upsertKey(out.Artifacts, d.Artifacts, func(a Artifact) Artifact { return a })
+	}
 	if skipBounds {
-		// Detach incoming pointer/slice fields (ActiveTask, Verification/Jobs ExitCode)
-		// without enforcing MaxEntries/MaxBytes prematurely.
-		return Clone(out), nil
+		return out, nil
 	}
 	var encoded []byte
 	if allowEviction {
@@ -436,19 +467,196 @@ func EncodeForSummaryStats(s State, maxBytes int) ([]byte, EvictionStats, error)
 	return b, stats, err
 }
 
-func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConstraints bool) ([]byte, error) {
-	for {
-		encoded, err := Encode(*s)
-		if err == nil {
-			if len(encoded) <= maxBytes {
-				return encoded, nil
-			}
-			err = fmt.Errorf("checkpoint exceeds %d bytes", maxBytes)
+func encodeWithinLimit(s *State, maxBytes int) ([]byte, error) {
+	if err := s.validateLimits(); err != nil {
+		return nil, err
+	}
+	b, err := json.Marshal(*s)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxBytes {
+		return nil, fmt.Errorf("checkpoint exceeds %d bytes", maxBytes)
+	}
+	return b, nil
+}
+
+// evictTierBatch uses binary search to find the minimal count k in [1, total]
+// of evictions within a strictly monotonic drop tier so the encoded checkpoint
+// fits within maxBytes and MaxEntries/MaxBytes text bounds. This produces the
+// exact same state and EvictionStats as calling evictOneOldest one by one, in
+// O(log N) Encode calls instead of O(N).
+func evictTierBatch(s *State, maxBytes int, stats *EvictionStats, total int, apply func(base State, k int) State, record func(*EvictionStats, int)) ([]byte, bool) {
+	if total <= 0 {
+		return nil, false
+	}
+	// First check whether dropping all items in this tier is sufficient.
+	full := apply(*s, total)
+	if full.Evictions == nil {
+		full.Evictions = &EvictionStats{}
+	} else {
+		cp := *full.Evictions
+		full.Evictions = &cp
+	}
+	record(full.Evictions, total)
+	fullEnc, err := encodeWithinLimit(&full, maxBytes)
+	if err != nil {
+		// Still doesn't fit even after dropping the whole tier; commit all drops.
+		*s = full
+		if stats != nil {
+			record(stats, total)
 		}
-		if !evictOneOldest(s, stats, evictConstraints) {
-			return nil, err
+		return nil, false
+	}
+	if total == 1 {
+		*s = full
+		if stats != nil {
+			record(stats, 1)
+		}
+		return fullEnc, true
+	}
+	// Binary search the smallest k in [1, total] that fits.
+	lo, hi := 1, total
+	bestEnc := fullEnc
+	bestState := full
+	bestK := total
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		cand := apply(*s, mid)
+		if cand.Evictions == nil {
+			cand.Evictions = &EvictionStats{}
+		} else {
+			cp := *cand.Evictions
+			cand.Evictions = &cp
+		}
+		record(cand.Evictions, mid)
+		if enc, e := encodeWithinLimit(&cand, maxBytes); e == nil {
+			bestEnc = enc
+			bestState = cand
+			bestK = mid
+			hi = mid
+		} else {
+			lo = mid + 1
 		}
 	}
+	*s = bestState
+	if stats != nil {
+		record(stats, bestK)
+	}
+	return bestEnc, true
+}
+
+func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConstraints bool) ([]byte, error) {
+	// Never mask structural validation errors (e.g., duplicate text sources,
+	// invalid digests, bad versions) by evicting historical records.
+	if err := s.validateStructure(); err != nil {
+		return nil, err
+	}
+	if encoded, err := encodeWithinLimit(s, maxBytes); err == nil {
+		return encoded, nil
+	}
+
+	// Tier 1: Artifacts (oldest first).
+	if len(s.Artifacts) > 0 {
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Artifacts),
+			func(base State, k int) State { base.Artifacts = base.Artifacts[k:]; return base },
+			func(e *EvictionStats, k int) { e.Artifacts += k },
+		); ok {
+			return enc, nil
+		}
+	}
+
+	// Tier 2: Jobs where Status == Done && Delivered (oldest first).
+	deliveredIdxs := make([]int, 0)
+	for i, j := range s.Jobs {
+		if j.Status == Done && j.Delivered {
+			deliveredIdxs = append(deliveredIdxs, i)
+		}
+	}
+	if len(deliveredIdxs) > 0 {
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(deliveredIdxs),
+			func(base State, k int) State {
+				base.Jobs = dropIndices(base.Jobs, deliveredIdxs[:k])
+				return base
+			},
+			func(e *EvictionStats, k int) { e.Jobs += k },
+		); ok {
+			return enc, nil
+		}
+	}
+
+	// Tier 3: Jobs where Status == Done || Status == Unknown (oldest first).
+	finishedIdxs := make([]int, 0)
+	for i, j := range s.Jobs {
+		if j.Status == Done || j.Status == Unknown {
+			finishedIdxs = append(finishedIdxs, i)
+		}
+	}
+	if len(finishedIdxs) > 0 {
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(finishedIdxs),
+			func(base State, k int) State {
+				base.Jobs = dropIndices(base.Jobs, finishedIdxs[:k])
+				return base
+			},
+			func(e *EvictionStats, k int) { e.Jobs += k },
+		); ok {
+			return enc, nil
+		}
+	}
+
+	// Tier 4: Decisions (oldest first).
+	if len(s.Decisions) > 0 {
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Decisions),
+			func(base State, k int) State { base.Decisions = base.Decisions[k:]; return base },
+			func(e *EvictionStats, k int) { e.Decisions += k },
+		); ok {
+			return enc, nil
+		}
+	}
+
+	// Tier 5: Compact unresolved failures step-by-step (order & member growth can be non-linear).
+	for compactOneFailure(s, stats) {
+		if encoded, err := encodeWithinLimit(s, maxBytes); err == nil {
+			return encoded, nil
+		}
+	}
+
+	// Tier 6: Non-active constraints (oldest first), if permitted.
+	if evictConstraints {
+		constraintIdxs := make([]int, 0)
+		for i, c := range s.Constraints {
+			if s.ActiveTask != nil && c == *s.ActiveTask {
+				continue
+			}
+			constraintIdxs = append(constraintIdxs, i)
+		}
+		if len(constraintIdxs) > 0 {
+			if enc, ok := evictTierBatch(s, maxBytes, stats, len(constraintIdxs),
+				func(base State, k int) State {
+					base.Constraints = dropIndices(base.Constraints, constraintIdxs[:k])
+					return base
+				},
+				func(e *EvictionStats, k int) { e.Constraints += k },
+			); ok {
+				return enc, nil
+			}
+		}
+	}
+
+	return encodeWithinLimit(s, maxBytes)
+}
+
+func dropIndices[T any](items []T, drop []int) []T {
+	out := make([]T, 0, len(items)-len(drop))
+	d := 0
+	for i, item := range items {
+		if d < len(drop) && drop[d] == i {
+			d++
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func recordEviction(s *State, stats *EvictionStats, apply func(*EvictionStats)) {
@@ -459,44 +667,6 @@ func recordEviction(s *State, stats *EvictionStats, apply func(*EvictionStats)) 
 		s.Evictions = &EvictionStats{}
 	}
 	apply(s.Evictions)
-}
-
-// evictOneOldest drops one oldest low-priority historical entry or compacts
-// older unresolved failures into the aggregate entry so compaction can degrade
-// gracefully instead of aborting long turns. ActiveTask, Pending, Verification,
-// Running jobs, and unresolved failure coverage are never dropped.
-func evictOneOldest(s *State, stats *EvictionStats, evictConstraints bool) bool {
-	if len(s.Artifacts) > 0 {
-		s.Artifacts = s.Artifacts[1:]
-		recordEviction(s, stats, func(e *EvictionStats) { e.Artifacts++ })
-		return true
-	}
-	for i, j := range s.Jobs {
-		if j.Status == Done && j.Delivered {
-			s.Jobs = append(s.Jobs[:i], s.Jobs[i+1:]...)
-			recordEviction(s, stats, func(e *EvictionStats) { e.Jobs++ })
-			return true
-		}
-	}
-	for i, j := range s.Jobs {
-		if j.Status == Done || j.Status == Unknown {
-			s.Jobs = append(s.Jobs[:i], s.Jobs[i+1:]...)
-			recordEviction(s, stats, func(e *EvictionStats) { e.Jobs++ })
-			return true
-		}
-	}
-	if len(s.Decisions) > 0 {
-		s.Decisions = s.Decisions[1:]
-		recordEviction(s, stats, func(e *EvictionStats) { e.Decisions++ })
-		return true
-	}
-	if compactOneFailure(s, stats) {
-		return true
-	}
-	if evictConstraints && evictOneOldestConstraint(s, stats) {
-		return true
-	}
-	return false
 }
 
 // compactOneFailure folds the oldest non-aggregate failure (interrupted unknown
@@ -553,8 +723,8 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 		Interrupted: victim.Interrupted,
 		Count:       victim.Count,
 		Seq:         victim.Seq,
-		Tool:        truncateUTF8Prefix(victim.Tool, MaxMemberToolBytes),
-		Command:     truncateUTF8Prefix(victim.Command, MaxMemberCommandBytes),
+		Tool:        textutil.Prefix(victim.Tool, MaxMemberToolBytes),
+		Command:     textutil.Prefix(victim.Command, MaxMemberCommandBytes),
 		Preview:     compactExcerptPreview(victim.Output, MaxMemberPreviewBytes),
 	})
 	if victim.Interrupted {
@@ -576,19 +746,6 @@ func compactOneFailure(s *State, stats *EvictionStats) bool {
 	return true
 }
 
-func truncateUTF8Prefix(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	if n <= 0 {
-		return ""
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
 func truncateUTF8Suffix(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -608,7 +765,7 @@ func compactExcerptPreview(ex Excerpt, limit int) string {
 		return ""
 	}
 	if ex.Tail == "" {
-		return truncateUTF8Prefix(ex.Head, limit)
+		return textutil.Prefix(ex.Head, limit)
 	}
 	const sep = "\n...\n"
 	if len(ex.Head)+len(sep)+len(ex.Tail) <= limit {
@@ -616,9 +773,9 @@ func compactExcerptPreview(ex Excerpt, limit int) string {
 	}
 	avail := limit - len(sep)
 	if avail < 2 {
-		return truncateUTF8Prefix(ex.Head, limit)
+		return textutil.Prefix(ex.Head, limit)
 	}
-	return truncateUTF8Prefix(ex.Head, avail/2) + sep + truncateUTF8Suffix(ex.Tail, avail-avail/2)
+	return textutil.Prefix(ex.Head, avail/2) + sep + truncateUTF8Suffix(ex.Tail, avail-avail/2)
 }
 
 func constraintsBytes(constraints []Text) int {
@@ -659,41 +816,43 @@ func (d Delta) validate(enforceEntryLimit bool) error {
 	if enforceEntryLimit && entries > MaxEntries {
 		return fmt.Errorf("checkpoint delta exceeds %d entries", MaxEntries)
 	}
-	check := func(s State) error { s.Version = Version; _, err := Encode(s); return err }
 	if d.ActiveTask != nil {
-		if err := check(State{ActiveTask: d.ActiveTask, Constraints: []Text{*d.ActiveTask}}); err != nil {
+		if err := validateTextRecord(*d.ActiveTask); err != nil {
 			return err
 		}
 	}
 	for _, list := range [][]Text{d.Constraints, d.Decisions} {
 		for _, record := range list {
-			if err := check(State{Constraints: []Text{record}}); err != nil {
+			if err := validateTextRecord(record); err != nil {
 				return err
 			}
 		}
 	}
 	for _, record := range d.Verification {
-		if err := check(State{Verification: []verification.Evidence{record}}); err != nil {
+		if err := validateVerificationRecord(record); err != nil {
 			return err
 		}
 	}
 	for _, record := range d.Failures {
-		if err := check(State{Failures: []Failure{record}}); err != nil {
+		if record.Aggregate {
+			return fmt.Errorf("checkpoint delta cannot directly inject aggregate failure")
+		}
+		if err := validateFailureRecord(record, nil); err != nil {
 			return err
 		}
 	}
 	for _, record := range d.Pending {
-		if err := check(State{Pending: []PendingCall{record}}); err != nil {
+		if err := validatePendingRecord(record); err != nil {
 			return err
 		}
 	}
 	for _, record := range d.Jobs {
-		if err := check(State{Jobs: []Job{record}}); err != nil {
+		if err := validateJobRecord(record); err != nil {
 			return err
 		}
 	}
 	for _, record := range d.Artifacts {
-		if err := check(State{Artifacts: []Artifact{record}}); err != nil {
+		if err := validateArtifactRecord(record); err != nil {
 			return err
 		}
 	}
@@ -755,22 +914,19 @@ func mergeText(old, added []Text) ([]Text, error) {
 	return old, nil
 }
 
-// upsert updates existing items or appends new ones, placing every updated item
+// upsertKey updates existing items or appends new ones, placing every updated item
 // at the end so slice order reflects the last occurrence.
-func upsert[T any](old, added []T, key func(T) string) []T {
+func upsertKey[T any, K comparable](old, added []T, key func(T) K) []T {
 	if len(added) == 0 {
 		return old
 	}
-	addedKeys := make(map[string]bool, len(added))
-	lastIdx := make(map[string]int, len(added))
+	lastIdx := make(map[K]int, len(added))
 	for i, item := range added {
-		k := key(item)
-		addedKeys[k] = true
-		lastIdx[k] = i
+		lastIdx[key(item)] = i
 	}
 	out := make([]T, 0, len(old)+len(added))
 	for _, item := range old {
-		if !addedKeys[key(item)] {
+		if _, replaced := lastIdx[key(item)]; !replaced {
 			out = append(out, item)
 		}
 	}
@@ -782,6 +938,20 @@ func upsert[T any](old, added []T, key func(T) string) []T {
 	return out
 }
 
+func saturatingAddInt(a, b int) int {
+	if a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	return a + b
+}
+
+func nextFailureSeq(cur int64) int64 {
+	if cur >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return cur + 1
+}
+
 func ensureFailureSeqs(failures []Failure) int64 {
 	var nextSeq int64
 	for _, f := range failures {
@@ -791,7 +961,7 @@ func ensureFailureSeqs(failures []Failure) int64 {
 	}
 	for i := range failures {
 		if !failures[i].Aggregate && failures[i].Seq == 0 {
-			nextSeq++
+			nextSeq = nextFailureSeq(nextSeq)
 			failures[i].Seq = nextSeq
 		}
 	}
@@ -805,15 +975,19 @@ func upsertFailures(old, added []Failure) []Failure {
 		return out
 	}
 	for i := range out {
-		out[i].Members = slices.Clone(out[i].Members)
+		if len(out[i].Members) > 0 {
+			out[i].Members = slices.Clone(out[i].Members)
+		}
 	}
 	for _, item := range added {
-		item.Members = slices.Clone(item.Members)
+		if len(item.Members) > 0 {
+			item.Members = slices.Clone(item.Members)
+		}
 		idx := slices.IndexFunc(out, func(f Failure) bool { return f.Fingerprint == item.Fingerprint })
 		if idx >= 0 {
 			prev := out[idx]
 			if !item.Aggregate && !prev.Aggregate {
-				item.Count = prev.occurrences() + item.occurrences()
+				item.Count = saturatingAddInt(prev.occurrences(), item.occurrences())
 			}
 			out = append(out[:idx], out[idx+1:]...)
 		} else if !item.Aggregate {
@@ -823,7 +997,7 @@ func upsertFailures(old, added []Failure) []Failure {
 				}
 				if mi := slices.IndexFunc(out[ai].Members, func(m FailureMember) bool { return m.Fingerprint == item.Fingerprint }); mi >= 0 {
 					m := out[ai].Members[mi]
-					item.Count = m.occurrences() + item.occurrences()
+					item.Count = saturatingAddInt(m.occurrences(), item.occurrences())
 					out[ai].Members = append(out[ai].Members[:mi], out[ai].Members[mi+1:]...)
 					out[ai].Count -= m.occurrences()
 					if m.Interrupted {
@@ -843,7 +1017,7 @@ func upsertFailures(old, added []Failure) []Failure {
 		if item.Aggregate {
 			out = append([]Failure{item}, out...)
 		} else {
-			nextSeq++
+			nextSeq = nextFailureSeq(nextSeq)
 			item.Seq = nextSeq
 			out = append(out, item)
 		}
@@ -870,7 +1044,8 @@ func refreshAggregateExcerpt(agg *Failure) {
 	}
 	agg.Command = latest.Command
 	agg.Cwd = ""
-	agg.Source = "checkpoint:aggregate:" + latest.Fingerprint
+	const aggPrefix = "checkpoint:aggregate:"
+	agg.Source = aggPrefix + textutil.Prefix(latest.Fingerprint, MaxTextBytes-len(aggPrefix))
 	if ex, err := Observe(latest.Preview, MaxTextBytes); err == nil {
 		agg.Output = ex
 	}
@@ -1109,39 +1284,228 @@ func digest(s string) bool {
 	return true
 }
 
-func (s State) validate() error {
-	if s.Version != Version {
-		return fmt.Errorf("unsupported checkpoint version %d", s.Version)
+func checkTextField(field string) error {
+	if len(field) > MaxTextBytes || !utf8.ValidString(field) {
+		return fmt.Errorf("invalid or oversized checkpoint text")
 	}
+	return nil
+}
+
+func checkTextFields(fields ...string) error {
+	for _, field := range fields {
+		if err := checkTextField(field); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateTextRecord(item Text) error {
+	if item.Source == "" || strings.TrimSpace(item.Content) == "" {
+		return fmt.Errorf("checkpoint text requires source and content")
+	}
+	return checkTextFields(item.Source, item.Content)
+}
+
+func validateVerificationRecord(e verification.Evidence) error {
+	if e.Check == "" || e.Command == "" || e.Cwd == "" || e.Started.IsZero() || e.Finished.Before(e.Started) || e.ExitCode == nil && e.Error == "" {
+		return fmt.Errorf("invalid historical verification evidence")
+	}
+	return checkTextFields(e.Check, e.Command, e.Cwd, e.Version, e.Error, e.InvocationID, e.ToolCallID)
+}
+
+func validateFailureRecord(f Failure, unique func(kind, key string) error) error {
+	if f.Fingerprint == "" || f.Source == "" || f.Tool == "" || !digest(f.Output.SHA256) || f.Output.Bytes < len(f.Output.Head)+len(f.Output.Tail) {
+		return fmt.Errorf("invalid checkpoint failure observation")
+	}
+	if f.Seq < 0 || f.Count < 0 || f.ConfirmedCount < 0 || f.InterruptedCount < 0 {
+		return fmt.Errorf("invalid checkpoint failure counts")
+	}
+	if f.Aggregate {
+		if f.Fingerprint != AggregateFailureFingerprint || f.Interrupted || f.ConfirmedCount+f.InterruptedCount == 0 || f.Count < f.ConfirmedCount+f.InterruptedCount {
+			return fmt.Errorf("invalid checkpoint aggregate failure")
+		}
+		var memberConfirmed, memberInterrupted, memberOccurrences int
+		for _, m := range f.Members {
+			if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 || m.Seq < 0 {
+				return fmt.Errorf("invalid checkpoint aggregate member")
+			}
+			if err := checkTextFields(m.Fingerprint, m.Tool, m.Command, m.Preview); err != nil {
+				return err
+			}
+			if unique != nil {
+				if err := unique("failure", m.Fingerprint); err != nil {
+					return err
+				}
+			}
+			if m.Interrupted {
+				memberInterrupted++
+			} else {
+				memberConfirmed++
+			}
+			memberOccurrences = saturatingAddInt(memberOccurrences, m.occurrences())
+		}
+		if memberConfirmed != f.ConfirmedCount || memberInterrupted != f.InterruptedCount || memberOccurrences != f.Count {
+			return fmt.Errorf("checkpoint aggregate counts do not match members")
+		}
+		if f.ExcerptFingerprint != "" {
+			if err := checkTextField(f.ExcerptFingerprint); err != nil {
+				return err
+			}
+			if !slices.ContainsFunc(f.Members, func(m FailureMember) bool { return m.Fingerprint == f.ExcerptFingerprint }) {
+				return fmt.Errorf("checkpoint aggregate excerpt fingerprint is not an unresolved member")
+			}
+		}
+	} else {
+		if f.Fingerprint == AggregateFailureFingerprint {
+			return fmt.Errorf("reserved checkpoint aggregate failure fingerprint")
+		}
+		if f.ExcerptFingerprint != "" || f.ConfirmedCount != 0 || f.InterruptedCount != 0 || len(f.Members) != 0 {
+			return fmt.Errorf("non-aggregate checkpoint failure carries aggregate counts")
+		}
+	}
+	if f.Output.Tail == "" && f.Output.Bytes != len(f.Output.Head) || f.Output.Tail != "" && f.Output.Bytes <= len(f.Output.Head)+len(f.Output.Tail) {
+		return fmt.Errorf("inconsistent checkpoint excerpt bounds")
+	}
+	if f.Output.Tail == "" {
+		sum := sha256.Sum256([]byte(f.Output.Head))
+		if hex.EncodeToString(sum[:]) != f.Output.SHA256 {
+			return fmt.Errorf("checkpoint excerpt digest mismatch")
+		}
+	}
+	if err := checkTextFields(f.Fingerprint, f.Source, f.Tool, f.Command, f.Cwd, f.Output.Head, f.Output.Tail, f.Output.SHA256); err != nil {
+		return err
+	}
+	if unique != nil {
+		if err := unique("failure", f.Fingerprint); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePendingRecord(p PendingCall) error {
+	if p.ID == "" || p.Tool == "" || !digest(p.ArgumentsSHA256) {
+		return fmt.Errorf("invalid pending checkpoint call")
+	}
+	return checkTextFields(p.ID, p.Tool, p.ArgumentsSHA256)
+}
+
+func validateJobRecord(j Job) error {
+	if j.ID == "" || j.Started.IsZero() || j.Command == "" {
+		return fmt.Errorf("checkpoint job requires identity and command")
+	}
+	if j.PID < 0 || j.PGID < 0 {
+		return fmt.Errorf("checkpoint job process identity must be non-negative")
+	}
+	if !j.Deadline.IsZero() && j.Unlimited {
+		return fmt.Errorf("checkpoint job cannot set both deadline and unlimited")
+	}
+	switch j.Status {
+	case Running, Unknown:
+		if j.ExitCode != nil || j.Error != "" || j.Delivered || j.OutputReceipt != "" {
+			return fmt.Errorf("unfinished checkpoint job claims a delivered result")
+		}
+	case Done:
+		if j.ExitCode == nil && j.Error == "" {
+			return fmt.Errorf("finished checkpoint job has no result")
+		}
+		if !j.Delivered && j.OutputReceipt != "" {
+			return fmt.Errorf("undelivered checkpoint job claims an output receipt")
+		}
+	default:
+		return fmt.Errorf("unknown checkpoint job status")
+	}
+	return checkTextFields(j.ID, j.InvocationID, j.Command, j.Cwd, j.OutputFile, j.OutputID, j.OutputReceipt, j.ProcessStarted, j.Error)
+}
+
+func validateArtifactRecord(a Artifact) error {
+	switch a.Kind {
+	case "image", "tool_output", "transcript", "workspace_path":
+	default:
+		return fmt.Errorf("unknown checkpoint artifact kind")
+	}
+	if a.Path == "" || a.Source == "" || a.SHA256 != "" && !digest(a.SHA256) {
+		return fmt.Errorf("invalid checkpoint artifact reference")
+	}
+	return checkTextFields(a.Kind, a.Path, a.Source, a.SHA256, a.MediaType)
+}
+
+func (s State) validateLimits() error {
 	if len(s.Constraints)+len(s.Decisions)+len(s.Verification)+len(s.Failures)+len(s.Pending)+len(s.Jobs)+len(s.Artifacts) > MaxEntries {
 		return fmt.Errorf("checkpoint exceeds %d entries", MaxEntries)
 	}
-	bytes := 0
-	text := func(fields ...string) error {
-		for _, field := range fields {
-			if len(field) > MaxTextBytes || !utf8.ValidString(field) {
-				return fmt.Errorf("invalid or oversized checkpoint text")
-			}
-			bytes += len(field)
-			if bytes > MaxBytes {
+	total := 0
+	add := func(fields ...string) error {
+		for _, f := range fields {
+			total += len(f)
+			if total > MaxBytes {
 				return fmt.Errorf("checkpoint exceeds %d text bytes", MaxBytes)
 			}
 		}
 		return nil
 	}
-	sources := make(map[string]string)
 	for _, list := range [][]Text{s.Constraints, s.Decisions} {
 		for _, item := range list {
-			if item.Source == "" || strings.TrimSpace(item.Content) == "" {
-				return fmt.Errorf("checkpoint text requires source and content")
+			if err := add(item.Source, item.Content); err != nil {
+				return err
 			}
-			if err := text(item.Source, item.Content); err != nil {
+		}
+	}
+	for _, e := range s.Verification {
+		if err := add(e.Check, e.Command, e.Cwd, e.Version, e.Error, e.InvocationID, e.ToolCallID); err != nil {
+			return err
+		}
+	}
+	for _, f := range s.Failures {
+		if f.Aggregate {
+			for _, m := range f.Members {
+				if err := add(m.Fingerprint, m.Tool, m.Command, m.Preview); err != nil {
+					return err
+				}
+			}
+			if f.ExcerptFingerprint != "" {
+				if err := add(f.ExcerptFingerprint); err != nil {
+					return err
+				}
+			}
+		}
+		if err := add(f.Fingerprint, f.Source, f.Tool, f.Command, f.Cwd, f.Output.Head, f.Output.Tail, f.Output.SHA256); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.Pending {
+		if err := add(p.ID, p.Tool, p.ArgumentsSHA256); err != nil {
+			return err
+		}
+	}
+	for _, j := range s.Jobs {
+		if err := add(j.ID, j.InvocationID, j.Command, j.Cwd, j.OutputFile, j.OutputID, j.OutputReceipt, j.ProcessStarted, j.Error); err != nil {
+			return err
+		}
+	}
+	for _, a := range s.Artifacts {
+		if err := add(a.Kind, a.Path, a.Source, a.SHA256, a.MediaType); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s State) validateStructure() error {
+	if s.Version != Version {
+		return fmt.Errorf("unsupported checkpoint version %d", s.Version)
+	}
+	sources := make(map[string]struct{}, len(s.Constraints)+len(s.Decisions))
+	for _, list := range [][]Text{s.Constraints, s.Decisions} {
+		for _, item := range list {
+			if err := validateTextRecord(item); err != nil {
 				return err
 			}
 			if _, ok := sources[item.Source]; ok {
 				return fmt.Errorf("duplicate checkpoint text source")
 			}
-			sources[item.Source] = item.Content
+			sources[item.Source] = struct{}{}
 		}
 	}
 	if s.ActiveTask != nil {
@@ -1156,20 +1520,17 @@ func (s State) validate() error {
 			return fmt.Errorf("active task is not a preserved instruction source")
 		}
 	}
-	seen := make(map[string]bool)
+	seen := make(map[string]struct{})
 	unique := func(kind, key string) error {
 		key = kind + "\x00" + key
-		if seen[key] {
+		if _, ok := seen[key]; ok {
 			return fmt.Errorf("duplicate checkpoint %s key", kind)
 		}
-		seen[key] = true
+		seen[key] = struct{}{}
 		return nil
 	}
 	for _, e := range s.Verification {
-		if e.Check == "" || e.Command == "" || e.Cwd == "" || e.Started.IsZero() || e.Finished.Before(e.Started) || e.ExitCode == nil && e.Error == "" {
-			return fmt.Errorf("invalid historical verification evidence")
-		}
-		if err := text(e.Check, e.Command, e.Cwd, e.Version, e.Error, e.InvocationID, e.ToolCallID); err != nil {
+		if err := validateVerificationRecord(e); err != nil {
 			return err
 		}
 		if err := unique("verification", e.Check); err != nil {
@@ -1177,74 +1538,12 @@ func (s State) validate() error {
 		}
 	}
 	for _, f := range s.Failures {
-		if f.Fingerprint == "" || f.Source == "" || f.Tool == "" || !digest(f.Output.SHA256) || f.Output.Bytes < len(f.Output.Head)+len(f.Output.Tail) {
-			return fmt.Errorf("invalid checkpoint failure observation")
-		}
-		if f.Seq < 0 || f.Count < 0 || f.ConfirmedCount < 0 || f.InterruptedCount < 0 {
-			return fmt.Errorf("invalid checkpoint failure counts")
-		}
-		if f.Aggregate {
-			if f.Fingerprint != AggregateFailureFingerprint || f.Interrupted || f.ConfirmedCount+f.InterruptedCount == 0 || f.Count < f.ConfirmedCount+f.InterruptedCount {
-				return fmt.Errorf("invalid checkpoint aggregate failure")
-			}
-			var memberConfirmed, memberInterrupted, memberOccurrences int
-			for _, m := range f.Members {
-				if m.Fingerprint == "" || m.Fingerprint == AggregateFailureFingerprint || m.Count < 0 || m.Seq < 0 {
-					return fmt.Errorf("invalid checkpoint aggregate member")
-				}
-				if err := text(m.Fingerprint, m.Tool, m.Command, m.Preview); err != nil {
-					return err
-				}
-				if err := unique("failure", m.Fingerprint); err != nil {
-					return err
-				}
-				if m.Interrupted {
-					memberInterrupted++
-				} else {
-					memberConfirmed++
-				}
-				memberOccurrences += m.occurrences()
-			}
-			if memberConfirmed != f.ConfirmedCount || memberInterrupted != f.InterruptedCount || memberOccurrences != f.Count {
-				return fmt.Errorf("checkpoint aggregate counts do not match members")
-			}
-			if f.ExcerptFingerprint != "" {
-				if err := text(f.ExcerptFingerprint); err != nil {
-					return err
-				}
-				if !slices.ContainsFunc(f.Members, func(m FailureMember) bool { return m.Fingerprint == f.ExcerptFingerprint }) {
-					return fmt.Errorf("checkpoint aggregate excerpt fingerprint is not an unresolved member")
-				}
-			}
-		} else {
-			if f.Fingerprint == AggregateFailureFingerprint {
-				return fmt.Errorf("reserved checkpoint aggregate failure fingerprint")
-			}
-			if f.ExcerptFingerprint != "" || f.ConfirmedCount != 0 || f.InterruptedCount != 0 || len(f.Members) != 0 {
-				return fmt.Errorf("non-aggregate checkpoint failure carries aggregate counts")
-			}
-		}
-		if f.Output.Tail == "" && f.Output.Bytes != len(f.Output.Head) || f.Output.Tail != "" && f.Output.Bytes <= len(f.Output.Head)+len(f.Output.Tail) {
-			return fmt.Errorf("inconsistent checkpoint excerpt bounds")
-		}
-		if f.Output.Tail == "" {
-			sum := sha256.Sum256([]byte(f.Output.Head))
-			if hex.EncodeToString(sum[:]) != f.Output.SHA256 {
-				return fmt.Errorf("checkpoint excerpt digest mismatch")
-			}
-		}
-		if err := text(f.Fingerprint, f.Source, f.Tool, f.Command, f.Cwd, f.Output.Head, f.Output.Tail, f.Output.SHA256); err != nil {
-			return err
-		}
-		if err := unique("failure", f.Fingerprint); err != nil {
+		if err := validateFailureRecord(f, unique); err != nil {
 			return err
 		}
 	}
 	for _, p := range s.Pending {
-		if p.ID == "" || p.Tool == "" || !digest(p.ArgumentsSHA256) {
-			return fmt.Errorf("invalid pending checkpoint call")
-		}
-		if err := text(p.ID, p.Tool, p.ArgumentsSHA256); err != nil {
+		if err := validatePendingRecord(p); err != nil {
 			return err
 		}
 		if err := unique("pending", p.ID); err != nil {
@@ -1252,52 +1551,23 @@ func (s State) validate() error {
 		}
 	}
 	for _, j := range s.Jobs {
-		if j.ID == "" || j.Started.IsZero() || j.Command == "" {
-			return fmt.Errorf("checkpoint job requires identity and command")
-		}
-		if j.PID < 0 || j.PGID < 0 {
-			return fmt.Errorf("checkpoint job process identity must be non-negative")
-		}
-		if !j.Deadline.IsZero() && j.Unlimited {
-			return fmt.Errorf("checkpoint job cannot set both deadline and unlimited")
-		}
-		switch j.Status {
-		case Running, Unknown:
-			if j.ExitCode != nil || j.Error != "" || j.Delivered || j.OutputReceipt != "" {
-				return fmt.Errorf("unfinished checkpoint job claims a delivered result")
-			}
-		case Done:
-			if j.ExitCode == nil && j.Error == "" {
-				return fmt.Errorf("finished checkpoint job has no result")
-			}
-			if !j.Delivered && j.OutputReceipt != "" {
-				return fmt.Errorf("undelivered checkpoint job claims an output receipt")
-			}
-		default:
-			return fmt.Errorf("unknown checkpoint job status")
-		}
-		if err := text(j.ID, j.InvocationID, j.Command, j.Cwd, j.OutputFile, j.OutputID, j.OutputReceipt, j.ProcessStarted, j.Error); err != nil {
+		if err := validateJobRecord(j); err != nil {
 			return err
 		}
 		if err := unique("job", jobKey(j)); err != nil {
 			return err
 		}
 	}
-	for _, a := range s.Artifacts {
-		switch a.Kind {
-		case "image", "tool_output", "transcript", "workspace_path":
-		default:
-			return fmt.Errorf("unknown checkpoint artifact kind")
-		}
-		if a.Path == "" || a.Source == "" || a.SHA256 != "" && !digest(a.SHA256) {
-			return fmt.Errorf("invalid checkpoint artifact reference")
-		}
-		if err := text(a.Kind, a.Path, a.Source, a.SHA256, a.MediaType); err != nil {
-			return err
-		}
-		b, _ := json.Marshal(a)
-		if err := unique("artifact", string(b)); err != nil {
-			return err
+	if len(s.Artifacts) > 0 {
+		seenArtifacts := make(map[Artifact]struct{}, len(s.Artifacts))
+		for _, a := range s.Artifacts {
+			if err := validateArtifactRecord(a); err != nil {
+				return err
+			}
+			if _, ok := seenArtifacts[a]; ok {
+				return fmt.Errorf("duplicate checkpoint artifact key")
+			}
+			seenArtifacts[a] = struct{}{}
 		}
 	}
 	if s.Evictions != nil {
@@ -1306,4 +1576,11 @@ func (s State) validate() error {
 		}
 	}
 	return nil
+}
+
+func (s State) validate() error {
+	if err := s.validateStructure(); err != nil {
+		return err
+	}
+	return s.validateLimits()
 }

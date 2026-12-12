@@ -716,6 +716,7 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 
 	var msg Message
 	msg.Role = "assistant"
+	var contentBuf, refusalBuf strings.Builder
 	var usage Usage
 	type acc struct {
 		id   string
@@ -763,12 +764,14 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 			if msg.FinishReason != "" && (ch.Delta.Content != "" || len(ch.Delta.ToolCalls) > 0 || ch.Delta.Refusal != "" || ch.Delta.ReasoningContent != "" || ch.FinishReason != "" && ch.FinishReason != msg.FinishReason) {
 				return protocolError("chat", "delta after choice finished")
 			}
-			msg.Refusal += ch.Delta.Refusal
+			if ch.Delta.Refusal != "" {
+				refusalBuf.WriteString(ch.Delta.Refusal)
+			}
 			if ch.FinishReason != "" {
 				msg.FinishReason = ch.FinishReason
 			}
 			if ch.Delta.Content != "" {
-				msg.Content += ch.Delta.Content
+				contentBuf.WriteString(ch.Delta.Content)
 				if onText != nil {
 					onText(ch.Delta.Content)
 				}
@@ -814,6 +817,8 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 	if !sawDone {
 		return protocolError("chat", "stream ended without [DONE]")
 	}
+	msg.Content = contentBuf.String()
+	msg.Refusal = refusalBuf.String()
 	for _, idx := range order {
 		a := accs[idx]
 		msg.ToolCalls = append(msg.ToolCalls, ToolCall{
@@ -930,6 +935,7 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 
 	var msg Message
 	msg.Role = "assistant"
+	var contentBuf, refusalBuf strings.Builder
 	var usage Usage
 	type acc struct {
 		callID       string
@@ -1010,10 +1016,12 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 		}
 		switch ev.Type {
 		case "response.refusal.delta":
-			msg.Refusal += ev.Delta
+			if ev.Delta != "" {
+				refusalBuf.WriteString(ev.Delta)
+			}
 		case "response.output_text.delta":
 			if ev.Delta != "" {
-				msg.Content += ev.Delta
+				contentBuf.WriteString(ev.Delta)
 				if onText != nil {
 					onText(ev.Delta)
 				}
@@ -1119,13 +1127,11 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 			}
 			if ev.Item.Type == "message" {
 				for _, part := range ev.Item.Content {
-					if part.Text != "" && !strings.Contains(msg.Content, part.Text) {
+					if part.Text != "" && contentBuf.Len() == 0 {
 						// Text already arrived via deltas; only fill if missing.
-						if msg.Content == "" {
-							msg.Content += part.Text
-							if onText != nil {
-								onText(part.Text)
-							}
+						contentBuf.WriteString(part.Text)
+						if onText != nil {
+							onText(part.Text)
 						}
 					}
 				}
@@ -1158,9 +1164,9 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 				case "function_call":
 					msg.ToolCalls = append(msg.ToolCalls, ToolCall{ID: out.CallID, Type: "function", Function: FunctionCall{Name: out.Name, Arguments: out.Arguments}})
 				case "message":
-					if msg.Content == "" {
+					if contentBuf.Len() == 0 {
 						for _, part := range out.Content {
-							msg.Content += part.Text
+							contentBuf.WriteString(part.Text)
 						}
 					}
 				}
@@ -1204,5 +1210,7 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 		}
 		msg.ToolCalls = append(msg.ToolCalls, ToolCall{ID: a.callID, Type: "function", Function: FunctionCall{Name: a.name, Arguments: a.args.String()}})
 	}
+	msg.Content = contentBuf.String()
+	msg.Refusal = refusalBuf.String()
 	return completeStream("responses", msg, usage, onDone)
 }
