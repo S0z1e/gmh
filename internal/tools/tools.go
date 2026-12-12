@@ -810,6 +810,12 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			return ToolResult{Text: out}, err
 		}
 		return ToolResult{Text: out, Detail: diffDetail(removed, a.NewText)}, nil
+	case ApplyPatchTool:
+		a, err := decodeToolArgs[ApplyPatchArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return e.ApplyPatch(ctx, a)
 	case "bash":
 		a, err := decodeToolArgs[BashArgs](name, argsJSON)
 		if err != nil {

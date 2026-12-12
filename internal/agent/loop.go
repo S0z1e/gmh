@@ -332,6 +332,16 @@ func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
 			return true
 		}
 	}
+	if name == tools.ApplyPatchTool && c.Exec != nil {
+		var args tools.ApplyPatchArgs
+		if json.Unmarshal([]byte(req.Arguments), &args) == nil {
+			for _, p := range tools.PatchTargetPaths(args.Patch) {
+				if tools.IsProtectedWorkspacePath(c.Exec.Root, p) {
+					return true
+				}
+			}
+		}
+	}
 	if mode == approvalmode.Auto {
 		return false
 	}

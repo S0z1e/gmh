@@ -31,9 +31,10 @@ func (m ToolMode) Valid() bool {
 // can never be one of these names (registration rejects collisions
 // with built-ins), so filtering by name is exact.
 var planDroppedTools = map[string]bool{
-	"write": true,
-	"edit":  true,
-	"bash":  true,
+	"write":       true,
+	"edit":        true,
+	"apply_patch": true,
+	"bash":        true,
 }
 
 // ToolsForMode returns the tools offered in mode m, as a new slice
