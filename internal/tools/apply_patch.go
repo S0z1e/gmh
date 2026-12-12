@@ -445,6 +445,18 @@ func (e *Executor) ApplyPatch(ctx context.Context, a ApplyPatchArgs) (ToolResult
 	}
 
 	// Phase 2: commit all validated operations to disk.
+	if e.Undo != nil {
+		for _, st := range staged {
+			if abs, rerr := e.resolve(st.op.path); rerr == nil {
+				e.Undo.RecordBeforeModify(abs)
+			}
+			if st.op.moveTo != "" {
+				if abs, rerr := e.resolve(st.op.moveTo); rerr == nil {
+					e.Undo.RecordBeforeModify(abs)
+				}
+			}
+		}
+	}
 	var summary []string
 	for _, st := range staged {
 		switch st.op.kind {

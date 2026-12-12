@@ -115,6 +115,8 @@ type Executor struct {
 	Todos *TodoStore
 	// WebSearchConfig configures the optional websearch backend.
 	WebSearchConfig *WebSearchConfig
+	// Undo records pre-modification file snapshots per turn for /undo rollback.
+	Undo *UndoStack
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -827,6 +829,11 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		if err != nil {
 			return ToolResult{}, err
 		}
+		if e.Undo != nil {
+			if abs, rerr := e.resolve(a.Path); rerr == nil {
+				e.Undo.RecordBeforeModify(abs)
+			}
+		}
 		out, err := e.write(a, target)
 		if err != nil {
 			return ToolResult{Text: out}, err
@@ -850,6 +857,11 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 				return ToolResult{}, err
 			}
 			defer target.Close()
+		}
+		if e.Undo != nil {
+			if abs, rerr := e.resolve(a.Path); rerr == nil {
+				e.Undo.RecordBeforeModify(abs)
+			}
 		}
 		removed := a.OldText
 		if a.StartLine > 0 {

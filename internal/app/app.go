@@ -233,6 +233,8 @@ type App struct {
 	Plugins *plugins.Registry
 	// Hooks runs optional declarative shell hooks configured in config.json.
 	Hooks *hooks.Runner
+	// Undo holds per-turn file snapshots for /undo rollback.
+	Undo *tools.UndoStack
 	// MCP manages connected Model Context Protocol servers (nil = none configured).
 	MCP *mcp.Manager
 	// LSP manages lazily started language servers for this workspace.
@@ -473,7 +475,9 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		return nil, fmt.Errorf("compile hooks: %w", err)
 	}
 	a.Hooks = hookRunner
-	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore, WebSearchConfig: cfg.WebSearch}
+	undoStack := &tools.UndoStack{}
+	a.Undo = undoStack
+	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore, WebSearchConfig: cfg.WebSearch, Undo: undoStack}
 	if trusted {
 		executor.Guidance = guidance.ForWorkspace(identity)
 	}
@@ -1336,6 +1340,18 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		r.Print("Renamed session %s → %s.", old, newID)
 		return false
 	}
+	if line == "/undo" {
+		paths, err := r.App.Undo.UndoLastTurn()
+		if err != nil {
+			r.Print("[error] %v", err)
+			return false
+		}
+		r.Print("Undid last turn (%d file(s) restored):", len(paths))
+		for _, p := range paths {
+			r.Print("  %s", p)
+		}
+		return false
+	}
 	if line == "/rollback" || strings.HasPrefix(line, "/rollback ") {
 		arg := strings.TrimSpace(strings.TrimPrefix(line, "/rollback"))
 		n := 1
@@ -1645,6 +1661,9 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 	r.App.PendingFiles = nil
 	r.App.History = append(r.App.History, userMsg)
 	r.Turns++
+	if r.App.Undo != nil {
+		r.App.Undo.BeginTurn()
+	}
 	// Context hooks retain their explicit, transient rewrite semantics.
 	// The harness snapshot is appended afterwards, so mode and plugin state
 	// no longer change the system prefix or disappear on the next turn.
