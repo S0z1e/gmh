@@ -15,7 +15,6 @@ import (
 	"minimalharness/internal/agent"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/textutil"
-	"minimalharness/internal/tools"
 )
 
 // Request is one line from the GUI. ID is echoed in the response when
@@ -151,13 +150,9 @@ type Event struct {
 	Mode               string                      `json:"mode,omitempty"`
 	Root               string                      `json:"root,omitempty"`
 	MaxSteps           *int                        `json:"max_steps,omitempty"`
-	Resumed            bool                        `json:"resumed,omitempty"`
-	Messages           int                         `json:"messages,omitempty"`
-	ResumedMessage     string                      `json:"resumed_message,omitempty"`
-	RecoveredJobs      []tools.RecoveredJob        `json:"recovered_jobs,omitempty"`
-	RecoveryNotices    []string                    `json:"recovery_notices,omitempty"`
-	OrphanedJobs       []tools.OrphanedSessionJobs `json:"orphaned_jobs,omitempty"`
-	OrphanedJobsNotice string                      `json:"orphaned_jobs_notice,omitempty"`
+	Resumed        bool   `json:"resumed,omitempty"`
+	Messages       int    `json:"messages,omitempty"`
+	ResumedMessage string `json:"resumed_message,omitempty"`
 	// ReplayLog is durable-log health on ready: ok, capped, or failed.
 	ReplayLog string `json:"replay_log,omitempty"`
 	// text_delta, background_wait, turn_started: the text.

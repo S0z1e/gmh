@@ -108,13 +108,6 @@ func main() {
 	if a.ResumedMessage != "" {
 		fmt.Println(a.ResumedMessage)
 	}
-	if notice := a.OrphanedNotice(); notice != "" {
-		if *printMode != "" {
-			fmt.Fprintln(os.Stderr, notice)
-		} else {
-			fmt.Println(notice)
-		}
-	}
 
 	// Plain renderer: the CLI is one consumer of the loop's event stream.
 	// It prints streamed text as it arrives and ends the line at the next

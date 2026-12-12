@@ -17,7 +17,7 @@ func StartInvestigation(cmd *exec.Cmd) (func() error, error) {
 		return nil, err
 	}
 	return func() error {
-		err := stopBashProcessGroup(cmd)
+		err := killProcessTree(cmd)
 		if errors.Is(err, os.ErrProcessDone) {
 			return nil
 		}

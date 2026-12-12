@@ -223,15 +223,7 @@ type App struct {
 	Provider string
 	// ResumedMessage is non-empty when --resume loaded a session.
 	ResumedMessage string
-	// RecoveredJobs summarizes any retained background jobs inspected while
-	// reopening the current session.
-	RecoveredJobs []tools.RecoveredJob
-	// OrphanedJobs summarizes running background jobs in other unsupervised
-	// sessions of the same workspace, and OrphanedJobsNotice formats them.
-	OrphanedJobs       []tools.OrphanedSessionJobs
-	OrphanedJobsNotice string
-	// TUITheme is the resolved TUI theme name: HARNESS_TUI_THEME,
-	// else the config file, else "" (the default theme).
+	// TUITheme is the resolved TUI theme name.
 	TUITheme string
 	// PendingImages are images attached for the next turn (/image,
 	// -image, RPC attach_image). runOnce moves them onto the task
@@ -261,11 +253,9 @@ type App struct {
 	// previous writer is closed. The RPC server commits the outgoing replay
 	// boundary there, while this process still holds the lease.
 	beforeSessionRelease func(oldID, newID string)
-	noticesMu            sync.Mutex
-	onEventFn            func(agent.Event)
-	pendingNotices       []tools.JobNotice
-	heartbeatWarnings    *session.HeartbeatWarnings
-	RecoveryNotices      []string
+	noticesMu         sync.Mutex
+	onEventFn         func(agent.Event)
+	heartbeatWarnings *session.HeartbeatWarnings
 }
 
 // StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
@@ -495,7 +485,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	// and LoadSession, which reset it alongside the audit hook).
 	executor.OutputDir = store.OutputDir()
 	executor.OutputID = store.OutputID()
-	executor.JobsDir = store.JobsDir()
 	executor.SwitchSession(store.ID)
 	if p.BashTimeoutSeconds > 0 {
 		executor.BashTimeout = time.Duration(p.BashTimeoutSeconds) * time.Second
@@ -508,7 +497,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		executor.BashTimeout = time.Duration(*cfg.BashTimeoutSeconds) * time.Second
 	}
 	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
-	executor.SetOnNotice(a.handleJobNotice)
 
 	// Background threshold: flag wins, else env, else config, else 120s default.
 	// 0 disables backgrounding; -p disables it outright.
@@ -635,12 +623,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	// Images stored in a resumed session carry only paths; re-read
 	// their bytes now, while the executor exists.
 	a.hydrateImages(a.History)
-	if p.Resume != "" {
-		if err := a.recoverSessionJobs(store, a.History); err != nil {
-			return nil, err
-		}
-	}
-	a.RefreshOrphanedJobs()
 	// -image attachments fail the run when a file cannot be loaded.
 	for _, p := range p.Images {
 		if _, err := a.AttachImage(p); err != nil {
@@ -700,133 +682,6 @@ func (a *App) StartHeartbeatNotices(emit func(agent.Event)) func() {
 	return a.heartbeatWarnings.Start(func(w session.HeartbeatWarning) {
 		emit(agent.Event{Kind: agent.EventNotice, SessionID: w.SessionID, Text: w.String(), Err: w.Err})
 	})
-}
-
-func (a *App) handleJobNotice(n tools.JobNotice) {
-	if a == nil || n.Message == "" {
-		return
-	}
-	a.noticesMu.Lock()
-	onEvent := a.onEventFn
-	if onEvent == nil && a.Cfg != nil {
-		onEvent = a.Cfg.OnEvent
-	}
-	if onEvent == nil {
-		a.pendingNotices = append(a.pendingNotices, n)
-	}
-	a.noticesMu.Unlock()
-	if onEvent != nil {
-		onEvent(agent.Event{Kind: agent.EventNotice, SessionID: n.SessionID, JobID: n.JobID, Text: n.Message, Err: n.Err})
-	}
-}
-
-// DrainPendingNotices returns and clears any queued job notices collected before
-// an event consumer was attached.
-func (a *App) DrainPendingNotices() []tools.JobNotice {
-	if a == nil {
-		return nil
-	}
-	a.noticesMu.Lock()
-	defer a.noticesMu.Unlock()
-	out := a.pendingNotices
-	a.pendingNotices = nil
-	return out
-}
-
-func (a *App) collectRecoveryNotices(exec *tools.Executor, sessionID string) ([]string, string) {
-	if exec == nil {
-		return nil, ""
-	}
-	notices := exec.DrainRecoveryNotices(sessionID)
-	if len(notices) == 0 {
-		return nil, ""
-	}
-	msgs := make([]string, 0, len(notices))
-	var b strings.Builder
-	for _, n := range notices {
-		msgs = append(msgs, n.Message)
-		fmt.Fprintf(&b, "\nwarning: %s", n.Message)
-	}
-	a.noticesMu.Lock()
-	a.pendingNotices = append(a.pendingNotices, notices...)
-	a.noticesMu.Unlock()
-	return msgs, b.String()
-}
-
-func (a *App) recoverSessionJobs(store *session.Store, history []llm.Message) error {
-	if a.Cfg == nil || a.Cfg.Exec == nil || store == nil {
-		return nil
-	}
-	recovered, err := agent.RecoverExecutorJobs(a.Cfg.Exec, store.ID, history)
-	if err != nil {
-		return err
-	}
-	a.RecoveredJobs = recovered
-	if summary := tools.FormatRecoveredJobsSummary(recovered); summary != "" {
-		a.ResumedMessage += "\n" + summary
-	}
-	notices, noticeText := a.collectRecoveryNotices(a.Cfg.Exec, store.ID)
-	a.RecoveryNotices = notices
-	a.ResumedMessage += noticeText
-	return nil
-}
-
-// RefreshOrphanedJobs scans other unsupervised sessions in the same workspace
-// for live background jobs and updates OrphanedJobs and OrphanedJobsNotice.
-func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
-	if a == nil || a.Root == "" {
-		return nil, ""
-	}
-	a.orphansMu.Lock()
-	owned := map[string]bool{}
-	if a.Store != nil {
-		id, outID := a.Store.SnapshotIDs()
-		owned[id] = true
-		owned[outID] = true
-	}
-	for retained := range a.retainedStores {
-		if retained != nil {
-			id, outID := retained.SnapshotIDs()
-			owned[id] = true
-			owned[outID] = true
-		}
-	}
-	a.orphansMu.Unlock()
-
-	sessions, err := session.ListWorkspaceSessions(a.Root)
-	var orphans []tools.OrphanedSessionJobs
-	if err == nil {
-		for _, ws := range sessions {
-			if ws.Busy || owned[ws.ID] || owned[ws.OutputID] {
-				continue
-			}
-			jobs, jerr := tools.FindOrphanedRunningJobs(ws.JobsDir, ws.OutputID, ws.OutputDir)
-			if jerr != nil || len(jobs) == 0 {
-				continue
-			}
-			orphans = append(orphans, tools.OrphanedSessionJobs{
-				SessionID: ws.ID,
-				Jobs:      jobs,
-			})
-		}
-	}
-	notice := tools.FormatOrphanedJobsNotice(orphans)
-
-	a.orphansMu.Lock()
-	a.OrphanedJobs = orphans
-	a.OrphanedJobsNotice = notice
-	a.orphansMu.Unlock()
-	return orphans, notice
-}
-
-// OrphanedNotice returns the latest formatted notice of orphaned workspace jobs.
-func (a *App) OrphanedNotice() string {
-	if a == nil {
-		return ""
-	}
-	a.orphansMu.Lock()
-	defer a.orphansMu.Unlock()
-	return a.OrphanedJobsNotice
 }
 
 // CloseContext stops commands and saves finished results...
@@ -1123,9 +978,6 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	a.PendingImages = nil
 	a.PendingFiles = nil
 	a.ResumedMessage = ""
-	a.RecoveredJobs = nil
-	a.RecoveryNotices = nil
-	_ = a.DrainPendingNotices()
 	a.resetToolMode()
 	if a.Cfg != nil {
 		a.Cfg.Session = store
@@ -1137,16 +989,13 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 		}
 		if a.Cfg.Exec != nil {
 			a.Cfg.Exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
-			a.Cfg.Exec.SetOnNotice(a.handleJobNotice)
 			// Bash output files follow the current session too.
 			a.Cfg.Exec.OutputDir = store.OutputDir()
 			a.Cfg.Exec.OutputID = store.OutputID()
-			a.Cfg.Exec.JobsDir = store.JobsDir()
 			a.Cfg.Exec.SwitchSession(store.ID)
 		}
 	}
 	a.releasePreviousSession(old, store.ID)
-	a.RefreshOrphanedJobs()
 	if fire {
 		a.fireSessionEvents(oldID, store.ID)
 	}
@@ -1215,46 +1064,9 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 	if old != nil {
 		oldID = old.ID
 	}
-	var recovered []tools.RecoveredJob
-	var recoveryNotices []string
 	resumedMsg := fmt.Sprintf("Resumed session %s (%d messages).", id, len(history))
 	if steal {
 		resumedMsg = fmt.Sprintf("Stole and resumed session %s (%d messages).", id, len(history))
-	}
-	if !reuse && a.Cfg != nil && a.Cfg.Exec != nil {
-		exec := a.Cfg.Exec
-		prevDir, prevOutID, prevJobsDir := exec.OutputDir, exec.OutputID, exec.JobsDir
-		prevAudit := exec.Audit
-		prevOnNotice := exec.OnNotice
-		exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
-		exec.SetOnNotice(a.handleJobNotice)
-		exec.OutputDir = store.OutputDir()
-		exec.OutputID = store.OutputID()
-		exec.JobsDir = store.JobsDir()
-		exec.ReacquireOutput(store.OutputDir())
-		exec.SwitchSession(store.ID)
-		var recErr error
-		recovered, recErr = agent.RecoverExecutorJobs(exec, store.ID, history)
-		if recErr != nil {
-			exec.SetAudit(prevAudit)
-			exec.SetOnNotice(prevOnNotice)
-			exec.OutputDir = prevDir
-			exec.OutputID = prevOutID
-			exec.JobsDir = prevJobsDir
-			if prevDir != "" {
-				exec.ReacquireOutput(prevDir)
-			}
-			exec.SwitchSession(oldID)
-			_ = store.Close()
-			return nil, recErr
-		}
-		if summary := tools.FormatRecoveredJobsSummary(recovered); summary != "" {
-			resumedMsg += "\n" + summary
-		}
-		var noticeText string
-		_ = a.DrainPendingNotices()
-		recoveryNotices, noticeText = a.collectRecoveryNotices(exec, store.ID)
-		resumedMsg += noticeText
 	}
 	a.orphansMu.Lock()
 	a.Store = store
@@ -1265,8 +1077,6 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 	a.PendingImages = nil
 	a.PendingFiles = nil
 	a.ResumedMessage = resumedMsg
-	a.RecoveredJobs = recovered
-	a.RecoveryNotices = recoveryNotices
 	a.resetToolMode()
 	if a.Cfg != nil {
 		a.Cfg.Session = store
@@ -1275,19 +1085,16 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 			// The cache key follows the current session.
 			a.Cfg.Client.PromptCacheKey = store.ID
 		}
-		if a.Cfg.Exec != nil && reuse {
+		if a.Cfg.Exec != nil {
 			a.Cfg.Exec.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
-			a.Cfg.Exec.SetOnNotice(a.handleJobNotice)
 			a.Cfg.Exec.OutputDir = store.OutputDir()
 			a.Cfg.Exec.OutputID = store.OutputID()
-			a.Cfg.Exec.JobsDir = store.JobsDir()
 			a.Cfg.Exec.SwitchSession(store.ID)
 		}
 	}
 	if old != store {
 		a.releasePreviousSession(old, store.ID)
 	}
-	a.RefreshOrphanedJobs()
 	a.fireSessionEvents(oldID, store.ID)
 	return history, nil
 }
@@ -1815,13 +1622,9 @@ func ParseJobsStopArg(line string) (string, bool) {
 // printJobs lists the background bash jobs of this process, oldest
 // first: id, status, elapsed time, command, and exit code once done.
 func (r *Runner) printJobs() {
-	r.App.RefreshOrphanedJobs()
 	jobs := r.App.Cfg.Exec.Jobs()
 	if len(jobs) == 0 {
 		r.Print("No background jobs.")
-		if notice := r.App.OrphanedNotice(); notice != "" {
-			r.Print("%s", notice)
-		}
 		return
 	}
 	for _, j := range jobs {
@@ -1831,11 +1634,8 @@ func (r *Runner) printJobs() {
 			cmd = cmd[:77] + "…"
 		}
 		line := fmt.Sprintf("%s  %s  %s  %s", snap.ID, snap.Status, j.Elapsed().Round(time.Second), cmd)
-		if snap.Identity.PID > 0 {
-			line += fmt.Sprintf("  pid=%d", snap.Identity.PID)
-			if snap.Adopted {
-				line += " (adopted)"
-			}
+		if snap.PID > 0 {
+			line += fmt.Sprintf("  pid=%d", snap.PID)
 		}
 		if snap.Cwd != "" {
 			line += fmt.Sprintf("  cwd=%s", snap.Cwd)
@@ -1844,21 +1644,12 @@ func (r *Runner) printJobs() {
 			line += fmt.Sprintf("  output=%s", snap.OutputFile)
 		}
 		if snap.Status == tools.JobDone {
-			if snap.Result.ExitCodeUnknown {
-				line += "  exit unavailable"
-			} else {
-				line += fmt.Sprintf("  exit %d", snap.Result.ExitCode)
-			}
+			line += fmt.Sprintf("  exit %d", snap.Result.ExitCode)
 			if snap.Result.Err != nil {
 				line += fmt.Sprintf("  (%v)", snap.Result.Err)
 			}
-		} else if (snap.Status == tools.JobUnknown || snap.WaitError != "") && snap.RecoveryNote != "" {
-			line += fmt.Sprintf("  (%s)", snap.RecoveryNote)
 		}
 		r.Print("%s", line)
-	}
-	if notice := r.App.OrphanedNotice(); notice != "" {
-		r.Print("%s", notice)
 	}
 }
 

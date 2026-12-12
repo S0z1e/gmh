@@ -77,3 +77,13 @@ func ProbeSandbox(bwrap string) error {
 	}
 	return nil
 }
+
+func (e *Executor) buildSandboxCommand(ctx context.Context, dir string, bashArgs []string) (*exec.Cmd, func(), error) {
+	bwrap := e.BwrapPath
+	if bwrap == "" {
+		bwrap = "bwrap"
+	}
+	args := append(sandboxArgs(e.Root, dir), "--")
+	args = append(args, bashArgs...)
+	return exec.CommandContext(ctx, bwrap, args...), nil, nil
+}

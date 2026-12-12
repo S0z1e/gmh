@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
 )
 
 func delegation(task string) fakeStep {
@@ -165,12 +164,11 @@ func TestRPCInvestigationExitWithPendingUsage(t *testing.T) {
 	if _, err := fmt.Sscan(string(pids), &worker, &descendant); err != nil {
 		t.Fatal(err)
 	}
-	if group, _, live := tools.ProcessIdentity(worker); !live || group != worker || worker == os.Getpid() {
-		t.Fatalf("unexpected worker PID %d, group=%d live=%t", worker, group, live)
+	if group, err := syscall.Getpgid(worker); err != nil || group != worker || worker == os.Getpid() {
+		t.Fatalf("unexpected worker PID %d, group=%d err=%v", worker, group, err)
 	}
-	group, token, live := tools.ProcessIdentity(descendant)
-	if !live || group != worker {
-		t.Fatalf("search descendant %d is outside the worker group", descendant)
+	if group, err := syscall.Getpgid(descendant); err != nil || group != worker {
+		t.Fatalf("search descendant %d is outside the worker group (group=%d err=%v)", descendant, group, err)
 	}
 	if err := syscall.Kill(worker, syscall.SIGKILL); err != nil {
 		t.Fatal(err)
@@ -184,8 +182,7 @@ func TestRPCInvestigationExitWithPendingUsage(t *testing.T) {
 	}
 	deadline := time.Now().Add(time.Second)
 	for {
-		_, current, alive := tools.ProcessIdentity(descendant)
-		if !alive || current != token {
+		if syscall.Kill(descendant, 0) != nil {
 			break
 		}
 		if time.Now().After(deadline) {

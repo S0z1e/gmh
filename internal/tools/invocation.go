@@ -22,3 +22,8 @@ func invocationFromContext(ctx context.Context) invocationIdentity {
 	identity, _ := ctx.Value(invocationKey{}).(invocationIdentity)
 	return identity
 }
+
+func failureKeyFromContext(ctx context.Context) string {
+	key, _ := ctx.Value(failureKeyContext{}).(string)
+	return key
+}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,7 +125,7 @@ func TestRPCAbortCancelsRunningBackgroundJobs(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("RPC abort did not cancel the running background job")
 	}
-	if _, _, alive := tools.ProcessIdentity(job.PID); alive {
+	if syscall.Kill(job.PID, 0) == nil {
 		t.Fatalf("background job PID %d still alive after RPC abort", job.PID)
 	}
 
@@ -177,10 +178,8 @@ func TestRPCAbortCancelsInProgressBackgroundLaunch(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatalf("background job %s (PID %d) escaped abort", job.ID, job.PID)
 				}
-				if job.PID > 0 {
-					if _, _, alive := tools.ProcessIdentity(job.PID); alive {
-						t.Fatalf("aborted job %s PID %d still alive", job.ID, job.PID)
-					}
+				if job.PID > 0 && syscall.Kill(job.PID, 0) == nil {
+					t.Fatalf("aborted job %s PID %d still alive", job.ID, job.PID)
 				}
 			}
 		})

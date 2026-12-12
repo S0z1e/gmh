@@ -178,11 +178,7 @@ func completedJobDisplay(m llm.Message, limit int) string {
 }
 
 func backgroundDoneEvent(job *tools.Job, res tools.JobResult, obs string, toolErr error) Event {
-	var exitCode *int
-	if !res.ExitCodeUnknown {
-		code := res.ExitCode
-		exitCode = &code
-	}
+	code := res.ExitCode
 	return Event{
 		Kind:           EventToolBackgroundDone,
 		ToolName:       "bash",
@@ -191,63 +187,9 @@ func backgroundDoneEvent(job *tools.Job, res tools.JobResult, obs string, toolEr
 		JobID:          job.ID,
 		ToolCallID:     job.ToolCallID,
 		InvocationID:   job.InvocationID,
-		ToolExitCode:   exitCode,
+		ToolExitCode:   &code,
 		ToolOutputFile: job.OutputFile,
 	}
-}
-
-func unknownJobMessage(job *tools.Job, res tools.JobResult) llm.Message {
-	snap := job.Snapshot()
-	note := snap.RecoveryNote
-	if note == "" && res.Err != nil {
-		note = res.Err.Error()
-	}
-	outInfo := ""
-	if snap.OutputFile != "" {
-		outInfo = fmt.Sprintf(" Pre-crash output file: %s.", snap.OutputFile)
-	}
-	body := fmt.Sprintf("Recovered background job %s (command: %q, cwd: %q) has status unknown: %s.%s\nDo not automatically replay this command because side effects may already have occurred; inspect the output file or workspace state and stop or confirm with the user before running anything similar.\nOutput so far:\n%s",
-		snap.ID, snap.Command, snap.Cwd, note, outInfo, capText(strings.ToValidUTF8(res.Output, "\uFFFD"), 32*1024))
-	cpJob := snapshotJob(job, false)
-	cpJob.UnknownNoticed = true
-	obs := &llm.ToolObservation{
-		Tool:        "bash",
-		Fingerprint: factDigest(fmt.Sprintf("unknown-job:%s:%d:%s", snap.ID, snap.Started.UnixNano(), snap.Command)),
-		Command:     snap.Command,
-		Cwd:         snap.Cwd,
-		OutputFile:  snap.OutputFile,
-		Recovery:    true,
-		Jobs:        []checkpoint.Job{cpJob},
-	}
-	if ex, err := checkpoint.Observe(strings.ToValidUTF8(note+"\n"+res.Output, "\uFFFD"), 4096); err == nil {
-		obs.Failure = &ex
-	}
-	return llm.Message{Role: "user", Kind: "job", InvocationID: snap.InvocationID, Content: body, ToolError: true, Observation: obs}
-}
-
-func adoptedJobNoticeMessage(job *tools.Job) llm.Message {
-	snap := job.Snapshot()
-	outInfo := ""
-	if snap.OutputFile != "" {
-		outInfo = fmt.Sprintf(" Output file: %s.", snap.OutputFile)
-	}
-	note := snap.RecoveryNote
-	if note != "" {
-		note = " (" + note + ")"
-	}
-	body := fmt.Sprintf("Recovered background job %s is still running (adopted PID %d, pgid %d, cwd: %q, command: %q).%s%s Wait for it to finish or stop it with bash kill_job_id=%q; do not replay the command.",
-		snap.ID, snap.Identity.PID, snap.Identity.PGID, snap.Cwd, snap.Command, note, outInfo, snap.ID)
-	cpJob := snapshotJob(job, false)
-	cpJob.AdoptionNoticed = true
-	obs := &llm.ToolObservation{
-		Tool:       "bash",
-		Command:    snap.Command,
-		Cwd:        snap.Cwd,
-		OutputFile: snap.OutputFile,
-		Recovery:   true,
-		Jobs:       []checkpoint.Job{cpJob},
-	}
-	return llm.Message{Role: "user", Kind: "job", InvocationID: snap.InvocationID, Content: body, Observation: obs}
 }
 
 // An append may write a complete result before Sync reports an error. Reconcile
@@ -260,17 +202,8 @@ func (c *Config) reconcileJobDeliveries() error {
 	needsReconcile := false
 	for _, job := range jobs {
 		snap := job.Snapshot()
-		switch snap.Status {
-		case tools.JobDone, tools.JobUnknown:
-			if !snap.Delivered {
-				needsReconcile = true
-			}
-		case tools.JobRunning:
-			if snap.Adopted && !snap.AdoptionNoticed {
-				needsReconcile = true
-			}
-		}
-		if needsReconcile {
+		if snap.Status == tools.JobDone && !snap.Delivered {
+			needsReconcile = true
 			break
 		}
 	}
@@ -287,28 +220,16 @@ func (c *Config) reconcileJobDeliveries() error {
 	}
 	for _, job := range jobs {
 		snap := job.Snapshot()
-		rec := delivered[jobDeliveryKey(snap.ID, snap.Started)]
-		switch snap.Status {
-		case tools.JobDone:
-			if snap.Delivered || !rec.doneDelivered {
-				continue
-			}
-			job.MarkDelivered()
-			// Every path publishes completion only after a successful append.
-			// A readable but unacknowledged write still owes its event.
-			output, toolErr := jobResultMessage(job, snap.Result)
-			c.emit(backgroundDoneEvent(job, snap.Result, output, toolErr))
-		case tools.JobUnknown:
-			if snap.Delivered || !rec.unknownNoticed {
-				continue
-			}
-			job.MarkDelivered()
-		case tools.JobRunning:
-			if snap.Adopted && !snap.AdoptionNoticed && rec.adoptionNoticed {
-				job.MarkAdoptionNoticed()
-				job.MarkReported()
-			}
+		if snap.Status != tools.JobDone || snap.Delivered {
+			continue
 		}
+		rec := delivered[jobDeliveryKey(snap.ID, snap.Started)]
+		if !rec.doneDelivered {
+			continue
+		}
+		job.MarkDelivered()
+		output, toolErr := jobResultMessage(job, snap.Result)
+		c.emit(backgroundDoneEvent(job, snap.Result, output, toolErr))
 	}
 	return nil
 }
@@ -403,8 +324,7 @@ func SaveJobResults(store *session.Store, jobs []*tools.Job) error {
 func SaveJobResultsMessages(store *session.Store, jobs []*tools.Job) ([]llm.Message, error) {
 	var ready []*tools.Job
 	for _, job := range jobs {
-		status := job.Status()
-		if (status == tools.JobDone || status == tools.JobUnknown) && !job.Delivered() {
+		if job.Status() == tools.JobDone && !job.Delivered() {
 			ready = append(ready, job)
 		}
 	}
@@ -428,31 +348,17 @@ func SaveJobResultsMessages(store *session.Store, jobs []*tools.Job) ([]llm.Mess
 	var appended []llm.Message
 	for _, job := range ready {
 		rec := delivered[jobDeliveryKey(job.ID, job.Started)]
-		switch job.Status() {
-		case tools.JobDone:
-			if !rec.doneDelivered {
-				result, _ := job.Result()
-				output, _ := jobResultMessage(job, result)
-				m := pendingStopCompletion(saved, job, result, output)
-				if err := store.Append(m); err != nil {
-					return appended, err
-				}
-				saved = append(saved, m)
-				appended = append(appended, m)
+		if !rec.doneDelivered {
+			result, _ := job.Result()
+			output, _ := jobResultMessage(job, result)
+			m := pendingStopCompletion(saved, job, result, output)
+			if err := store.Append(m); err != nil {
+				return appended, err
 			}
-			job.MarkDelivered()
-		case tools.JobUnknown:
-			if !rec.unknownNoticed {
-				res, _ := job.UnknownResult()
-				m := unknownJobMessage(job, res)
-				if err := store.Append(m); err != nil {
-					return appended, err
-				}
-				saved = append(saved, m)
-				appended = append(appended, m)
-			}
-			job.MarkDelivered()
+			saved = append(saved, m)
+			appended = append(appended, m)
 		}
+		job.MarkDelivered()
 	}
 	return appended, nil
 }

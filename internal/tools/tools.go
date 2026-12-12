@@ -70,9 +70,6 @@ type Executor struct {
 	// Audit receives one entry per bash execution and denylist denial
 	// (nil = no audit). Approval decisions are audited by the loop.
 	Audit func(AuditEntry)
-	// OnNotice receives non-fatal warnings such as job-record persistence
-	// failures and damaged recovery records.
-	OnNotice func(JobNotice)
 	// ImageInput is set from the selected model's config input: true
 	// only when the model declares "image". LoadImage and image
 	// reads refuse when it is false, so a text-only model never
@@ -99,13 +96,6 @@ type Executor struct {
 	OutputDir string
 	// OutputID identifies the active session's output family directory.
 	OutputID string
-	// JobsDir stores durable background-job recovery metadata across crashes.
-	// When empty and OutputDir is non-empty, a sibling "<OutputDir>-jobs"
-	// directory is used so OutputDir continues holding only raw bash-*.log files.
-	JobsDir string
-	// OutputMaxBytes bounds all retained Bash output for the session. Zero uses
-	// DefaultSessionOutputMaxBytes. A session switch selects a separate budget.
-	OutputMaxBytes int64
 	// Plugins runs plugin-registered tools (nil = no plugins loaded).
 	// The interface keeps this package free of the moejs dependency:
 	// app.Setup sets it to the loaded *plugins.Registry. A plugin
@@ -113,37 +103,18 @@ type Executor struct {
 	// with its file access jailed to its own data dir.
 	Plugins PluginRunner
 
-	jobsMu            sync.Mutex
-	jobs              *JobRegistry
-	sessionJobs       map[string]*JobRegistry
-	recoveredSessions map[string]bool
-	recovering        map[string]chan struct{}
-	sessionID         string
-	nextJobSeq        int
-	jobsClosed        bool
-	activeBash        map[*bashRun]struct{}
+	jobsMu      sync.Mutex
+	jobs        *JobRegistry
+	sessionJobs map[string]*JobRegistry
+	sessionID   string
+	nextJobSeq  int
+	jobsClosed  bool
+	activeBash  map[*bashRun]struct{}
 
-	noticeMu        sync.Mutex
-	recoveryNotices map[string][]JobNotice
-	pendingNotices  []JobNotice
-
-	deleteMu       sync.Mutex
-	pendingDeletes []pendingJobDelete
-	deleteRetry    *deleteRetryRun
-
-	outMu         sync.Mutex
-	outputBudgets map[string]*bashOutputBudget
+	auditMu sync.Mutex
 
 	cacheOnce  sync.Once
 	fetchCache *webfetchCache
-
-	// waitAdopted overrides waitAdoptedProcess in tests.
-	waitAdopted func(context.Context, ProcessIdentityInfo) (int, bool, error)
-	// stopAdoptedGroupAfterExit overrides stopAdoptedProcessGroupAfterExit in tests.
-	stopAdoptedGroupAfterExit func(processGroupProof) error
-	// beforeJobPublish runs right before startBashJob publishes a newly started
-	// job into the registry, allowing deterministic race tests.
-	beforeJobPublish func()
 }
 
 // webfetchCache returns the executor's page cache, creating it on
@@ -154,322 +125,24 @@ func (e *Executor) webfetchCache() *webfetchCache {
 	return e.fetchCache
 }
 
-// JobNotice describes a non-fatal warning from background job persistence or
-// recovery.
-type JobNotice struct {
-	Kind      string
-	SessionID string
-	JobID     string
-	Message   string
-	Err       error
-}
-
-type pendingJobDelete struct {
-	jobsDir   string
-	id        string
-	started   time.Time
-	sessionID string
-	invID     string
-	callID    string
-	audit     func(AuditEntry)
-}
-
-type deleteRetryRun struct {
-	done  chan struct{}
-	items []pendingJobDelete
-}
-
-func (e *Executor) pendingDeleteKeys(jobsDir string) map[JobIdentityKey]bool {
-	return e.collectPendingDeleteKeys(jobsDir, nil)
-}
-
-func (e *Executor) collectPendingDeleteKeys(jobsDir string, dst map[JobIdentityKey]bool) map[JobIdentityKey]bool {
-	if e == nil || jobsDir == "" {
-		return dst
-	}
-	cleanDir := filepath.Clean(jobsDir)
-	e.deleteMu.Lock()
-	defer e.deleteMu.Unlock()
-	addItem := func(d pendingJobDelete) {
-		if filepath.Clean(d.jobsDir) != cleanDir || d.id == "" {
-			return
-		}
-		if dst == nil {
-			dst = map[JobIdentityKey]bool{}
-		}
-		dst[MakeJobIdentityKey(d.id, d.started)] = true
-	}
-	for _, d := range e.pendingDeletes {
-		addItem(d)
-	}
-	if e.deleteRetry != nil {
-		for _, d := range e.deleteRetry.items {
-			addItem(d)
-		}
-	}
-	return dst
-}
-
 // SetAudit updates Executor.Audit safely with respect to concurrent job readers.
 func (e *Executor) SetAudit(fn func(AuditEntry)) {
 	if e == nil {
 		return
 	}
-	e.noticeMu.Lock()
+	e.auditMu.Lock()
 	e.Audit = fn
-	e.noticeMu.Unlock()
-}
-
-// SetOnNotice updates Executor.OnNotice safely with respect to concurrent job readers.
-func (e *Executor) SetOnNotice(fn func(JobNotice)) {
-	if e == nil {
-		return
-	}
-	e.noticeMu.Lock()
-	e.OnNotice = fn
-	e.noticeMu.Unlock()
+	e.auditMu.Unlock()
 }
 
 func (e *Executor) auditSnapshot() func(AuditEntry) {
 	if e == nil {
 		return nil
 	}
-	e.noticeMu.Lock()
+	e.auditMu.Lock()
 	fn := e.Audit
-	e.noticeMu.Unlock()
+	e.auditMu.Unlock()
 	return fn
-}
-
-func (e *Executor) queuePendingDelete(d pendingJobDelete) {
-	if e == nil || d.jobsDir == "" || d.id == "" {
-		return
-	}
-	e.deleteMu.Lock()
-	defer e.deleteMu.Unlock()
-	for i := range e.pendingDeletes {
-		existing := e.pendingDeletes[i]
-		if existing.jobsDir == d.jobsDir && existing.id == d.id && existing.started.Equal(d.started) {
-			e.pendingDeletes[i] = d
-			return
-		}
-	}
-	e.pendingDeletes = append(e.pendingDeletes, d)
-}
-
-func (e *Executor) clearPendingDelete(jobsDir, id string, started time.Time) {
-	if e == nil || jobsDir == "" || id == "" {
-		return
-	}
-	e.deleteMu.Lock()
-	defer e.deleteMu.Unlock()
-	kept := e.pendingDeletes[:0]
-	for _, d := range e.pendingDeletes {
-		if d.jobsDir == jobsDir && d.id == id && d.started.Equal(started) {
-			continue
-		}
-		kept = append(kept, d)
-	}
-	e.pendingDeletes = kept
-}
-
-type deleteRetryMode uint8
-
-const (
-	retrySyncIfIdle deleteRetryMode = iota
-	retrySyncWait
-	retryAsyncIfIdle
-)
-
-func (e *Executor) retryPendingDeletesIfIdle() {
-	_ = e.retryPendingDeletes(context.Background(), retrySyncIfIdle)
-}
-
-func (e *Executor) retryPendingDeletesAsync() {
-	_ = e.retryPendingDeletes(context.Background(), retryAsyncIfIdle)
-}
-
-func (e *Executor) retryPendingDeletesContext(ctx context.Context) error {
-	return e.retryPendingDeletes(ctx, retrySyncWait)
-}
-
-func (e *Executor) retryPendingDeletes(ctx context.Context, mode deleteRetryMode) error {
-	if e == nil {
-		return nil
-	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		e.deleteMu.Lock()
-		if e.deleteRetry != nil {
-			if mode != retrySyncWait {
-				e.deleteMu.Unlock()
-				return nil
-			}
-			wait := e.deleteRetry.done
-			e.deleteMu.Unlock()
-			select {
-			case <-wait:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if len(e.pendingDeletes) == 0 {
-			e.deleteMu.Unlock()
-			return nil
-		}
-		items := append([]pendingJobDelete(nil), e.pendingDeletes...)
-		e.pendingDeletes = nil
-		run := &deleteRetryRun{done: make(chan struct{}), items: items}
-		e.deleteRetry = run
-		e.deleteMu.Unlock()
-
-		go func() {
-			var stillPending []pendingJobDelete
-			defer func() {
-				e.deleteMu.Lock()
-				for _, d := range stillPending {
-					exists := false
-					for _, cur := range e.pendingDeletes {
-						if cur.jobsDir == d.jobsDir && cur.id == d.id && cur.started.Equal(d.started) {
-							exists = true
-							break
-						}
-					}
-					if !exists {
-						e.pendingDeletes = append(e.pendingDeletes, d)
-					}
-				}
-				e.deleteRetry = nil
-				close(run.done)
-				e.deleteMu.Unlock()
-			}()
-			for _, d := range items {
-				if err := removePersistedJob(d.jobsDir, d.id, d.started, true); err != nil {
-					stillPending = append(stillPending, d)
-					e.reportPersistError(d.sessionID, d.id, d.invID, d.callID, "remove", err, false, d.audit)
-				}
-			}
-		}()
-
-		if mode == retryAsyncIfIdle {
-			return nil
-		}
-
-		select {
-		case <-run.done:
-			// Re-check loop: if everything succeeded and nothing new arrived, next
-			// iteration returns nil; if a retry failed and re-queued stillPending,
-			// we attempted one pass per caller and return now unless another caller
-			// is waiting on fresh items.
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-}
-
-func (e *Executor) emitNotice(n JobNotice, auditFn func(AuditEntry), invID, callID string, forRecovery bool) {
-	if n.Message == "" {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "warning: %s\n", n.Message)
-	if auditFn != nil {
-		auditFn(AuditEntry{
-			TS:           time.Now(),
-			Kind:         n.Kind,
-			Tool:         "bash",
-			Args:         n.JobID,
-			ExitCode:     -1,
-			Error:        n.Message,
-			ToolCallID:   callID,
-			InvocationID: invID,
-		})
-	}
-	if e == nil {
-		return
-	}
-	if forRecovery {
-		e.noticeMu.Lock()
-		if e.recoveryNotices == nil {
-			e.recoveryNotices = map[string][]JobNotice{}
-		}
-		e.recoveryNotices[n.SessionID] = append(e.recoveryNotices[n.SessionID], n)
-		e.noticeMu.Unlock()
-		return
-	}
-	e.noticeMu.Lock()
-	onNotice := e.OnNotice
-	if onNotice == nil {
-		e.pendingNotices = append(e.pendingNotices, n)
-	}
-	e.noticeMu.Unlock()
-	if onNotice != nil {
-		onNotice(n)
-	}
-}
-
-func (e *Executor) reportPersistError(sessionID, jobID, invID, callID, op string, err error, forRecovery bool, auditFn func(AuditEntry)) {
-	if err == nil {
-		return
-	}
-	if op == "" {
-		op = "save"
-	}
-	msg := fmt.Sprintf("failed to %s background job record %s: %v (will retry on next state change)", op, jobID, err)
-	if jobID == "" {
-		msg = fmt.Sprintf("failed to %s background job record: %v (will retry on next state change)", op, err)
-	}
-	e.emitNotice(JobNotice{
-		Kind:      "job_persist_error",
-		SessionID: sessionID,
-		JobID:     jobID,
-		Message:   msg,
-		Err:       err,
-	}, auditFn, invID, callID, forRecovery)
-}
-
-func (e *Executor) reportRecoveryWarning(sessionID, jobID, msg string, err error, auditFn func(AuditEntry)) {
-	if msg == "" {
-		return
-	}
-	e.emitNotice(JobNotice{
-		Kind:      "job_recovery_warning",
-		SessionID: sessionID,
-		JobID:     jobID,
-		Message:   msg,
-		Err:       err,
-	}, auditFn, "", "", true)
-}
-
-// DrainRecoveryNotices returns and clears any warnings or persistence failures
-// observed while recovering jobs for sessionID.
-func (e *Executor) DrainRecoveryNotices(sessionID string) []JobNotice {
-	if e == nil {
-		return nil
-	}
-	e.noticeMu.Lock()
-	defer e.noticeMu.Unlock()
-	if len(e.recoveryNotices) == 0 {
-		return nil
-	}
-	out := e.recoveryNotices[sessionID]
-	delete(e.recoveryNotices, sessionID)
-	return out
-}
-
-// DrainPendingNotices returns and clears any runtime job notices buffered while
-// OnNotice was unset.
-func (e *Executor) DrainPendingNotices() []JobNotice {
-	if e == nil {
-		return nil
-	}
-	e.noticeMu.Lock()
-	defer e.noticeMu.Unlock()
-	out := e.pendingNotices
-	e.pendingNotices = nil
-	return out
 }
 
 func (e *Executor) audit(ctx context.Context, entry AuditEntry) {
@@ -1215,51 +888,25 @@ func (e *Executor) LoadSkill(a LoadSkillArgs) (string, error) {
 	return match.Load()
 }
 
+// StopJob stops a running background job by ID.
+func (e *Executor) StopJob(id string) (ToolResult, error) {
+	return e.killJob(id)
+}
+
 // killJob stops a running background job and returns its output so far.
 func (e *Executor) killJob(id string) (ToolResult, error) {
 	job := e.registry().Get(id)
 	if job == nil {
 		return ToolResult{}, fmt.Errorf("unknown background job %q", id)
 	}
-	if job.Status() == JobUnknown {
-		reason := job.RecoveryNoteText()
-		return ToolResult{
-			Text:       fmt.Sprintf("Background job %s has status unknown (%s); no signal was sent. Inspect its output file before manually acting.", job.ID, reason),
-			OutputFile: job.OutputFile,
-		}, fmt.Errorf("cannot stop background job %s: %s", job.ID, reason)
-	}
-	if err := job.CancelErr(); err != nil {
-		if job.Status() == JobUnknown {
-			reason := job.RecoveryNoteText()
-			return ToolResult{
-				Text:       fmt.Sprintf("Background job %s became unknown (%s); no signal was sent.", job.ID, reason),
-				OutputFile: job.OutputFile,
-			}, fmt.Errorf("cannot stop background job %s: %s", job.ID, reason)
-		}
-		return ToolResult{
-			Text:       fmt.Sprintf("Failed to signal background job %s: %v", job.ID, err),
-			OutputFile: job.OutputFile,
-		}, fmt.Errorf("cannot stop background job %s: %w", job.ID, err)
-	}
+	_ = job.CancelErr()
 	select {
 	case <-job.Done():
 	case <-time.After(5 * time.Second):
 	}
 	snap := job.Snapshot()
-	if snap.Status == JobUnknown {
-		return ToolResult{
-			Text:       fmt.Sprintf("Background job %s became unknown (%s); no signal was sent.", job.ID, snap.RecoveryNote),
-			OutputFile: job.OutputFile,
-		}, fmt.Errorf("cannot stop background job %s: %s", job.ID, snap.RecoveryNote)
-	}
 	if snap.Status == JobDone {
 		res := snap.Result
-		if res.ExitCodeUnknown {
-			if snap.Delivered {
-				return ToolResult{Text: fmt.Sprintf("Background job %s already finished (exit status unavailable); its result was delivered.", job.ID), OutputFile: job.OutputFile}, nil
-			}
-			return ToolResult{Text: fmt.Sprintf("Stopped background job %s (exit status unavailable).\nOutput:\n%s", job.ID, truncate(res.Output, 32*1024)), OutputFile: job.OutputFile, StoppedJob: job}, nil
-		}
 		if snap.Delivered {
 			return ToolResult{Text: fmt.Sprintf("Background job %s already finished (exit %d); its result was delivered.", job.ID, res.ExitCode), ExitCode: &res.ExitCode, OutputFile: job.OutputFile}, nil
 		}

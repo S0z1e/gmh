@@ -327,7 +327,6 @@ func (s *Store) Append(m llm.Message) error {
 	if err := s.writeRecord(m.Role, b); err != nil {
 		return err
 	}
-	s.acknowledgeOutputs(m)
 	return nil
 }
 
