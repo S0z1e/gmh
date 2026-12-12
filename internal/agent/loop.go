@@ -23,7 +23,6 @@ import (
 	"minimalharness/internal/textutil"
 	"minimalharness/internal/toolargs"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
 )
 
@@ -57,13 +56,9 @@ type Config struct {
 	// MaxSteps bounds model steps per turn: 0 applies DefaultMaxSteps (50),
 	// positive values set that cap, and negative values disable the cap (unlimited).
 	MaxSteps       int
-	Session        *session.Store
-	Verification   *verification.Policy
-	verifier       *verificationRun
-	TurnBudget     *turnbudget.Policy
-	UsageRates     llm.Rates
-	LastTurnBudget *turnbudget.State
-	resources      *turnResources
+	Session      *session.Store
+	Verification *verification.Policy
+	verifier     *verificationRun
 	// OnEvent receives every loop event; the caller renders them.
 	// (There is no OnText: streamed text arrives as TextDelta events.)
 	OnEvent func(Event)
@@ -117,7 +112,6 @@ type Config struct {
 	// doomLoop is the per-Config guard: its streak and session
 	// allowlist outlive one turn, like Qwen's agent-context guard.
 	doomLoop          *DoomLoopGuard
-	usageAttempts     int64
 	stepID            string
 	persistErr        error
 	persistErrEmitted bool
@@ -169,12 +163,7 @@ func (c *Config) emit(e Event) {
 			c.settleBackgroundSubtasks(nil)
 			c.addObservedUsage(&e.Usage, c.background.usage)
 		}
-		e = c.budgetTerminal(e)
-		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
-			// A storage failure takes priority and is published once, even when
-			// it occurred while the budget adapter was saving its outcome.
-			// A budget stop stays visible: quarantined provider usage is not a
-			// journal failure, and replacing it hides budget_unavailable.
+		if c.persistErr != nil {
 			e.Kind, e.Err, e.TerminalReason, e.TaskOutcome = EventError, c.persistErr, TerminalError, OutcomeIncomplete
 			c.LastTerminalReason = TerminalError
 			c.persistErrEmitted = true
@@ -389,11 +378,6 @@ func (c *Config) execBash(ctx context.Context, tc llm.ToolCall) (tools.ToolResul
 	if strings.TrimSpace(args.KillJobID) != "" {
 		res, err := c.Exec.Dispatch(ctx, "bash", tc.Function.Arguments)
 		return res, nil, err
-	}
-	if (args.Background || c.Exec.BackgroundThreshold > 0) && c.resources != nil {
-		if err := c.resources.checkJobLaunch(c.Exec.RunningWorkspaceJobs()); err != nil {
-			return tools.ToolResult{}, nil, err
-		}
 	}
 	if args.Background {
 		job, err := c.Exec.BashBackground(ctx, args)
@@ -813,10 +797,7 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 	var err error
 	var spent llm.Usage
 	for attempt := 1; attempt <= attempts; attempt++ {
-		if err := c.budgetRequest(); err != nil {
-			return attempt - 1, spent, err
-		}
-		requestCtx := c.requestContext(ctx, operation, attempt, &spent, c.ratesForAttempt())
+		requestCtx := c.requestContext(ctx, operation, attempt, &spent)
 		outputSeen := false
 		doneSeen := false
 		wrappedText := func(s string) {
@@ -839,29 +820,7 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 			}
 		}
 		err = c.Client.Stream(requestCtx, apiMsgs, tools, wrappedText, wrappedDone, wrappedThinking)
-		// A pre-dispatch gate failure must stay visible. The turn deadline can
-		// also be exceeded while that gate is failing; returning only the budget
-		// error makes compaction record the attempt as unknown usage.
-		if gate := usageGateFrom(c.persistErr); gate != nil {
-			if budgetErr := c.budgetError(); budgetErr != nil {
-				return attempt, spent, errors.Join(gate, budgetErr)
-			}
-			return attempt, spent, gate
-		}
-		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
-			// A journal write failure outranks the budget stop it may have
-			// caused. Returning only the tracker error hides the storage error.
-			return attempt, spent, c.persistErr
-		}
-		if budgetErr := c.budgetError(); budgetErr != nil {
-			if err != nil && c.selectedModel && modelRejected(err) {
-				return attempt, spent, errors.Join(err, budgetErr)
-			}
-			return attempt, spent, budgetErr
-		}
 		if c.persistErr != nil {
-			// A quarantined provider report is already on disk. Retrying it would
-			// record the same unknown usage again; the step ends with that report.
 			return attempt, spent, c.persistErr
 		}
 		if err == nil {
@@ -871,13 +830,6 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 		retry := !doneSeen && !contextOverflow && ctx.Err() == nil && llm.IsRetryable(err) && attempt < attempts
 		var protocolErr *llm.ProtocolError
 		if !doneSeen && outputSeen && (retry || contextOverflow || errors.As(err, &protocolErr)) {
-			// The stream was cut off after showing partial output:
-			// discard the partial reply before replaying. The
-			// assistant message and usage need no reset here: they
-			// are only written by onDone, which sets doneSeen and
-			// blocks the retry above. Only the caller's thinking
-			// accumulator holds per-attempt state, and onRetry
-			// resets it.
 			next := 0
 			if retry {
 				next = attempt + 1
@@ -889,9 +841,6 @@ func (c *Config) streamStep(ctx context.Context, operation string, apiMsgs []llm
 		}
 		if !retry {
 			return attempt, spent, err
-		}
-		if budgetErr := c.budgetRequest(); budgetErr != nil {
-			return attempt, spent, budgetErr
 		}
 		delay := retryDelay(attempt, llm.RetryAfter(err))
 		c.emit(Event{Kind: EventStepRetry, Text: fmt.Sprintf("%s failed (attempt %d/%d): %v; retrying in %s", operation, attempt, attempts, err, delay), RetryAttempt: attempt + 1})
@@ -928,7 +877,6 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	c.persistErrEmitted = false
 	c.LastTerminalReason = ""
 	c.LastTaskOutcome = ""
-	c.LastTurnBudget = nil
 	c.verifier = nil
 	for _, m := range history {
 		if m.Kind == "checkpoint" {
@@ -949,7 +897,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		c.verifier = &verificationRun{policy: c.Verification, latest: map[string]verification.Evidence{}}
 	}
 	defer func() {
-		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
+		if c.persistErr != nil {
 			runErr = c.persistErr
 			c.LastTerminalReason = TerminalError
 			if !c.persistErrEmitted {
@@ -957,21 +905,12 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			}
 		}
 	}()
-	budgetCtx, cancelBudget, budgetErr := c.startBudget(ctx)
-	defer cancelBudget()
-	defer c.finishBudget(&text, &runErr)
 	defer func() {
 		if c.background != nil {
 			c.settleBackgroundSubtasks(nil)
 			c.addObservedUsage(&runUsage, c.background.usage)
 		}
 	}()
-	ctx = budgetCtx
-	if budgetErr != nil {
-		c.LastTerminalReason = TerminalError
-		c.emit(Event{Kind: EventError, Err: budgetErr, TerminalReason: TerminalError})
-		return "", llm.Usage{}, budgetErr
-	}
 	steps, hasCap := c.EffectiveMaxSteps()
 	// MaxSteps == 0 applies DefaultMaxSteps (50), positive values set that cap,
 	// and negative values opt into unlimited steps. Even when unlimited or
@@ -987,11 +926,11 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 		}
 		received := false
 		c.ReceiveSteering(finishing, func(text string) bool {
-			if ctx.Err() != nil || !c.canRequestForSteering() {
+			if ctx.Err() != nil {
 				return false
 			}
 			if len(remainingCalls) > 0 {
-				results := c.rejectBudgetTools(remainingCalls, errors.New("the user updated the task before these calls ran"), startedInvocation...)
+				results := c.rejectSkippedTools(remainingCalls, errors.New("the user updated the task before these calls ran"), startedInvocation...)
 				msgs = append(msgs, results...)
 				remainingCalls = nil
 			}
@@ -1150,7 +1089,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			// The turn is over, but a running job's result is still
 			// the user's data: deliver it before reporting the error
 			// so it is not silently lost.
-			if len(pending) > 0 && c.budgetError() == nil {
+			if len(pending) > 0 {
 				_, _ = c.drainPending(ctx, msgs, pending)
 			}
 			// A cancelled context is an abort, not a provider error:
@@ -1344,13 +1283,9 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			}
 			continue
 		}
-		if err := c.reserveBudgetTools(assistant.ToolCalls); err != nil {
-			c.rejectBudgetTools(assistant.ToolCalls, err)
-			return lastText, total, err
-		}
 		if c.Exec != nil {
 			if target := pendingStopTarget(c.Exec.Jobs()); target != nil {
-				msgs = append(msgs, c.rejectBudgetTools(assistant.ToolCalls, fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", target.ID))...)
+				msgs = append(msgs, c.rejectSkippedTools(assistant.ToolCalls, fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", target.ID))...)
 				if c.persistErr != nil {
 					return lastText, total, c.persistErr
 				}
@@ -1420,9 +1355,6 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				return lastText, total, c.persistErr
 			}
 			if err := ctx.Err(); err != nil {
-				if c.budgetError() != nil {
-					c.rejectBudgetTools(assistant.ToolCalls[i:], err)
-				}
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1551,22 +1483,19 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			// call ends the turn with the structured reason.
 			useArgs, allowed, contSource, contErr := c.checkRepeatedCall(ctx, tc.Function.Name, argsJSON)
 			if errors.Is(contErr, ErrApprovalDetached) {
-				c.rejectBudgetTools(assistant.ToolCalls[i:], contErr)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], contErr)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: contErr, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, contErr
 			}
 			if err := ctx.Err(); err != nil {
-				c.rejectBudgetTools(assistant.ToolCalls[i:], err)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], err)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, err
 			}
 			if errors.Is(contErr, ErrApprovalTimedOut) || (!allowed && contErr == nil) {
 				timedOut := errors.Is(contErr, ErrApprovalTimedOut)
-				if timedOut || !warnOnDoomLoop || ctx.Err() != nil {
-					c.lockTerminalOutcome()
-				}
 				if err := recordInvocation(argsJSON); err != nil {
 					return lastText, total, err
 				}
@@ -1620,7 +1549,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					termErr = fmt.Errorf("%s repeated %d times with identical input: %w", tc.Function.Name, threshold, contErr)
 				}
 				if i+1 < len(assistant.ToolCalls) {
-					c.rejectBudgetTools(assistant.ToolCalls[i+1:], toolErr)
+					c.rejectSkippedTools(assistant.ToolCalls[i+1:], toolErr)
 				}
 				if len(pending) > 0 {
 					_, _ = c.drainPending(ctx, msgs, pending)
@@ -1630,7 +1559,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				return lastText, total, termErr
 			}
 			if contErr != nil {
-				c.rejectBudgetTools(assistant.ToolCalls[i:], contErr)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], contErr)
 				c.LastTerminalReason = TerminalError
 				c.emit(Event{Kind: EventError, Err: contErr, Text: lastText, Usage: total, TerminalReason: TerminalError})
 				return lastText, total, contErr
@@ -1702,7 +1631,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			decision := c.progressAdmit(callKey)
 			if err := ctx.Err(); err != nil {
 				closeMutation()
-				c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1780,7 +1709,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
 				}
 				if err != nil && !timedOut {
-					c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
+					c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
 					if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
 						c.LastTerminalReason = TerminalAbort
 					} else {
@@ -1812,7 +1741,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			}
 			if err := ctx.Err(); err != nil {
 				closeMutation()
-				c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1840,7 +1769,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			}
 			if err := ctx.Err(); err != nil {
 				closeMutation()
-				c.rejectBudgetTools(assistant.ToolCalls[i:], err, inv.ID)
+				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, err
@@ -1945,7 +1874,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					guardKey = CanonicalToolKey(tc.Function.Name, guardArgs)
 				}
 				c.DoomLoop().Observe(guardKey, obs)
-				if ctx.Err() == nil && c.budgetError() == nil {
+				if ctx.Err() == nil {
 					if err != nil && res.Status != tools.ResultDeferred {
 						failures := c.progressFailure(callKey, failureKind(err, attempt != nil))
 						if failures >= FailureWarnAfter {
@@ -2033,7 +1962,7 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			// The delegate has a durable result. If the parent was cancelled
 			// while it waited, its remaining calls never started.
 			if abort := ctx.Err(); childReceipt && abort != nil {
-				c.rejectBudgetTools(assistant.ToolCalls[i+1:], abort)
+				c.rejectSkippedTools(assistant.ToolCalls[i+1:], abort)
 				c.LastTerminalReason = TerminalAbort
 				c.emit(Event{Kind: EventError, Err: abort, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
 				return lastText, total, abort
@@ -2062,12 +1991,8 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					c.persist(imgMsg)
 				}
 			}
-			if budgetErr := c.budgetError(); budgetErr != nil {
-				c.rejectBudgetTools(assistant.ToolCalls[i+1:], budgetErr)
-				return lastText, total, budgetErr
-			}
 			if stopped != nil && !stopped.Delivered() {
-				msgs = append(msgs, c.rejectBudgetTools(assistant.ToolCalls[i+1:], fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", stopped.ID))...)
+				msgs = append(msgs, c.rejectSkippedTools(assistant.ToolCalls[i+1:], fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", stopped.ID))...)
 				if c.persistErr != nil {
 					return lastText, total, c.persistErr
 				}
@@ -2151,9 +2076,6 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, error) {
 	if c.persistErr != nil {
 		return "", llm.Usage{}, c.persistErr
-	}
-	if err := c.budgetRequest(); err != nil {
-		return "", llm.Usage{}, err
 	}
 	// Bound grace calls to a single attempt (no retry amplification during wrap-up).
 	prevAttempts := c.MaxLLMAttempts
@@ -2254,7 +2176,6 @@ func (c *Config) ResetSessionState() {
 	c.LastTerminalReason = ""
 	c.LastTaskOutcome = ""
 	c.verifier = nil
-	c.LastTurnBudget = nil
 }
 
 // storeAppend is the session write persist uses. Tests replace it to fail one record.
@@ -2262,13 +2183,11 @@ var storeAppend = func(s *session.Store, m llm.Message) error { return s.Append(
 
 // persist latches a storage failure. The loop stops before its next action;
 // continuing without a durable tool-call record would make recovery unsafe.
-// A quarantined usage report is not a journal failure: the budget stop still
-// has to record its incomplete task outcome.
 func (c *Config) persist(m llm.Message) bool {
 	if c.Session == nil {
 		return false
 	}
-	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
+	if c.persistErr != nil {
 		return false
 	}
 	if err := storeAppend(c.Session, m); err != nil {

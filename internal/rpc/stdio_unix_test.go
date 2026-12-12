@@ -5,7 +5,6 @@ package rpc
 import (
 	"bufio"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -34,9 +33,6 @@ func TestRPCInheritedStdoutDisconnectCleansUp(t *testing.T) {
 		case <-canceled:
 		case <-time.After(time.Second):
 			os.Exit(4)
-		}
-		if _, err := s.app.Store.UsageTotals(); !errors.Is(err, os.ErrClosed) {
-			os.Exit(5)
 		}
 		os.Exit(0) // The Go test driver cannot print to this intentionally broken pipe.
 	}

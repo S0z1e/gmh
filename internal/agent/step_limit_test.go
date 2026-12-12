@@ -16,7 +16,6 @@ import (
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 )
 
 type recordedLLMRequest struct {
@@ -161,82 +160,6 @@ func TestRunPositiveStepLimitOverridesDefault(t *testing.T) {
 		defer mu.Unlock()
 		if len((*requests)[3].Tools) != 0 {
 			t.Fatalf("grace request exposed tools: %d", len((*requests)[3].Tools))
-		}
-	})
-}
-
-func TestRunStepLimitWithTurnBudgets(t *testing.T) {
-	t.Run("max_tool_calls_tighter_than_step_limit", func(t *testing.T) {
-		root := t.TempDir()
-		srv, calls, _, _ := startFreshToolStepServer(t, root, 10, "should not run grace")
-		defer srv.Close()
-
-		cfg := &Config{
-			Client:     &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
-			Exec:       &tools.Executor{Root: root},
-			Tools:      ToolDefs(),
-			System:     "test",
-			Mode:       "auto",
-			MaxSteps:   5,
-			TurnBudget: &turnbudget.Policy{MaxToolCalls: capInt(2)},
-		}
-		_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "work"}})
-		if err == nil || cfg.LastTerminalReason != TerminalBudgetExceeded || cfg.LastTaskOutcome != OutcomeIncomplete {
-			t.Fatalf("reason=%q outcome=%q err=%v, want budget_exceeded/incomplete", cfg.LastTerminalReason, cfg.LastTaskOutcome, err)
-		}
-		if got := calls.Load(); got != 3 {
-			t.Fatalf("LLM calls = %d, want 3 (2 executed + 1 rejected batch without grace)", got)
-		}
-	})
-
-	t.Run("exact_token_budget_at_step_cap_skips_grace_call", func(t *testing.T) {
-		root := t.TempDir()
-		// 2 steps * 15 tokens = 30 tokens; exact MaxTokens=30 blocks the grace call via budgetRequest().
-		srv, calls, _, _ := startFreshToolStepServer(t, root, 10, "should not be requested")
-		defer srv.Close()
-
-		cfg := &Config{
-			Client:     &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
-			Exec:       &tools.Executor{Root: root},
-			Tools:      ToolDefs(),
-			System:     "test",
-			Mode:       "auto",
-			MaxSteps:   2,
-			TurnBudget: &turnbudget.Policy{MaxTokens: capInt(30)},
-		}
-		_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "work"}})
-		if err == nil || cfg.LastTerminalReason != TerminalBudgetExceeded || cfg.LastTaskOutcome != OutcomeIncomplete {
-			t.Fatalf("reason=%q outcome=%q err=%v, want budget_exceeded/incomplete", cfg.LastTerminalReason, cfg.LastTaskOutcome, err)
-		}
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("LLM calls = %d, want 2 (grace call must be skipped when budget is exhausted)", got)
-		}
-	})
-
-	t.Run("token_budget_with_headroom_allows_grace_and_settles_max_turns", func(t *testing.T) {
-		root := t.TempDir()
-		// 2 steps * 15 + grace 23 = 53 tokens; MaxTokens=100 leaves headroom.
-		srv, calls, _, _ := startFreshToolStepServer(t, root, 10, "grace within budget")
-		defer srv.Close()
-
-		cfg := &Config{
-			Client:     &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
-			Exec:       &tools.Executor{Root: root},
-			Tools:      ToolDefs(),
-			System:     "test",
-			Mode:       "auto",
-			MaxSteps:   2,
-			TurnBudget: &turnbudget.Policy{MaxTokens: capInt(100), MaxToolCalls: capInt(5)},
-		}
-		text, total, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "work"}})
-		if err == nil || !strings.Contains(err.Error(), "step cap reached (2)") {
-			t.Fatalf("err = %v, want step cap reached (2)", err)
-		}
-		if text != "grace within budget" || cfg.LastTerminalReason != TerminalMaxTurns || cfg.LastTaskOutcome != OutcomeIncomplete {
-			t.Fatalf("text=%q reason=%q outcome=%q", text, cfg.LastTerminalReason, cfg.LastTaskOutcome)
-		}
-		if got := calls.Load(); got != 3 || total.TotalTokens != 53 {
-			t.Fatalf("calls=%d tokens=%d, want 3 calls and 53 tokens", got, total.TotalTokens)
 		}
 	})
 }

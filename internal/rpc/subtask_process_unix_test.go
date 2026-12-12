@@ -119,10 +119,6 @@ func TestRPCStopUnresponsiveInvestigation(t *testing.T) {
 			if settled := d.waitFor("agent_settled", timeout); settled["reason"] != "end_turn" {
 				t.Fatal(settled)
 			}
-			totals, err := a.Store.UsageTotals()
-			if err != nil || totals.Attempts != len(steps) || totals.Usage.TotalTokens != 15*len(steps) || totals.RecoveryGap {
-				t.Fatalf("usage=%+v err=%v", totals, err)
-			}
 			d.quit(t)
 		})
 	}
@@ -197,27 +193,8 @@ func TestRPCInvestigationExitWithPendingUsage(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	checkUsage := func(s *session.Store) {
-		t.Helper()
-		totals, err := s.UsageTotals()
-		if err != nil || totals.Attempts != 3 || totals.Usage.TotalTokens != 45 || !totals.RecoveryGap {
-			t.Fatalf("usage=%+v err=%v", totals, err)
-		}
-		recovery, err := s.UsageRecovery()
-		if err != nil || len(recovery.Artifacts) != 1 || !strings.Contains(recovery.Artifacts[0].Path, "usage-pending-") {
-			t.Fatalf("recovery=%+v err=%v", recovery, err)
-		}
-	}
-	checkUsage(a.Store)
-	id := a.Store.ID
 	d.quit(t)
 	if err := a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := session.Open(id, session.OpenOptions{Workspace: root, Existing: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	checkUsage(reopened)
 }

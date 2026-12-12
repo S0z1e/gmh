@@ -37,10 +37,6 @@ func artifactFixture(t *testing.T, id string) (*Store, []string) {
 		}
 		paths = append(paths, backup)
 	}
-	tr := llm.RequestTrace{ID: "attempt", Usage: &llm.Usage{TotalTokens: 5}}
-	if err := s.RecordUsage(UsageAttempt{ID: tr.ID, Request: tr}); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(s.OutputDir(), 0700); err != nil {
 		t.Fatal(err)
 	}

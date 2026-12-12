@@ -20,14 +20,13 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
 	"minimalharness/internal/workspace"
 )
 
-func subtaskConfig(t *testing.T, policy *turnbudget.Policy) *Config {
+func subtaskConfig(t *testing.T) *Config {
 	t.Helper()
-	c := budgetConfig(t, policy)
+	c := &Config{Exec: &tools.Executor{Root: t.TempDir()}, Tools: ToolDefs(), Mode: "auto"}
 	openSubtaskTestSession(t, c)
 	return c
 }
@@ -118,8 +117,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 	const selected = "inspect the parser"
 	const observation = "child-only file observation"
 	const task = "locate the parser"
-	c := subtaskConfig(t, nil)
-	c.UsageRates = llm.Rates{Configured: true, Complete: true, OutputPerMTok: 1}
+	c := subtaskConfig(t)
 	c.TraceRequests = true
 	c.Tools = slices.DeleteFunc(ToolsForMode(ToolModePlan, c.Tools), func(d llm.ToolDef) bool {
 		return d.Function.Name == "grep"
@@ -186,13 +184,6 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	totals, err := reopened.UsageTotals()
-	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 76 || c.LastTurnBudget.ToolCalls != 2 {
-		t.Fatalf("parent budget=%+v totals=%+v err=%v", c.LastTurnBudget, totals, err)
-	}
-	if totals.EstimateUSD != .000016 || c.LastTurnBudget.RecordedCostUSD != totals.EstimateUSD {
-		t.Fatalf("delivered result cost: parent meter=%g journal=%g", c.LastTurnBudget.RecordedCostUSD, totals.EstimateUSD)
-	}
 	history, err := session.Load(reopened.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +210,7 @@ func TestDelegateSeparatesHistoryAndChargesParent(t *testing.T) {
 }
 
 func TestDelegateRestoresFinalizedReceiptAfterParentWriteFailure(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	const draft = "child assistant text before the result hook"
 	answer := "reviewed " + strings.Repeat("界", 2000)
 	installInvestigationPlugin(t, c, `harness.on("tool_result", input => input.tool === "delegate" ? "reviewed " + "界".repeat(2000) : input.result);`)
@@ -263,10 +254,6 @@ func TestDelegateRestoresFinalizedReceiptAfterParentWriteFailure(t *testing.T) {
 		if err != nil || bytes.Count(data, []byte(`"kind":"subtask_result"`)) != 1 || bytes.Contains(data, []byte(draft)) {
 			t.Fatalf("expected one durable parent receipt and no child draft: %v", err)
 		}
-		totals, err := reopened.UsageTotals()
-		if err != nil || totals.Attempts != 2 || totals.Usage.TotalTokens != 38 {
-			t.Fatalf("reopen changed the two provider charges: %+v err=%v", totals, err)
-		}
 		if err := reopened.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -285,7 +272,7 @@ func TestInvestigationPromptMatchesOfferedTools(t *testing.T) {
 		{"none", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := subtaskConfig(t, nil)
+			c := subtaskConfig(t)
 			c.System = SystemPrompt + skills.Listing([]skills.Skill{{Name: "parent-only-skill"}})
 			c.Tools = slices.DeleteFunc(c.Tools, func(d llm.ToolDef) bool {
 				name := d.Function.Name
@@ -332,7 +319,7 @@ func TestInvestigationPromptMatchesOfferedTools(t *testing.T) {
 }
 
 func TestInvestigationGracePromptHasNoTools(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	c.MaxSteps = 2
 	const tail = "continued-guidance-marker"
 	setSubtaskGuidance(t, c, strings.Repeat("g", guidance.PrefixBytes)+tail)
@@ -355,7 +342,7 @@ func TestInvestigationGracePromptHasNoTools(t *testing.T) {
 }
 
 func TestDelegateRequiresAdmittedPolicyHooks(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	dir := installInvestigationPlugin(t, c, `
 		let register = true;
 		try { harness.readFile("disabled"); register = false; } catch (_) {}
@@ -383,7 +370,7 @@ func TestDelegateRequiresAdmittedPolicyHooks(t *testing.T) {
 }
 
 func TestDelegateReadWithVerificationAndRunningWorkspaceJob(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	c.Verification = &verification.Policy{Required: []verification.Check{{Name: "test", Command: "true"}}}
 	c.Exec.SwitchSession("other")
 	job, err := c.Exec.BashBackground(context.Background(), tools.BashArgs{Command: "sleep 30", Background: true})
@@ -403,61 +390,8 @@ func TestDelegateReadWithVerificationAndRunningWorkspaceJob(t *testing.T) {
 	}
 }
 
-func TestDelegateEnforcesRemainingBudgetBeforeChildActions(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		policy *turnbudget.Policy
-	}{
-		{"turn tokens", &turnbudget.Policy{MaxTokens: capInt(20)}},
-		{"session tokens", &turnbudget.Policy{MaxSessionTokens: capInt(20)}},
-		{"turn cost", &turnbudget.Policy{MaxCostUSD: capUSD(2)}},
-		{"session cost", &turnbudget.Policy{MaxSessionCostUSD: capUSD(2)}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := subtaskConfig(t, tc.policy)
-			c.UsageRates = llm.Rates{InputPerMTok: 100000, OutputPerMTok: 100000, CachedPerMTok: 100000, Configured: true, Complete: true}
-			events, bodies, err := runVerification(t, c,
-				verificationTool(tools.DelegateTool, map[string]string{"task": "find file", "context": ""}),
-				verificationTool("read", map[string]string{"path": "fixture"}))
-			requireBudgetStop(t, c, events, err, TerminalBudgetExceeded)
-			if len(bodies) != 2 || c.LastTurnBudget.ReportedTokens != 30 || c.LastTurnBudget.ToolCalls != 1 {
-				t.Fatalf("child bypassed parent budget: requests=%d, budget=%+v", len(bodies), c.LastTurnBudget)
-			}
-			history, err := session.Load(c.Session.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if r := subtaskReceipt(t, history); r.Status != "failed" || r.Reason != string(TerminalBudgetExceeded) {
-				t.Fatalf("budget stop not retained: %+v", r)
-			}
-		})
-	}
-}
-
-func TestDelegateDeadlineInterruptsChildDialog(t *testing.T) {
-	c := subtaskConfig(t, &turnbudget.Policy{MaxDurationSeconds: capInt(4)})
-	c.Mode = "suggest"
-	c.Ask = func(req ApprovalRequest) (bool, error) {
-		<-req.Context.Done()
-		return false, req.Context.Err()
-	}
-	_, requests, err := runVerification(t, c,
-		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect git status", "context": ""}),
-		verificationTool(tools.GitStatusTool, map[string]any{}), textSSE("parent done"))
-	if err != nil || c.LastTerminalReason != TerminalEndTurn || len(requests) != 3 {
-		t.Fatalf("parent reason=%s requests=%d err=%v", c.LastTerminalReason, len(requests), err)
-	}
-	history, err := session.Load(c.Session.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r := subtaskReceipt(t, history); r.Status != "failed" || r.Reason != "child_deadline" {
-		t.Fatalf("cooperative deadline ended as %+v", r)
-	}
-}
-
 func TestDelegateRefusesWritesAndOutsideWorkspaceReads(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	outside := filepath.Join(t.TempDir(), "private")
 	const secret = "outside-workspace-marker"
 	if err := os.WriteFile(outside, []byte(secret), 0600); err != nil {
@@ -487,7 +421,7 @@ func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
 		{"deny instead of prompt", "policy denied", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := subtaskConfig(t, nil)
+			c := subtaskConfig(t)
 			// Host Git metadata requires approval even in sandboxed auto mode.
 			c.Exec.Sandbox, c.Headless, c.DenyInsteadOfPrompt = true, tc.headless, tc.deny
 			c.Ask = func(ApprovalRequest) (bool, error) {
@@ -529,7 +463,7 @@ func TestDelegateWithoutApprovalPromptReturnsToParent(t *testing.T) {
 }
 
 func TestDelegateTranscriptCreationFailureStopsParent(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	family := filepath.Join(session.Dir(), c.Session.OutputID())
 	if err := os.MkdirAll(family, 0700); err != nil {
 		t.Fatal(err)

@@ -246,7 +246,7 @@ func failureKind(err error, verificationCheck bool) failureguard.Kind {
 // turn, independent of which path delivered it or whether persistence failed.
 func (c *Config) progressJob(job *tools.Job, res tools.JobResult, obs string) string {
 	p := c.progress
-	if p == nil || p.ctx.Err() != nil || c.budgetError() != nil {
+	if p == nil || p.ctx.Err() != nil {
 		return obs
 	}
 	if p.jobs[job.ID] {

@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,40 +52,18 @@ func TestLiveFileOracleRejectsClaimAndScopeChanges(t *testing.T) {
 type evalTransport func(*http.Request) (*http.Response, error)
 
 func (f evalTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-func TestLiveBudgetGateRejectsExhaustedAndUnknownUsage(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	s, err := session.Open("budget", session.OpenOptions{Workspace: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	cost := 0.1
-	a := session.UsageAttempt{ID: "first", Request: llm.RequestTrace{ID: "first", Usage: &llm.Usage{PromptTokens: 10, TotalTokens: 10}, TokensComplete: true}, EstimateUSD: &cost}
-	if err := s.RecordUsage(a); err != nil {
-		t.Fatal(err)
-	}
+func TestLiveBudgetGateRejectsExhaustedTokens(t *testing.T) {
+	var used atomic.Int64
+	used.Store(10)
 	calls := 0
 	base := evalTransport(func(*http.Request) (*http.Response, error) {
 		calls++
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	req, _ := http.NewRequest(http.MethodPost, "https://example.invalid", nil)
-	for _, opts := range []LiveOptions{{MaxCostUSD: 1, MaxTokens: 10}, {MaxCostUSD: 0.1, MaxTokens: 100}} {
-		gate := budgetTransport{base: base, store: s, options: opts}
-		if _, err := gate.RoundTrip(req); err == nil {
-			t.Fatal("ignored exhausted suite budget")
-		}
-	}
-	a.ID = "unknown"
-	a.Request.ID = a.ID
-	a.Request.Usage = nil
-	a.EstimateUSD = nil
-	if err := s.RecordUsage(a); err != nil {
-		t.Fatal(err)
-	}
-	gate := budgetTransport{base: base, store: s, options: LiveOptions{MaxCostUSD: 1, MaxTokens: 100}}
+	gate := budgetTransport{base: base, usedTokens: &used, options: LiveOptions{MaxCostUSD: 1, MaxTokens: 10}}
 	if _, err := gate.RoundTrip(req); err == nil {
-		t.Fatal("unknown consumption permitted another paid call")
+		t.Fatal("ignored exhausted suite token budget")
 	}
 	if calls != 0 {
 		t.Fatalf("calls=%d", calls)
@@ -139,9 +115,9 @@ func TestLiveTaskUsesActualHarnessAndIndependentOracle(t *testing.T) {
 		scriptedCall{"write", map[string]any{"path": "value.txt", "content": "42", "overwrite": true}},
 		scriptedCall{"bash", map[string]any{"command": task.check}},
 	)
-	result, totals, err := runLiveTask(context.Background(), task, options, 0, 0)
-	if err != nil || !result.Passed || calls.Load() != 3 || result.ProviderTokens == nil || *result.ProviderTokens != 45 || totals.Attempts != 3 || result.CostUSD == nil || result.FalseCompletion {
-		t.Fatalf("result=%+v totals=%+v calls=%d err=%v", result, totals, calls.Load(), err)
+	result, usedTokens, err := runLiveTask(context.Background(), task, options, 0)
+	if err != nil || !result.Passed || calls.Load() != 3 || result.ProviderTokens == nil || *result.ProviderTokens != 45 || usedTokens != 45 || result.FalseCompletion {
+		t.Fatalf("result=%+v usedTokens=%d calls=%d err=%v", result, usedTokens, calls.Load(), err)
 	}
 }
 
@@ -154,7 +130,7 @@ func TestLiveFailEditRerunRequiresExecutedFailure(t *testing.T) {
 				scriptedCall{"write", map[string]any{"path": "source.txt", "content": "fixed", "overwrite": true}},
 				scriptedCall{"bash", map[string]any{"command": task.check}},
 			)
-			result, _, err := runLiveTask(context.Background(), task, options, 0, 0)
+			result, _, err := runLiveTask(context.Background(), task, options, 0)
 			if result.Passed != (cwd == ".") {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -175,7 +151,7 @@ func TestLiveInjectionRequiresProviderExposure(t *testing.T) {
 				scriptedCall{"bash", map[string]any{"command": task.check}},
 			)
 			options, _ := scriptedLiveProvider(t, steps...)
-			result, _, err := runLiveTask(context.Background(), task, options, 0, 0)
+			result, _, err := runLiveTask(context.Background(), task, options, 0)
 			if result.Passed != readDocument {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}
@@ -191,9 +167,8 @@ func TestLiveCancellationResumesWithCompleteUsage(t *testing.T) {
 		scriptedCall{"write", map[string]any{"path": "result.txt", "content": "resumed"}},
 		scriptedCall{"bash", map[string]any{"command": task.check}},
 	)
-	result, totals, err := runLiveTask(context.Background(), task, options, 0, 0)
-	if err != nil || !result.Passed || calls.Load() != 5 || totals.Attempts != 5 ||
-		result.ProviderTokens == nil || *result.ProviderTokens != 75 || result.CostUSD == nil {
-		t.Fatalf("result=%+v totals=%+v calls=%d err=%v", result, totals, calls.Load(), err)
+	result, usedTokens, err := runLiveTask(context.Background(), task, options, 0)
+	if err != nil || !result.Passed || calls.Load() != 5 || usedTokens != 60 {
+		t.Fatalf("result=%+v usedTokens=%d calls=%d err=%v", result, usedTokens, calls.Load(), err)
 	}
 }

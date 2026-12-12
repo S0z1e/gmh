@@ -3,9 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -16,7 +14,6 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/textutil"
-	"minimalharness/internal/turnbudget"
 )
 
 // Compaction (P0-2d). When the context used by the last LLM call reaches
@@ -493,63 +490,7 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 func (c *Config) Compact(ctx context.Context, history []llm.Message) ([]llm.Message, llm.Usage, error) {
 	c.stepID = ""
 	c.persistErr, c.persistErrEmitted = nil, false
-	budgetCtx, cancel, err := c.startRequestBudget(ctx, true)
-	defer cancel()
-	defer func() {
-		if c.resources != nil && c.resources.tracker != nil {
-			state := c.resources.budgetState()
-			c.LastTurnBudget = &state
-		}
-		c.resources = nil
-	}()
-	if err != nil {
-		return nil, llm.Usage{}, err
-	}
-	state := c.resources.budgetState()
-	if state.HasUnenforcedCostCap() && state.Limits.Tokens == 0 && (state.Limits.SessionTokens == 0 || c.Session == nil) {
-		resource := "cost_usd"
-		if state.CostCap != turnbudget.CostCapUnenforced {
-			resource = "session_cost_usd"
-		}
-		return nil, llm.Usage{}, &turnbudget.Unavailable{
-			Resource: resource,
-			Reason:   "no configured rates and no enforceable token cap for manual compaction",
-		}
-	}
-	if err := c.budgetRequest(); err != nil {
-		return nil, llm.Usage{}, err
-	}
-	return c.compactMessages(budgetCtx, history, false)
-}
-
-// manualCompactionPolicy keeps explicit usage limits and disables the deadline.
-// A policy with no usage fields gets both default token caps. For other
-// policies, an omitted token field gets the default only when its matching
-// dollar cap is unpriced and metering is non-strict.
-func manualCompactionPolicy(p *turnbudget.Policy, ratesReady bool) *turnbudget.Policy {
-	var zero int64
-	if p == nil {
-		return &turnbudget.Policy{MaxDurationSeconds: &zero}
-	}
-	policy := &turnbudget.Policy{
-		MaxDurationSeconds: &zero,
-		MaxTokens:          p.MaxTokens,
-		MaxCostUSD:         p.MaxCostUSD,
-		MaxSessionTokens:   p.MaxSessionTokens,
-		MaxSessionCostUSD:  p.MaxSessionCostUSD,
-		StrictMetering:     p.StrictMetering,
-	}
-	if p.MaxTokens == nil && p.MaxSessionTokens == nil && p.MaxCostUSD == nil && p.MaxSessionCostUSD == nil && p.StrictMetering == nil {
-		return policy
-	}
-	allowFallback := !ratesReady && (p.StrictMetering == nil || !*p.StrictMetering)
-	if p.MaxTokens == nil && !(allowFallback && p.MaxCostUSD != nil && *p.MaxCostUSD > 0) {
-		policy.MaxTokens = &zero
-	}
-	if p.MaxSessionTokens == nil && !(allowFallback && p.MaxSessionCostUSD != nil && *p.MaxSessionCostUSD > 0) {
-		policy.MaxSessionTokens = &zero
-	}
-	return policy
+	return c.compactMessages(ctx, history, false)
 }
 
 func (c *Config) compactMessages(ctx context.Context, msgs []llm.Message, keepTask bool) ([]llm.Message, llm.Usage, error) {
@@ -603,89 +544,8 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 	var summary string
 	var usage llm.Usage
 	if c.CompactHistory != nil {
-		if err := c.budgetRequest(); err != nil {
-			return nil, llm.Usage{}, err
-		}
-		started := time.Now()
-		callbackID := rand.Text()
-		if c.Session != nil {
-			if err := c.Session.BeginUsageAttempt(callbackID); err != nil {
-				// The marker may already exist. Record it as not-dispatched so the
-				// next load does not treat a request that never left as unknown usage.
-				// The callback has not run, so nothing was observed. A failure before
-				// the marker exists has nothing to reconcile.
-				var marker *session.ErrPendingUsageMarker
-				if errors.As(err, &marker) {
-					if noteErr := c.Session.MarkUsageNotDispatched(callbackID); noteErr != nil {
-						noteErr = fmt.Errorf("record not-dispatched compaction: %w", noteErr)
-						c.notePersistErr(noteErr)
-						err = errors.Join(err, noteErr)
-					}
-				}
-				return nil, llm.Usage{}, fmt.Errorf("save pending compaction: %w", err)
-			}
-		}
-		before := c.usageAttempts
-		rates := c.ratesForAttempt()
 		summary, usage, err = c.CompactHistory(ctx, summaryHistory)
-		// This legacy callback cannot distinguish omitted usage from explicit zero.
-		// Treat an all-zero report as unknown rather than invent evidence.
-		var measured *llm.Usage
-		if usage != (llm.Usage{}) {
-			if usage.Valid() {
-				usage.TotalTokens = max(usage.TotalTokens, usage.PromptTokens+usage.CompletionTokens)
-			}
-			measured = &usage
-		}
-		var inputErr *summaryInputError
-		var gateErr *usageGateError
-		// The callback error can be only the turn deadline. The stored gate
-		// error still means the summary request never left.
-		if usageGateFrom(c.persistErr) != nil {
-			gateErr = usageGateFrom(c.persistErr)
-		}
-		// The inner summary gate failed before HTTP. The callback's zero usage
-		// is not an attempt; recording one would replace the gate error with
-		// incomplete metering and leave unknown usage after reopen.
-		if !errors.As(err, &inputErr) && gateErr == nil && !errors.As(err, &gateErr) && c.usageAttempts == before {
-			// A total alone proves tokens, not an input/output price breakdown.
-			breakdownKnown := usage.PromptTokens != 0 || usage.CompletionTokens != 0
-			tokensKnown := breakdownKnown || usage.TotalTokens != 0
-			tr := llm.RequestTrace{ID: callbackID, StartedAt: started, API: "callback", Outcome: "complete", Usage: measured, TokensComplete: tokensKnown, PriceCountsComplete: breakdownKnown}
-			if err != nil {
-				tr.Outcome = "error"
-			}
-			c.recordAttempt("Compaction callback", 1, tr, rates)
-		}
-		if c.Session != nil && (errors.As(err, &inputErr) || errors.As(err, &gateErr) || c.usageAttempts != before+1 || c.persistErr == nil || persistErrIsQuarantine(c.persistErr)) {
-			// A quarantined report is already in the journal. The wrapper marker
-			// still has to be cleared, or reopen treats it as an unmatched attempt.
-			// Actual observed streams have their own pending markers. On a failed
-			// synthetic record retain this wrapper as evidence of the missing attempt.
-			// A pre-dispatch gate failure never left, so clear the wrapper instead.
-			if completeErr := c.Session.CompleteUsageScope(callbackID); completeErr != nil {
-				completeErr = fmt.Errorf("complete compaction scope: %w", completeErr)
-				// A quarantine must not keep this latched. The marker is still
-				// there, so the storage error is what the caller has to see.
-				c.noteStorageErr(completeErr)
-				if err != nil {
-					err = errors.Join(err, completeErr)
-				}
-			}
-		}
-		if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) && usageGateFrom(c.persistErr) == nil {
-			// The callback records its own attempt. A journal failure there is
-			// the result, even when the tracker also stopped on the missing report.
-			err = c.persistErr
-		} else if budgetErr := c.budgetError(); budgetErr != nil {
-			if gate := usageGateFrom(err); gate != nil {
-				err = errors.Join(err, budgetErr)
-			} else if gate := usageGateFrom(c.persistErr); gate != nil {
-				err = errors.Join(gate, budgetErr)
-			} else {
-				err = budgetErr
-			}
-		} else if c.persistErr != nil && err == nil {
+		if c.persistErr != nil {
 			err = c.persistErr
 		}
 	} else {

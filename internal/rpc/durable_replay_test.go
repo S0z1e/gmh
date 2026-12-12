@@ -24,7 +24,6 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 )
 
 func TestOversizedReplayEventPreservesEarlierHistory(t *testing.T) {
@@ -1608,11 +1607,6 @@ func TestSlowReaderKeepsCriticalEventsAndTheTurn(t *testing.T) {
 		}
 	}
 	s.app.Cfg.Tools = tools.Defs()
-	// A turn with no budget encodes the zero time as a huge year and the
-	// settled event no longer fits one frame. A named token cap opens the
-	// budget at the start, so agent_settled stays a normal lifecycle frame.
-	tokens := int64(1000000000)
-	s.app.Cfg.TurnBudget = &turnbudget.Policy{MaxTokens: &tokens}
 	cancelled := make(chan struct{})
 	var calls atomic.Int32
 	var once sync.Once
@@ -2723,15 +2717,8 @@ func TestRotationDoesNotReserveAMarkerWhenNothingIsEvicted(t *testing.T) {
 	}
 }
 
-func TestNewSessionKeepsOneBoundaryWhenANoticeFollowsTheSeal(t *testing.T) {
+func TestNewSessionKeepsOneBoundary(t *testing.T) {
 	s, out := usageRegressionServer(t, true)
-	s.app.Rates.Complete = true
-	s.app.Cfg.UsageRates = s.app.Rates
-	zero := 0.0
-	s.app.Cfg.TurnBudget = &turnbudget.Policy{MaxCostUSD: &zero, MaxSessionCostUSD: &zero}
-	if !s.app.RatesReady() {
-		t.Fatal("rates are not ready")
-	}
 	log, err := openReplayLog(s.app.Store.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -2756,11 +2743,8 @@ func TestNewSessionKeepsOneBoundaryWhenANoticeFollowsTheSeal(t *testing.T) {
 	if bytes.Count(oldRaw, []byte(`"type":"replay_boundary"`)) != 1 || bytes.Count(newRaw, []byte(`"type":"replay_boundary"`)) != 1 {
 		t.Fatalf("boundary copies\nold=%s\nnew=%s", oldRaw, newRaw)
 	}
-	if !bytes.Contains(newRaw, []byte(`"type":"notice"`)) {
-		t.Fatalf("destination missed the notice: %s", newRaw)
-	}
 	if bytes.Contains(oldRaw, []byte(`"type":"replay_omitted"`)) {
-		t.Fatalf("old log recorded the new session's notice as an omission: %s", oldRaw)
+		t.Fatalf("old log recorded an omission: %s", oldRaw)
 	}
 	out.Reset()
 }

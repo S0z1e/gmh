@@ -17,7 +17,6 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/textutil"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -28,7 +27,7 @@ const investigationArg = "--internal-foreground-investigation"
 type investigationSpec struct {
 	Family, TranscriptID, Root, GuidanceID string
 	Untrusted, Sandbox, ImageInput         bool
-	Headless, Deny, Trace, Strict          bool
+	Headless, Deny, Trace                  bool
 	HasContinuation                        bool
 	MaxSteps, ContextLimit, Attempts, Doom int
 	Client                                 *llm.Client
@@ -66,10 +65,6 @@ type investigationReply struct {
 	Approved            bool
 	Decision            ContinuationDecision
 	Error, StorageError string
-	Quarantined         bool
-	ChildStop           *turnbudget.ChildStop   `json:",omitempty"`
-	Exceeded            *turnbudget.Exceeded    `json:",omitempty"`
-	Unavailable         *turnbudget.Unavailable `json:",omitempty"`
 	Detached, TimedOut  bool
 	Provider            *providerFrame `json:",omitempty"`
 }
@@ -92,7 +87,6 @@ type investigationPeer struct {
 	writeMu   sync.Mutex
 	exchanges sync.Map // attempt ID to *providerExchange
 	replies   <-chan investigationReply
-	strict    bool
 }
 
 // The serial child loop has at most one request outstanding. Losing the
@@ -108,30 +102,6 @@ func (p *investigationPeer) send(req investigationRequest) {
 	if err := p.out.Encode(req); err != nil {
 		tools.ExitOrphanedInvestigation()
 	}
-}
-
-func (p *investigationPeer) meter(c *Config, req investigationRequest) error {
-	reply := p.call(req)
-	switch {
-	case reply.ChildStop != nil:
-		c.resources.failure = reply.ChildStop
-	case reply.Exceeded != nil:
-		c.resources.failure = reply.Exceeded
-	case reply.Unavailable != nil:
-		c.resources.failure = reply.Unavailable
-	}
-	if reply.Quarantined {
-		c.notePersistErr(errInvalidProviderUsage)
-	} else if reply.StorageError != "" {
-		c.noteStorageErr(errors.New(reply.StorageError))
-	}
-	if c.persistErr != nil {
-		return c.persistErr
-	}
-	if err := c.budgetError(); err != nil {
-		return err
-	}
-	return reply.err()
 }
 
 func init() {
@@ -152,7 +122,7 @@ func serveInvestigation() int {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	replies := make(chan investigationReply)
-	peer := &investigationPeer{out: json.NewEncoder(os.Stdout), replies: replies, strict: spec.Strict}
+	peer := &investigationPeer{out: json.NewEncoder(os.Stdout), replies: replies}
 	go func() {
 		for {
 			var r investigationReply
@@ -272,7 +242,7 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	answer = strings.ToValidUTF8(answer, "\uFFFD")
 	result.Report.Result = textutil.Prefix(answer, session.MaxSubtaskResultBytes)
 	result.Report.Truncated = len(result.Report.Result) < len(answer)
-	if c.persistErr != nil && !persistErrIsQuarantine(c.persistErr) {
+	if c.persistErr != nil {
 		result.StorageError = c.persistErr.Error()
 	}
 	return result

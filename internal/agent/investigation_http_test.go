@@ -21,7 +21,7 @@ import (
 )
 
 func TestDelegateUsesConfiguredProviderTransport(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	var calls atomic.Int32
 	c.Client = fakeBudgetClient(func(r *http.Request) (*http.Response, error) {
 		switch calls.Add(1) {
@@ -72,14 +72,13 @@ func TestDelegateUsesConfiguredProviderTransport(t *testing.T) {
 	if report := savedSubtask(t, c); report.Status != "completed" || report.Result != "finding from configured transport" {
 		t.Fatalf("wrong child receipt: %+v", report)
 	}
-	totals, err := c.Session.UsageTotals()
-	if err != nil || totals.Attempts != 3 || totals.Usage.TotalTokens != 61 || usage.TotalTokens != 61 {
-		t.Fatalf("usage=%+v session=%+v err=%v", usage, totals, err)
+	if usage.TotalTokens != 61 {
+		t.Fatalf("usage=%+v", usage)
 	}
 }
 
 func TestCancelChildWhileConfiguredTransportIsStuck(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	var calls atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
@@ -130,7 +129,7 @@ func TestCancelChildWhileConfiguredTransportIsStuck(t *testing.T) {
 }
 
 func TestBackgroundTransportCallsStayBoundedAcrossTurns(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -174,11 +173,6 @@ func TestBackgroundTransportCallsStayBoundedAcrossTurns(t *testing.T) {
 			unblock()
 		}
 		report = session.SubtaskResult{}
-		before, err := c.Session.UsageTotals()
-		if err != nil {
-			t.Fatal(err)
-		}
-		requests := wireCalls.Load()
 		answer, _, err := c.Run(ctx, []llm.Message{{Role: "user", Content: "launch"}})
 		if err != nil || answer != "parent ready" || len(c.Subtasks()) != 0 {
 			t.Fatalf("turn %d: answer=%q live=%v err=%v", i, answer, c.Subtasks(), err)
@@ -189,12 +183,8 @@ func TestBackgroundTransportCallsStayBoundedAcrossTurns(t *testing.T) {
 				t.Fatalf("turn %d: %+v", i, report)
 			}
 		case i == maxBackgroundSubtasks:
-			if report.Reason != "child_transport_limit" || childCalls.Load() != maxBackgroundSubtasks {
+			if report.Status != "failed" || childCalls.Load() != maxBackgroundSubtasks {
 				t.Fatalf("transport capacity exceeded: child calls=%d report=%+v", childCalls.Load(), report)
-			}
-			after, err := c.Session.UsageTotals()
-			if err != nil || after.Attempts-before.Attempts != int(wireCalls.Load()-requests) {
-				t.Fatalf("refused dispatch changed accounting: before=%+v after=%+v err=%v", before, after, err)
 			}
 		default:
 			if report.Status != "completed" || report.Result != "finding" || childCalls.Load() != maxBackgroundSubtasks+1 {
@@ -205,7 +195,7 @@ func TestBackgroundTransportCallsStayBoundedAcrossTurns(t *testing.T) {
 }
 
 func TestChildRetriesRelayedTCPResetAfterPartialUsage(t *testing.T) {
-	c := subtaskConfig(t, nil)
+	c := subtaskConfig(t)
 	c.MaxLLMAttempts = 3
 	var calls atomic.Int32
 	c.Client = fakeBudgetClient(func(*http.Request) (*http.Response, error) {
@@ -232,8 +222,7 @@ func TestChildRetriesRelayedTCPResetAfterPartialUsage(t *testing.T) {
 	if report := savedSubtask(t, c); report.Status != "completed" || report.Result != "finding after retry" {
 		t.Fatalf("wrong child receipt: %+v", report)
 	}
-	totals, err := c.Session.UsageTotals()
-	if err != nil || totals.Attempts != 4 || totals.Usage.TotalTokens != 66 || usage.TotalTokens != 66 {
-		t.Fatalf("usage=%+v totals=%+v err=%v", usage, totals, err)
+	if usage.TotalTokens != 66 {
+		t.Fatalf("usage=%+v", usage)
 	}
 }

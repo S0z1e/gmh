@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -1159,26 +1158,23 @@ func TestModelSwitchHonorsExplicitProvider(t *testing.T) {
 		t.Setenv("OPENAI_MODEL", "")
 		t.Setenv("OPENAI_API_MODE", "")
 		t.Setenv("OPENAI_BASE_URL", "")
-		a, runner, _ := setupTestApp(t, "auto", nil, func(root string) { writePricedHarness(t, root) })
+		a, runner, _ := setupTestApp(t, "auto", nil)
 		a.Config.Providers["other"] = config.Provider{
 			API: "responses", BaseURL: "https://other.example/v1",
 			Models: []config.Model{{ID: "other-only"}, {ID: "mock"}},
 		}
 		return a, runner
 	}
-	checkUnchanged := func(t *testing.T, a *app.App, client *llm.Client, rates llm.Rates) {
+	checkUnchanged := func(t *testing.T, a *app.App, client *llm.Client) {
 		t.Helper()
 		if a.Cfg.Client != client || a.Provider != "mock" || a.Model.ID != "mock" || a.Cfg.Client.Model != "mock" {
 			t.Errorf("rejected switch selected %s/%s, original client retained = %t", a.Provider, a.Model.ID, a.Cfg.Client == client)
-		}
-		if !reflect.DeepEqual(a.Rates, rates) || !reflect.DeepEqual(a.Cfg.UsageRates, rates) {
-			t.Error("rejected switch changed the active rates")
 		}
 	}
 	const wantError = `unknown model "other-only" for provider "mock"`
 	t.Run("RPC", func(t *testing.T) {
 		a, runner := setup(t)
-		client, rates := a.Cfg.Client, a.Rates
+		client := a.Cfg.Client
 		d := startDriver(t, a, runner)
 		d.waitFor("ready", 5*time.Second)
 		defer d.quit(t)
@@ -1191,18 +1187,18 @@ func TestModelSwitchHonorsExplicitProvider(t *testing.T) {
 		if state["model"] != "mock" || state["api"] != "chat" {
 			t.Errorf("get_state after rejection = %v/%v, want mock/chat", state["model"], state["api"])
 		}
-		checkUnchanged(t, a, client, rates)
+		checkUnchanged(t, a, client)
 	})
 	t.Run("REPL", func(t *testing.T) {
 		a, runner := setup(t)
-		client, rates := a.Cfg.Client, a.Rates
+		client := a.Cfg.Client
 		var printed string
 		runner.Print = func(format string, args ...any) { printed = fmt.Sprintf(format, args...) }
 		runner.Handle(t.Context(), "/model mock/other-only")
 		if !strings.Contains(printed, "[error] "+wantError) {
 			t.Errorf("/model printed %q, want %q", printed, wantError)
 		}
-		checkUnchanged(t, a, client, rates)
+		checkUnchanged(t, a, client)
 
 		for _, step := range []struct{ arg, provider, model string }{
 			{"other-only", "other", "other-only"}, // bare name available only on other

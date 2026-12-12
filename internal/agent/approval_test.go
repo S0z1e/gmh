@@ -19,7 +19,6 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workdir"
 )
 
@@ -63,13 +62,11 @@ func TestAutomaticApprovalReviewsExactInvocationAndAccountsUsage(t *testing.T) {
 	for _, tc := range []struct {
 		name, reply string
 		status      int
-		cap         int64
 	}{
 		{name: "approve", reply: "APPROVE"},
 		{name: "deny", reply: "DENY"},
 		{name: "malformed", reply: "APPROVE\nDENY"},
 		{name: "provider error", status: http.StatusServiceUnavailable},
-		{name: "over budget", reply: "APPROVE", cap: 30},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
@@ -131,9 +128,6 @@ func TestAutomaticApprovalReviewsExactInvocationAndAccountsUsage(t *testing.T) {
 					return false, nil
 				},
 			}
-			if tc.cap > 0 {
-				cfg.TurnBudget = &turnbudget.Policy{MaxTokens: &tc.cap}
-			}
 			wantDecision := "denied"
 			wantCalls, wantTokens := int32(3), 61
 			if tc.name == "approve" {
@@ -142,16 +136,12 @@ func TestAutomaticApprovalReviewsExactInvocationAndAccountsUsage(t *testing.T) {
 			if tc.status != 0 {
 				wantTokens = 38
 			}
-			if tc.cap != 0 {
-				wantCalls, wantTokens = 2, 38
-			}
 			_, usage, err := cfg.RunTask(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "Rewritten by a context hook."}}, task)
-			if tc.cap == 0 && err != nil || tc.cap != 0 && cfg.LastTerminalReason != TerminalBudgetExceeded {
+			if err != nil {
 				t.Fatalf("run: reason=%s err=%v", cfg.LastTerminalReason, err)
 			}
-			metering, err := store.UsageTotals()
-			if err != nil || calls.Load() != wantCalls || metering.Attempts != int(wantCalls) || usage.TotalTokens != wantTokens || metering.Usage.TotalTokens != wantTokens {
-				t.Fatalf("calls=%d usage=%+v metering=%+v err=%v", calls.Load(), usage, metering, err)
+			if calls.Load() != wantCalls || usage.TotalTokens != wantTokens {
+				t.Fatalf("calls=%d usage=%+v", calls.Load(), usage)
 			}
 			got, err := os.ReadFile(path)
 			if wantDecision == "approved" {
@@ -162,7 +152,7 @@ func TestAutomaticApprovalReviewsExactInvocationAndAccountsUsage(t *testing.T) {
 				t.Fatalf("unapproved write reached disk: %v", err)
 			}
 			audit, err := os.ReadFile(store.AuditPath())
-			if err != nil || !strings.Contains(string(audit), `"approver":"reviewer"`) || tc.cap == 0 && !strings.Contains(string(audit), `"decision":"`+wantDecision+`"`) {
+			if err != nil || !strings.Contains(string(audit), `"approver":"reviewer"`) || !strings.Contains(string(audit), `"decision":"`+wantDecision+`"`) {
 				t.Fatalf("missing review outcome in audit: %s (%v)", audit, err)
 			}
 		})

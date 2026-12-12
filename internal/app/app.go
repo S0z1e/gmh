@@ -26,7 +26,6 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/workspace"
 )
 
@@ -222,9 +221,6 @@ type App struct {
 	// current provider's name ("" before Setup).
 	Config   *config.File
 	Provider string
-	// Rates configures cost estimates (zero = unconfigured: no estimate
-	// is shown, only the "real price unverified" label).
-	Rates llm.Rates
 	// ResumedMessage is non-empty when --resume loaded a session.
 	ResumedMessage string
 	// RecoveredJobs summarizes any retained background jobs inspected while
@@ -270,9 +266,6 @@ type App struct {
 	pendingNotices       []tools.JobNotice
 	heartbeatWarnings    *session.HeartbeatWarnings
 	RecoveryNotices      []string
-	// CostCapNotice is a one-time, non-error notice for this session when
-	// the active model has rates and at least one dollar cap is disabled.
-	CostCapNotice string
 }
 
 // StartupInterruptContext handles Ctrl-C during CLI or TUI setup. The first
@@ -612,7 +605,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		MaxSteps:            resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
 		Session:             store,
 		Verification:        cfg.Verification,
-		TurnBudget:          cfg.TurnBudget,
 		DenyInsteadOfPrompt: deny,
 		Headless:            p.Headless,
 	}
@@ -640,15 +632,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		a.TUITheme = cfg.TUITheme
 	}
 
-	envRates, err := llm.RatesFromEnv()
-	if err != nil {
-		store.Close()
-		return nil, err
-	}
-	rates := ratesForModel(envRates, provName, mdl)
-	a.Rates = rates
-	a.Cfg.UsageRates = rates
-
 	// Images stored in a resumed session carry only paths; re-read
 	// their bytes now, while the executor exists.
 	a.hydrateImages(a.History)
@@ -671,7 +654,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 			return nil, fmt.Errorf("-attach %q: %w", path, err)
 		}
 	}
-	a.noteDisabledCostCap()
 	setupComplete = true
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, a.Close())
@@ -837,100 +819,6 @@ func (a *App) RefreshOrphanedJobs() ([]tools.OrphanedSessionJobs, string) {
 	return orphans, notice
 }
 
-// noteDisabledCostCap records a non-blocking notice when this session's
-// model has a usable price schedule and a dollar cap is disabled. The text
-// names each disabled cap. It is stored once for the session, including
-// across resume. The in-memory notice is set only when this call records it.
-func (a *App) noteDisabledCostCap() bool {
-	if a == nil {
-		return false
-	}
-	a.CostCapNotice = ""
-	if a.Cfg == nil || a.Store == nil || !a.RatesReady() {
-		return false
-	}
-	limits, err := a.Cfg.TurnBudget.Resolve()
-	if err != nil {
-		return false
-	}
-	text := disabledCostCapText(a.Store.ID, limits)
-	if text == "" {
-		return false
-	}
-	prior, err := a.Store.CostCapNoticeText()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not read cost-cap notice: %v\n", err)
-		return false
-	}
-	if prior != "" {
-		return false
-	}
-	if err := a.Store.RecordCostCapNotice(text); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not record cost-cap notice: %v\n", err)
-		return false
-	}
-	a.CostCapNotice = text
-	return true
-}
-
-// announceDisabledCostCap emits the one-time notice when this session has
-// not shown it yet. Startup frontends print CostCapNotice themselves; later
-// model and session changes use the event so it is not repeated on polls.
-func (a *App) announceDisabledCostCap() {
-	if !a.noteDisabledCostCap() || a.Cfg == nil || a.Cfg.OnEvent == nil || a.Store == nil {
-		return
-	}
-	a.Cfg.OnEvent(agent.Event{Kind: agent.EventNotice, NoticeLevel: "info", SessionID: a.Store.ID, Text: a.CostCapNotice})
-}
-
-func disabledCostCapText(sessionID string, limits turnbudget.Limits) string {
-	var missing []string
-	if turnbudget.CostCapState(limits.CostUSD, true) == turnbudget.CostCapNone {
-		missing = append(missing, "turn")
-	}
-	if turnbudget.CostCapState(limits.SessionCostUSD, true) == turnbudget.CostCapNone {
-		missing = append(missing, "session")
-	}
-	if len(missing) == 0 {
-		return ""
-	}
-	parts := []string{fmt.Sprintf("no %s cost cap configured for session %s", strings.Join(missing, " or "), sessionID)}
-	if limits.Tokens > 0 {
-		parts = append(parts, fmt.Sprintf("turn token cap still applies (max %d tokens)", limits.Tokens))
-	}
-	if limits.SessionTokens > 0 {
-		parts = append(parts, fmt.Sprintf("session token cap still applies (max %d tokens)", limits.SessionTokens))
-	}
-	if limits.Tokens == 0 && limits.SessionTokens == 0 {
-		parts = append(parts, "token caps are also disabled")
-	}
-	return strings.Join(parts, "; ")
-}
-
-// CurrentCostCap is the dollar-cap label for the rates available now.
-// A stored turn keeps its recorded usage and is relabeled after a model switch.
-func (a *App) CurrentCostCap() (turnbudget.State, bool) {
-	if a == nil || a.Cfg == nil {
-		return turnbudget.State{}, false
-	}
-	rates := a.RatesReady()
-	if a.Cfg.LastTurnBudget != nil {
-		return a.Cfg.LastTurnBudget.WithCurrentRates(rates), true
-	}
-	limits, err := a.Cfg.TurnBudget.Resolve()
-	if err != nil {
-		return turnbudget.State{}, false
-	}
-	return turnbudget.Label(limits, rates), true
-}
-
-func (a *App) RatesReady() bool {
-	if a.Cfg == nil || a.Cfg.Client == nil {
-		return false
-	}
-	return a.Cfg.RatesReady()
-}
-
 // OrphanedNotice returns the latest formatted notice of orphaned workspace jobs.
 func (a *App) OrphanedNotice() string {
 	if a == nil {
@@ -1028,13 +916,6 @@ func clientTimeouts(mdl config.Model) (timeout, idle time.Duration) {
 	return timeout, idle
 }
 
-// ratesForModel merges explicit environment rates over the model's configured
-// cost schedule field-by-field so partial env overrides (e.g. missing
-// OPENAI_PRICE_CACHE_WRITE_PER_MTOK) still inherit model config fields.
-func ratesForModel(envRates llm.Rates, provName string, mdl config.Model) llm.Rates {
-	return config.ModelRates(envRates, provName, mdl)
-}
-
 func (a *App) SwitchModel(provider, model string) (provName, modelID, api string, err error) {
 	if a.Config == nil || a.Cfg == nil {
 		return "", "", "", fmt.Errorf("no config loaded")
@@ -1116,24 +997,12 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		contextLimit = config.DefaultContextWindow
 	}
 	timeout, idle := clientTimeouts(mdl)
-	envRates, err := llm.RatesFromEnv()
-	if err != nil {
-		return "", "", "", err
-	}
-	rates := ratesForModel(envRates, provName, mdl)
 	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
 	a.Cfg.Exec.ImageInput = slices.Contains(mdl.Input, "image")
 	a.Model = mdl
 	a.Provider = provName
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
-	a.Rates = rates
-	a.Cfg.UsageRates = rates
-	if a.Cfg.LastTurnBudget != nil {
-		current := a.Cfg.LastTurnBudget.WithCurrentRates(a.RatesReady())
-		a.Cfg.LastTurnBudget = &current
-	}
-	a.announceDisabledCostCap()
 	if _, ok := cfg.Providers[provName]; ok {
 		a.Cfg.ProviderName = provName
 	} else {
@@ -1278,7 +1147,6 @@ func (a *App) newSession(fire bool) (*session.Store, error) {
 	}
 	a.releasePreviousSession(old, store.ID)
 	a.RefreshOrphanedJobs()
-	a.announceDisabledCostCap()
 	if fire {
 		a.fireSessionEvents(oldID, store.ID)
 	}
@@ -1420,7 +1288,6 @@ func (a *App) loadSession(id string, steal, rebind bool) ([]llm.Message, error) 
 		a.releasePreviousSession(old, store.ID)
 	}
 	a.RefreshOrphanedJobs()
-	a.announceDisabledCostCap()
 	a.fireSessionEvents(oldID, store.ID)
 	return history, nil
 }
@@ -1473,34 +1340,21 @@ func (a *App) RenameSession(oldID, newID string) error {
 // rates are configured (App.Rates); the estimate is always labelled
 // with its source, and the provider's real price stays unverified.
 type Runner struct {
-	historyLoadErr          error
-	App                     *App
-	SessionUsage            llm.Usage
-	RunUsage                llm.Usage
-	RunCost                 float64
-	SessionMetering         session.UsageTotals
-	usageStore              *session.Store
-	runBaseline             session.UsageTotals
-	MeteringAvailable       bool
-	runAccountingIncomplete bool
-	SessionCost             float64 // USD estimate, accumulated per turn
-	// Turns counts completed agent turns (slash commands excluded),
-	// for the TUI meta line.
+	historyLoadErr error
+	App            *App
+	SessionUsage   llm.Usage
+	RunUsage       llm.Usage
+	// Turns counts completed agent turns (slash commands excluded).
 	Turns int
 	// LastErr is the error of the most recent turn (nil on success).
 	// The RPC server reads it to report a turn's outcome; the plain
-	// CLI and TUI already print the error through Print.
+	// CLI already prints the error through Print.
 	LastErr error
-	// ConfirmSteal asks before /steal may signal another process. The CLI and
-	// TUI set it; a nil callback refuses the steal instead of guessing. The
-	// context ends when the frontend shuts down, so a pending prompt cannot
-	// block process exit.
+	// ConfirmSteal asks before /steal may signal another process.
 	ConfirmSteal func(ctx context.Context, id string) (bool, error)
 	// OnCompact, when set, fires after a successful compaction
 	// (manual or automatic) with the new message count and the
-	// summary's token count. The RPC server sets it to emit the
-	// compacted event; the CLI and TUI leave it nil and keep their
-	// [compact] print.
+	// summary's token count.
 	OnCompact func(messages, summaryTokens int)
 	Print     func(format string, args ...any)
 }
@@ -1519,22 +1373,19 @@ func (r *Runner) finishNewSession(store *session.Store, err error) (string, erro
 	if err != nil {
 		return "", err
 	}
-	if err := r.RefreshUsage(); err != nil {
-		return "", err
-	}
+	r.SessionUsage = llm.Usage{}
+	r.RunUsage = llm.Usage{}
 	r.Turns = 0
 	r.LastErr = nil
 	return store.ID, nil
 }
 
-// ResumeSession restores lifetime totals and starts fresh current-run totals. It returns how many messages were loaded.
-// Another process holding the writer returns ErrSessionBusy; use StealSession after the user confirms.
+// ResumeSession switches to an existing session and starts fresh current-run totals.
 func (r *Runner) ResumeSession(id string) (int, error) {
 	return r.finishResume(r.App.LoadSession(id))
 }
 
 // StealSession resumes id by taking its writer lease in the same handoff.
-// rebind adopts a legacy transcript or moves the session, and only after confirmation.
 func (r *Runner) StealSession(id string, rebind bool) (int, error) {
 	return r.finishResume(r.App.StealSession(id, rebind))
 }
@@ -1551,25 +1402,23 @@ func (r *Runner) finishResume(history []llm.Message, err error) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	r.usageStore = nil
-	if err := r.RefreshUsage(); err != nil {
-		return 0, err
-	}
+	r.SessionUsage = llm.Usage{}
+	r.RunUsage = llm.Usage{}
 	r.Turns = 0
 	r.LastErr = nil
 	return len(history), nil
 }
 
-// costLine renders the estimate suffix for a usage line, or the
-// unverified label when no rates are configured. The label names the
-// provider from the base URL: a second provider must not inherit
-// OpenConsole's name.
-func (r *Runner) costLine(cost float64) string {
-	label := r.App.Cfg.Client.ProviderName() + " price unverified"
-	if !r.App.Rates.Configured {
-		return "fee: " + label
+func (r *Runner) recordUsage(u llm.Usage) {
+	if !u.Valid() {
+		return
 	}
-	return fmt.Sprintf("est. cost: ~$%.4f (rates: %s; %s)", cost, r.App.Rates.Source, label)
+	if r.SessionUsage.CanAdd(u) {
+		r.SessionUsage.Add(u)
+	}
+	if r.RunUsage.CanAdd(u) {
+		r.RunUsage.Add(u)
+	}
 }
 
 // ParsePluginCommand splits a "/name" or "/name args" line into the
@@ -1801,17 +1650,7 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		}
 		return true
 	case "/usage":
-		if err := r.RefreshUsage(); err != nil {
-			r.LastErr = err
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("[usage] session: %s | %s | %s\n[usage] current run: %s | %s", r.sessionUsageLine(), r.sessionCostLine(), r.usageCoverage(), r.runUsageLine(), r.runCostLine())
-		if r.App != nil && r.App.Store != nil {
-			if recovery, err := r.App.Store.UsageRecovery(); err == nil && len(recovery.Artifacts) > 0 {
-				r.Print("[usage] blocking artifacts: %s", session.FormatUsageArtifacts(recovery.Artifacts))
-			}
-		}
+		r.Print("[usage] session: %s\n[usage] current run: %s", r.SessionUsage, r.RunUsage)
 		return false
 	case "/prune-artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
@@ -1833,11 +1672,6 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		r.Print("Context cleared. Cleared messages stay in %s but won't reload on --resume (it starts from the clear point).", r.App.Store.Path)
 		return false
 	case "/compact":
-		if err := r.RefreshUsage(); err != nil {
-			r.LastErr = err
-			r.Print("[error] %v", err)
-			return false
-		}
 		r.doCompact(ctx)
 		return false
 	}
@@ -2028,12 +1862,9 @@ func (r *Runner) printJobs() {
 	}
 }
 
-// prepareInput refreshes usage and retries a failed history reload before
-// extending the conversation with a skill or a task.
+// prepareInput retries a failed history reload before extending the
+// conversation with a skill or a task.
 func (r *Runner) prepareInput() error {
-	if err := r.RefreshUsage(); err != nil {
-		return err
-	}
 	if r.historyLoadErr != nil {
 		msgs, err := session.Load(r.App.Store.ID)
 		if err != nil {
@@ -2093,8 +1924,6 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 	r.App.History = append(r.App.History, turnContext)
 	history = append(append([]llm.Message(nil), history...), turnContext)
 	r.configureCompaction()
-	previousCost := r.SessionCost
-	previousMetering := r.SessionMetering
 	text, usage, err := r.App.Cfg.RunTask(ctx, history, userMsg.Content)
 	r.LastErr = err
 	if err != nil {
@@ -2117,21 +1946,8 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		}
 		r.Print("[error] %v", loadErr)
 	}
-	turnCost := r.accountRun(usage, previousCost)
-	// One Print call for both lines: consecutive tea.Println calls
-	// reverse their order in Bubble Tea v2 (verified), so the turn
-	// and session lines must travel as a single print.
-	turnLine := fmt.Sprintf("[usage] turn: %s", usage)
-	if note := r.unenforcedCostNote(); note != "" {
-		turnLine += " | " + note
-	} else if r.MeteringAvailable && r.App.Rates.Configured && r.SessionMetering.UnpricedAttempts() == previousMetering.UnpricedAttempts() {
-		turnLine += " | " + r.costLine(turnCost)
-	}
-	if !r.MeteringAvailable {
-		r.Print("\n%s\n[usage] session: unavailable (accounting error)", turnLine)
-		return
-	}
-	r.Print("\n%s\n[usage] session: %s | %s", turnLine, r.sessionUsageLine(), r.sessionCostLine())
+	r.recordUsage(usage)
+	r.Print("\n[usage] turn: %s\n[usage] session: %s", usage, r.SessionUsage)
 }
 
 func (a *App) turnContext(contrib string) llm.Message {
@@ -2186,21 +2002,13 @@ func (r *Runner) doCompact(ctx context.Context) {
 		return
 	}
 	r.configureCompaction()
-	previousCost := r.SessionCost
 	_, usage, err := r.App.Cfg.Compact(ctx, r.App.History)
-	r.accountRun(usage, previousCost)
+	r.recordUsage(usage)
 	if err != nil {
 		r.LastErr = err
 		r.Print("[compact] failed: %v (history unchanged)", err)
 	} else {
 		r.App.Cfg.LastPromptTokens = 0
-	}
-	if note := r.unenforcedCostNote(); note != "" {
-		if budget := r.App.Cfg.LastTurnBudget; budget != nil {
-			r.Print("[compact] %s. Token limits (0 disables a limit): turn %d, session %d", note, budget.Limits.Tokens, budget.Limits.SessionTokens)
-		} else {
-			r.Print("[compact] %s", note)
-		}
 	}
 }
 
