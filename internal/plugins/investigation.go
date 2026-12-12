@@ -25,7 +25,7 @@ type InvestigationHooks struct {
 func (r *Registry) InvestigationHooks() (InvestigationHooks, error) {
 	hooks := InvestigationHooks{Timeout: r.timeout(), Mode: "default"}
 	for _, p := range r.plugins {
-		if !p.hasToolCallHook && !p.hasToolResultHook && !p.hasStopHook {
+		if !p.hasHook("tool_call") && !p.hasHook("tool_result") && !p.hasHook("stop") {
 			continue
 		}
 		if !p.mu.TryLock() {
@@ -63,7 +63,7 @@ func (h InvestigationHooks) Open(ctx context.Context, root string) (*Registry, e
 		if err != nil {
 			return nil, err
 		}
-		if p.hasToolCallHook != program.ToolCall || p.hasToolResultHook != program.ToolResult || p.hasStopHook != program.Stop {
+		if p.hasHook("tool_call") != program.ToolCall || p.hasHook("tool_result") != program.ToolResult || p.hasHook("stop") != program.Stop {
 			closeRuntime(p.rt)
 			return nil, fmt.Errorf("investigation hooks for plugin %s changed during initialization", p.Name)
 		}

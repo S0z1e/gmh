@@ -111,60 +111,14 @@ func (p *Plugin) nativeOn(r *moejs.Realm, _ moejs.Value, args []moejs.Value) (mo
 		return moejs.Undefined(), fmt.Errorf("harness.on(%q) handler must be a function", event)
 	}
 	switch event {
-	case "tool_call":
-		if p.hasToolCallHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a tool_call handler", p.Name)
+	case "tool_call", "tool_result", "before_agent_start", "context", "session_before_compact", "session_start", "session_switch", "session_rename", "stop":
+		if _, exists := p.hooks[event]; exists {
+			return moejs.Undefined(), fmt.Errorf("plugin %s already has a %s handler", p.Name, event)
 		}
-		p.toolCallHook = handler
-		p.hasToolCallHook = true
-	case "tool_result":
-		if p.hasToolResultHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a tool_result handler", p.Name)
+		if p.hooks == nil {
+			p.hooks = make(map[string]moejs.Value)
 		}
-		p.toolResultHook = handler
-		p.hasToolResultHook = true
-	case "before_agent_start":
-		if p.hasBeforeAgentStartHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a before_agent_start handler", p.Name)
-		}
-		p.beforeAgentStartHook = handler
-		p.hasBeforeAgentStartHook = true
-	case "context":
-		if p.hasContextHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a context handler", p.Name)
-		}
-		p.contextHook = handler
-		p.hasContextHook = true
-	case "session_before_compact":
-		if p.hasSessionBeforeCompactHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a session_before_compact handler", p.Name)
-		}
-		p.sessionBeforeCompactHook = handler
-		p.hasSessionBeforeCompactHook = true
-	case "session_start":
-		if p.hasSessionStartHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a session_start handler", p.Name)
-		}
-		p.sessionStartHook = handler
-		p.hasSessionStartHook = true
-	case "session_switch":
-		if p.hasSessionSwitchHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a session_switch handler", p.Name)
-		}
-		p.sessionSwitchHook = handler
-		p.hasSessionSwitchHook = true
-	case "session_rename":
-		if p.hasSessionRenameHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a session_rename handler", p.Name)
-		}
-		p.sessionRenameHook = handler
-		p.hasSessionRenameHook = true
-	case "stop":
-		if p.hasStopHook {
-			return moejs.Undefined(), fmt.Errorf("plugin %s already has a stop handler", p.Name)
-		}
-		p.stopHook = handler
-		p.hasStopHook = true
+		p.hooks[event] = handler
 	default:
 		return moejs.Undefined(), fmt.Errorf("unknown hook event %q (want tool_call, tool_result, before_agent_start, context, session_before_compact, session_start, session_switch, session_rename or stop)", event)
 	}

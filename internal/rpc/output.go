@@ -132,19 +132,6 @@ func (p *protocolOutput) fail(err error) {
 	})
 }
 
-func (p *protocolOutput) pendingFrames() int {
-	if p == nil {
-		return 0
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n := p.normalFrames + p.criticalFrames
-	if p.inflight > 0 {
-		n++
-	}
-	return n
-}
-
 func (p *protocolOutput) pendingBytes() int {
 	if p == nil {
 		return 0

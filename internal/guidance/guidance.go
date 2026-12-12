@@ -331,7 +331,7 @@ func readSource(ctx context.Context, root *os.Root, rel string) ([]byte, error) 
 		}
 		return nil, err
 	}
-	file, err := root.OpenFile(rel, os.O_RDONLY|nonblockRead, 0)
+	file, err := root.OpenFile(rel, os.O_RDONLY|fileguard.NonblockRead, 0)
 	if err != nil {
 		return nil, err
 	}

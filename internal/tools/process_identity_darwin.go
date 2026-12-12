@@ -32,11 +32,6 @@ func processGroupID(pid int) int {
 
 var darwinSysctlKinfoProcSliceFn = unix.SysctlKinfoProcSlice
 
-func inspectProcess(pid int) processInfo {
-	info, _ := inspectProcessErr(pid)
-	return info
-}
-
 func inspectProcessErr(pid int) (processInfo, error) {
 	if pid <= 0 {
 		return processInfo{}, nil

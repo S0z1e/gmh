@@ -118,11 +118,6 @@ func openVerifiedWindowsProcess(pid int, expectedToken string, desiredAccess uin
 	return h, nil
 }
 
-func inspectProcess(pid int) processInfo {
-	info, _ := inspectProcessErr(pid)
-	return info
-}
-
 func stopVerifiedProcessGroup(id ProcessIdentityInfo) error {
 	if !id.Valid() {
 		return ErrProcessIdentityMismatch

@@ -45,10 +45,6 @@ func (a *Approver) Ask(input agent.ApprovalRequest) (bool, error) {
 	return a.askContext(input.Context, req)
 }
 
-func (a *Approver) ask(req *ApprovalRequest) (bool, error) {
-	return a.askContext(context.Background(), req)
-}
-
 func (a *Approver) askContext(ctx context.Context, req *ApprovalRequest) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()

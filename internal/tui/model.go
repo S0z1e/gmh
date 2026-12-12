@@ -1224,27 +1224,4 @@ func (m Model) approvalBox() string {
 	return st.Render(b.String())
 }
 
-// wrapText word-wraps s at width runes.
-func wrapText(s string, width int) []string {
-	var lines []string
-	for _, para := range strings.Split(s, "\n") {
-		words := strings.Fields(para)
-		if len(words) == 0 {
-			lines = append(lines, "")
-			continue
-		}
-		cur := words[0]
-		for _, w := range words[1:] {
-			if len([]rune(cur))+1+len([]rune(w)) > width {
-				lines = append(lines, cur)
-				cur = w
-			} else {
-				cur += " " + w
-			}
-		}
-		lines = append(lines, cur)
-	}
-	return lines
-}
-
 func (m Model) WithUsageCoverage(complete bool) Model { m.usageIncomplete = !complete; return m }

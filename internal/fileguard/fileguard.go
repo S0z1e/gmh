@@ -49,7 +49,7 @@ func Open(base, path string) (*os.File, error) {
 		return nil, err
 	}
 	defer r.Close()
-	f, err := r.OpenFile(rel, os.O_RDONLY|nonblockingRead, 0)
+	f, err := r.OpenFile(rel, os.O_RDONLY|NonblockRead, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func OpenRegular(path string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("attachment requires a regular file: %q", path)
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|nonblockingRead, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|NonblockRead, 0)
 	if err != nil {
 		return nil, err
 	}

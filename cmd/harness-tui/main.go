@@ -14,36 +14,12 @@ import (
 
 	"minimalharness/internal/agent"
 	"minimalharness/internal/app"
-	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/tui"
 	"minimalharness/internal/uimode"
 )
 
 func main() {
-	var (
-		root           = flag.String("root", ".", "workspace root")
-		workspaceTrust = flag.String("workspace-trust", "", "save workspace trust: trust or untrust (default: saved decision)")
-		mode           = flag.String("mode", "", approvalmode.Choices+" (default ask-for-approval; legacy: suggest or auto)")
-		model          = flag.String("model", "", "model id (default OPENAI_MODEL or config defaultModel)")
-		api            = flag.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)")
-		provider       = flag.String("provider", "", "provider from the config file (default config defaultProvider)")
-		config         = flag.String("config", "", "config file (default: ~/.minimal-harness/config.json + <root>/.harness.json)")
-		maxSteps       = app.RegisterMaxStepsFlag(flag.CommandLine)
-		resume         = flag.String("resume", "", "resume session id")
-		steal          = flag.Bool("steal", false, "with --resume, take a busy session after confirmation")
-		rebindSession  = flag.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace")
-		sessionID      = flag.String("session", "", "session id (default: timestamp)")
-		ctxLimit       = flag.Int("context-limit", 0, "context window in tokens for the compaction trigger (default: env OPENAI_CONTEXT_LIMIT, model contextWindow, config contextLimit, or 128000)")
-		deny           = flag.Bool("deny-instead-of-prompt", false, "refuse tool calls that need approval (also env OPENAI_DENY_INSTEAD_OF_PROMPT=1)")
-		sandbox        = flag.Bool("sandbox", false, "run bash calls under bwrap (bubblewrap): the workspace is the only writable directory (also env HARNESS_SANDBOX=1 or config sandbox)")
-		bashTO         = flag.Int("bash-timeout", 0, "default bash timeout in seconds (default 120, or env OPENAI_BASH_TIMEOUT_SECONDS)")
-		bgThresh       = flag.Int("bg-threshold", -1, "seconds a bash call runs before it is backgrounded (-1 = env OPENAI_BG_THRESHOLD_SECONDS or 120s default, 0 = never)")
-		bgMaxLifetime  = flag.Int("bg-max-lifetime", -1, "max lifetime in seconds for background:true jobs without a per-call timeout (-1 = env OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS, config, or 7200s default, 0 = unlimited)")
-		images         stringList
-		files          stringList
-	)
-	flag.Var(&images, "image", "attach an image file to the first turn (repeatable; png, jpg, gif, webp; the model must declare image input)")
-	flag.Var(&files, "attach", "attach a UTF-8 text file to the first turn (repeatable)")
+	cf := app.RegisterCommonFlags(flag.CommandLine, "with --resume, take a busy session after confirmation")
 	flag.Parse()
 
 	// The TUI needs a real terminal. When stdout is piped, say so
@@ -51,36 +27,15 @@ func main() {
 	if !uimode.IsTTY(os.Stdout) {
 		fatal(fmt.Errorf("harness-tui needs a terminal; run harness (plain mode) or harness --ui plain instead"))
 	}
-	if *steal && *resume == "" {
+	if *cf.Steal && *cf.Resume == "" {
 		fatal(fmt.Errorf("--steal requires --resume <session-id>"))
 	}
-	if *steal && !confirmStartupSteal(*resume) {
-		fatal(fmt.Errorf("steal of session %q was not confirmed", *resume))
+	if *cf.Steal && !confirmStartupSteal(*cf.Resume) {
+		fatal(fmt.Errorf("steal of session %q was not confirmed", *cf.Resume))
 	}
 
 	startupCtx, stopStartup := app.StartupInterruptContext()
-	a, err := app.SetupContext(startupCtx, app.Params{
-		Root:                         *root,
-		WorkspaceTrust:               *workspaceTrust,
-		Mode:                         *mode,
-		Model:                        *model,
-		API:                          *api,
-		Provider:                     *provider,
-		ConfigPath:                   *config,
-		MaxSteps:                     maxSteps.Param(),
-		ContextLimit:                 *ctxLimit,
-		Resume:                       *resume,
-		Steal:                        *steal,
-		RebindSession:                *rebindSession,
-		SessionID:                    *sessionID,
-		DenyInsteadOfPrompt:          *deny,
-		Sandbox:                      *sandbox,
-		BashTimeoutSeconds:           *bashTO,
-		BackgroundThresholdSeconds:   *bgThresh,
-		BackgroundMaxLifetimeSeconds: app.BackgroundMaxLifetimeSecondsFromFlag(*bgMaxLifetime),
-		Images:                       images,
-		Files:                        files,
-	})
+	a, err := app.SetupContext(startupCtx, cf.Params())
 	stopStartup()
 	if err != nil {
 		fatal(err)
@@ -238,13 +193,4 @@ func startupInfo(a *app.App) string {
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "harness-tui:", err)
 	os.Exit(1)
-}
-
-// stringList appends one path per occurrence of a repeatable flag.
-type stringList []string
-
-func (s *stringList) String() string { return strings.Join(*s, ",") }
-func (s *stringList) Set(v string) error {
-	*s = append(*s, v)
-	return nil
 }

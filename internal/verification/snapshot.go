@@ -9,9 +9,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
+	"minimalharness/internal/fileguard"
 	"minimalharness/internal/workspace"
 )
 
@@ -76,14 +78,36 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 		excludes = append(excludes, filepath.ToSlash(clean))
 	}
 	sort.Strings(excludes)
+	// Deduplicate redundant child exclusions covered by an ancestor prefix so
+	// binary search only needs to check at most one predecessor entry.
+	prunedExcludes := excludes[:0]
+	for _, ex := range excludes {
+		if len(prunedExcludes) > 0 {
+			prev := prunedExcludes[len(prunedExcludes)-1]
+			if ex == prev || (len(ex) > len(prev) && ex[len(prev)] == '/' && strings.HasPrefix(ex, prev)) {
+				continue
+			}
+		}
+		prunedExcludes = append(prunedExcludes, ex)
+	}
+	excludes = prunedExcludes
 	skip := func(path string) bool {
-		for _, excluded := range excludes {
-			if path == excluded || strings.HasPrefix(path, excluded+"/") {
+		if len(excludes) == 0 {
+			return false
+		}
+		idx := sort.SearchStrings(excludes, path)
+		if idx < len(excludes) && excludes[idx] == path {
+			return true
+		}
+		if idx > 0 {
+			prev := excludes[idx-1]
+			if len(path) > len(prev) && path[len(prev)] == '/' && strings.HasPrefix(path, prev) {
 				return true
 			}
 		}
 		return false
 	}
+	copyBuf := make([]byte, 32*1024)
 	handle, err := openSnapshotRoot(identity)
 	if err != nil {
 		return result, err
@@ -102,7 +126,7 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		f, err := handle.OpenFile(filepath.FromSlash(dir), os.O_RDONLY|nonblock, 0)
+		f, err := handle.OpenFile(filepath.FromSlash(dir), os.O_RDONLY|fileguard.NonblockRead, 0)
 		if err != nil {
 			return err
 		}
@@ -114,7 +138,7 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 		if !before.IsDir() {
 			return fmt.Errorf("verification directory changed during capture")
 		}
-		change, err := changeTime(f, before)
+		change, err := fileguard.ChangeTime(f, before)
 		if err != nil {
 			return err
 		}
@@ -154,7 +178,7 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 				if !info.Mode().IsRegular() {
 					return fmt.Errorf("verification input %q is not a regular file; exclude it explicitly", path)
 				}
-				input, err := handle.OpenFile(filepath.FromSlash(path), os.O_RDONLY|nonblock, 0)
+				input, err := handle.OpenFile(filepath.FromSlash(path), os.O_RDONLY|fileguard.NonblockRead, 0)
 				if err != nil {
 					return err
 				}
@@ -171,17 +195,17 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 					input.Close()
 					return fmt.Errorf("verification input exceeds byte limits; exclude large dependencies/artifacts explicitly")
 				}
-				change, err := changeTime(input, before)
+				change, err := fileguard.ChangeTime(input, before)
 				if err != nil {
 					input.Close()
 					return err
 				}
 				hash := sha256.New()
-				n, readErr := io.Copy(hash, io.LimitReader(input, MaxFileBytes+1))
+				n, readErr := io.CopyBuffer(hash, io.LimitReader(input, MaxFileBytes+1), copyBuf)
 				after, statErr := input.Stat()
 				var afterChange int64
 				if statErr == nil {
-					afterChange, statErr = changeTime(input, after)
+					afterChange, statErr = fileguard.ChangeTime(input, after)
 				}
 				closeErr := input.Close()
 				if readErr != nil {
@@ -220,6 +244,7 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 	}
 	// Verify metadata again after the whole traversal to catch edits/removals and
 	// directory-entry changes that occurred after an individual file was hashed.
+	lstatHasChangeTime := runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 	for _, entry := range fingerprints {
 		if err := ctx.Err(); err != nil {
 			return Snapshot{}, err
@@ -231,7 +256,17 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 		if !sameFingerprint(entry.info, now) {
 			return Snapshot{}, fmt.Errorf("verification workspace changed during capture")
 		}
-		current, err := handle.OpenFile(filepath.FromSlash(entry.path), os.O_RDONLY|nonblock, 0)
+		if lstatHasChangeTime {
+			changed, err := fileguard.ChangeTime(nil, now)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if changed != entry.change {
+				return Snapshot{}, fmt.Errorf("verification workspace changed during capture")
+			}
+			continue
+		}
+		current, err := handle.OpenFile(filepath.FromSlash(entry.path), os.O_RDONLY|fileguard.NonblockRead, 0)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -240,7 +275,7 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 			current.Close()
 			return Snapshot{}, err
 		}
-		changed, err := changeTime(current, currentInfo)
+		changed, err := fileguard.ChangeTime(current, currentInfo)
 		closeErr := current.Close()
 		if err != nil {
 			return Snapshot{}, err

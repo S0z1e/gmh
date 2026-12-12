@@ -180,29 +180,7 @@ type Plugin struct {
 	commands       []*Command
 	commandsByName map[string]*Command
 	// Hooks, at most one per event per plugin (see harness.on).
-	toolCallHook      moejs.Value
-	hasToolCallHook   bool
-	toolResultHook    moejs.Value
-	hasToolResultHook bool
-	// Phase 4 lifecycle hooks, at most one per event per plugin.
-	// All four fail open (unlike tool_call, which fails closed):
-	// they add context, instructions or notifications, never a gate.
-	beforeAgentStartHook        moejs.Value
-	hasBeforeAgentStartHook     bool
-	contextHook                 moejs.Value
-	hasContextHook              bool
-	sessionBeforeCompactHook    moejs.Value
-	hasSessionBeforeCompactHook bool
-	sessionStartHook            moejs.Value
-	hasSessionStartHook         bool
-	sessionSwitchHook           moejs.Value
-	hasSessionSwitchHook        bool
-	sessionRenameHook           moejs.Value
-	hasSessionRenameHook        bool
-	// stopHook is the turn-end gate: a non-empty return blocks the
-	// turn from ending (see RunStopHooks).
-	stopHook    moejs.Value
-	hasStopHook bool
+	hooks map[string]moejs.Value
 }
 
 // Registry is the loaded plugins of one run, indexed by tool name.
@@ -496,8 +474,11 @@ func loadProgram(ctx context.Context, reg *Registry, dir string, program HookPro
 		return nil, err
 	}
 	p.loading = false
-	if p.hasToolCallHook || p.hasToolResultHook || p.hasStopHook {
-		program.ToolCall, program.ToolResult, program.Stop = p.hasToolCallHook, p.hasToolResultHook, p.hasStopHook
+	_, tc := p.hooks["tool_call"]
+	_, tr := p.hooks["tool_result"]
+	_, st := p.hooks["stop"]
+	if tc || tr || st {
+		program.ToolCall, program.ToolResult, program.Stop = tc, tr, st
 		p.program = program
 	}
 	loaded = true
@@ -552,19 +533,13 @@ func (r *Registry) CallCommand(ctx context.Context, name, args string) (string, 
 	return c.plugin.callCommand(ctx, c, args, r.timeout())
 }
 
-// RunToolCallHooks runs the registered tool_call hooks in load order,
-// before approval. It returns the (possibly rewritten) args JSON and
-// a denial: "" when the call is allowed, otherwise
-// "plugin <name>: <reason>". A hook that throws, times out, or
-// returns a malformed value denies too (fail closed). The first
-// denial stops the chain; arg rewrites chain on to the next hook.
 func (r *Registry) RunToolCallHooks(ctx context.Context, tool, argsJSON string) (string, string) {
 	argsJSON = hookArgsJSON(argsJSON)
 	for _, p := range r.plugins {
-		if !p.hasToolCallHook {
+		if !p.hasHook("tool_call") {
 			continue
 		}
-		res, err := p.callHook(ctx, &p.toolCallHook, hookCallInput(tool, argsJSON), r.timeout())
+		res, err := p.callHook(ctx, "tool_call", hookCallInput(tool, argsJSON), r.timeout())
 		if err != nil {
 			return argsJSON, fmt.Sprintf("%s: tool_call hook failed: %v", p.Name, err)
 		}
@@ -582,19 +557,13 @@ func (r *Registry) RunToolCallHooks(ctx context.Context, tool, argsJSON string) 
 	return argsJSON, ""
 }
 
-// RunToolResultHooks runs the registered tool_result hooks in load
-// order, each seeing the previous one's rewrite, and returns the
-// observation to use. A hook that throws, times out, or returns a
-// non-string keeps the current result and is logged to stderr
-// (fail open: the result is already in hand, denying it would only
-// break the turn).
 func (r *Registry) RunToolResultHooks(ctx context.Context, tool, argsJSON, result string, toolErr error) string {
 	argsJSON = hookArgsJSON(argsJSON)
 	for _, p := range r.plugins {
-		if !p.hasToolResultHook {
+		if !p.hasHook("tool_result") {
 			continue
 		}
-		res, err := p.callHook(ctx, &p.toolResultHook, hookResultInput(tool, argsJSON, result, toolErr), r.timeout())
+		res, err := p.callHook(ctx, "tool_result", hookResultInput(tool, argsJSON, result, toolErr), r.timeout())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: plugin %s tool_result hook failed: %v\n", p.Name, err)
 			continue
@@ -606,41 +575,45 @@ func (r *Registry) RunToolResultHooks(ctx context.Context, tool, argsJSON, resul
 	return result
 }
 
-// RunBeforeAgentStartHooks runs the registered before_agent_start
-// hooks in load order and returns the contributions for the turn's persisted
-// context snapshot (each prefixed "[plugin <name>] ", empty contributions
-// dropped). A hook that throws, times out, or returns a non-string
-// is skipped with a stderr warning (fail open: the contribution is
-// additive context, never a gate).
-func (r *Registry) RunBeforeAgentStartHooks(ctx context.Context, session, mode string) string {
+func (r *Registry) runTextHooks(ctx context.Context, event, input string) []string {
 	var parts []string
 	for _, p := range r.plugins {
-		if !p.hasBeforeAgentStartHook {
+		if !p.hasHook(event) {
 			continue
 		}
-		res, err := p.callHook(ctx, &p.beforeAgentStartHook, hookSessionModeInput(session, mode), r.timeout())
+		res, err := p.callHook(ctx, event, input, r.timeout())
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s before_agent_start hook failed: %v\n", p.Name, err)
+			fmt.Fprintf(os.Stderr, "warning: plugin %s %s hook failed: %v\n", p.Name, event, err)
 			continue
 		}
-		if s, ok := hookTextResult(p, "before_agent_start", res); ok {
+		if s, ok := hookTextResult(p, event, res); ok {
 			parts = append(parts, "[plugin "+p.Name+"] "+s)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return parts
 }
 
-// RunContextHooks runs the registered context hooks in load order,
-// each seeing the previous one's rewrite, and returns the history to
-// use for this turn. A hook that throws, times out, or returns an
-// invalid list keeps the current list (fail open). The returned list
-// is a fresh slice; the session file keeps the true history, so a
-// rewrite never persists. Image bytes, which never travel as JSON,
-// are restored from the original history by path (a hook cannot
-// inject image bytes it never had).
+func (r *Registry) runNotifyHooks(ctx context.Context, event, input string) {
+	for _, p := range r.plugins {
+		if !p.hasHook(event) {
+			continue
+		}
+		if _, err := p.callHook(ctx, event, input, r.timeout()); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: plugin %s %s hook failed: %v\n", p.Name, event, err)
+		}
+	}
+}
+
+func (r *Registry) RunBeforeAgentStartHooks(ctx context.Context, session, mode string) string {
+	return strings.Join(r.runTextHooks(ctx, "before_agent_start", marshalHookInput(struct {
+		Session string `json:"session"`
+		Mode    string `json:"mode"`
+	}{session, mode})), "\n")
+}
+
 func (r *Registry) RunContextHooks(ctx context.Context, session, mode string, msgs []llm.Message) []llm.Message {
 	for _, p := range r.plugins {
-		if !p.hasContextHook {
+		if !p.hasHook("context") {
 			continue
 		}
 		input, err := hookContextInput(session, mode, msgs)
@@ -648,7 +621,7 @@ func (r *Registry) RunContextHooks(ctx context.Context, session, mode string, ms
 			fmt.Fprintf(os.Stderr, "warning: plugin %s context hook input failed: %v\n", p.Name, err)
 			continue
 		}
-		res, err := p.callHook(ctx, &p.contextHook, input, r.timeout())
+		res, err := p.callHook(ctx, "context", input, r.timeout())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: plugin %s context hook failed: %v\n", p.Name, err)
 			continue
@@ -660,43 +633,23 @@ func (r *Registry) RunContextHooks(ctx context.Context, session, mode string, ms
 	return msgs
 }
 
-// RunSessionBeforeCompactHooks runs the registered
-// session_before_compact hooks in load order and returns the extra
-// instructions, each prefixed "[plugin <name>] ". A hook that throws,
-// times out, or returns a non-string is skipped with a warning
-// (fail open: the compact runs with the six fixed sections).
 func (r *Registry) RunSessionBeforeCompactHooks(ctx context.Context, session string, messageCount int) []string {
-	var out []string
-	for _, p := range r.plugins {
-		if !p.hasSessionBeforeCompactHook {
-			continue
-		}
-		res, err := p.callHook(ctx, &p.sessionBeforeCompactHook, hookCompactInput(session, messageCount), r.timeout())
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s session_before_compact hook failed: %v\n", p.Name, err)
-			continue
-		}
-		if s, ok := hookTextResult(p, "session_before_compact", res); ok {
-			out = append(out, "[plugin "+p.Name+"] "+s)
-		}
-	}
-	return out
+	return r.runTextHooks(ctx, "session_before_compact", marshalHookInput(struct {
+		Session  string `json:"session"`
+		Messages int    `json:"messages"`
+	}{session, messageCount}))
 }
 
-// RunStopHooks runs the registered stop hooks in load order when a
-// turn would otherwise end, and returns the first block reason, or
-// "" when the turn may end. A hook receives {session, lastText} and
-// returns a non-empty string to veto the end (the reason is fed back
-// to the model as a user message, so it can address it). A hook that
-// throws, times out, or returns a non-string is skipped with a
-// stderr warning: fail open, so a broken check cannot block a turn
-// forever. The loop caps consecutive blocks at MaxStopBlocks.
 func (r *Registry) RunStopHooks(ctx context.Context, session, lastText string) string {
+	input := marshalHookInput(struct {
+		Session  string `json:"session"`
+		LastText string `json:"lastText"`
+	}{session, lastText})
 	for _, p := range r.plugins {
-		if !p.hasStopHook {
+		if !p.hasHook("stop") {
 			continue
 		}
-		res, err := p.callHook(ctx, &p.stopHook, hookStopInput(session, lastText), r.timeout())
+		res, err := p.callHook(ctx, "stop", input, r.timeout())
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "warning: plugin %s stop hook failed: %v\n", p.Name, err)
 			continue
@@ -708,43 +661,24 @@ func (r *Registry) RunStopHooks(ctx context.Context, session, lastText string) s
 	return ""
 }
 
-// RunSessionStartHooks runs the registered session_start hooks in load
-// order. They are notifications: return values are ignored, and a
-// failing hook is warned about but never fails anything.
 func (r *Registry) RunSessionStartHooks(ctx context.Context, session string) {
-	for _, p := range r.plugins {
-		if !p.hasSessionStartHook {
-			continue
-		}
-		if _, err := p.callHook(ctx, &p.sessionStartHook, hookSessionInput(session), r.timeout()); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s session_start hook failed: %v\n", p.Name, err)
-		}
-	}
+	r.runNotifyHooks(ctx, "session_start", marshalHookInput(struct {
+		Session string `json:"session"`
+	}{session}))
 }
 
-// RunSessionSwitchHooks runs the registered session_switch hooks in
-// load order (same notification rules as RunSessionStartHooks).
 func (r *Registry) RunSessionSwitchHooks(ctx context.Context, session, previous string) {
-	for _, p := range r.plugins {
-		if !p.hasSessionSwitchHook {
-			continue
-		}
-		if _, err := p.callHook(ctx, &p.sessionSwitchHook, hookSessionSwitchInput(session, previous), r.timeout()); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s session_switch hook failed: %v\n", p.Name, err)
-		}
-	}
+	r.runNotifyHooks(ctx, "session_switch", marshalHookInput(struct {
+		Session  string `json:"session"`
+		Previous string `json:"previous"`
+	}{session, previous}))
 }
 
-// RunSessionRenameHooks lets session-owned plugin state follow a renamed chat.
 func (r *Registry) RunSessionRenameHooks(ctx context.Context, name, previous string) {
-	for _, p := range r.plugins {
-		if !p.hasSessionRenameHook {
-			continue
-		}
-		if _, err := p.callHook(ctx, &p.sessionRenameHook, hookSessionSwitchInput(name, previous), r.timeout()); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: plugin %s session_rename hook failed: %v\n", p.Name, err)
-		}
-	}
+	r.runNotifyHooks(ctx, "session_rename", marshalHookInput(struct {
+		Session  string `json:"session"`
+		Previous string `json:"previous"`
+	}{name, previous}))
 }
 
 // hookTextResult reads a text-returning hook's return value:
@@ -826,57 +760,14 @@ func rehydrateImages(orig, rewritten []llm.Message) []llm.Message {
 	return rewritten
 }
 
-// hookSessionInput builds the {session} input for session_start.
-func hookSessionInput(session string) string {
-	b, _ := json.Marshal(struct {
-		Session string `json:"session"`
-	}{Session: session})
+func marshalHookInput(v any) string {
+	b, _ := json.Marshal(v)
 	return string(b)
 }
 
-// hookSessionModeInput builds the {session, mode} input for
-// before_agent_start.
-func hookSessionModeInput(session, mode string) string {
-	b, _ := json.Marshal(struct {
-		Session string `json:"session"`
-		Mode    string `json:"mode"`
-	}{Session: session, Mode: mode})
-	return string(b)
-}
-
-// hookSessionSwitchInput builds the {session, previous} input for
-// session_switch.
-func hookSessionSwitchInput(session, previous string) string {
-	b, _ := json.Marshal(struct {
-		Session  string `json:"session"`
-		Previous string `json:"previous"`
-	}{Session: session, Previous: previous})
-	return string(b)
-}
-
-// hookStopInput builds the {session, lastText} input for the stop
-// hook: lastText is the final answer the model would end the turn
-// with, so a check hook can judge it (e.g. "the answer claims the
-// tests pass" vs a failing test run it can see in the history it
-// does not receive — the hook runs its own check).
-func hookStopInput(session, lastText string) string {
-	b, _ := json.Marshal(struct {
-		Session  string `json:"session"`
-		LastText string `json:"lastText"`
-	}{Session: session, LastText: lastText})
-	return string(b)
-}
-
-// hookCompactInput builds the {session, messages} input for
-// session_before_compact: messages is the count, not the list —
-// compacting is already expensive, and the hook adds instructions,
-// it does not re-read the conversation.
-func hookCompactInput(session string, count int) string {
-	b, _ := json.Marshal(struct {
-		Session  string `json:"session"`
-		Messages int    `json:"messages"`
-	}{Session: session, Messages: count})
-	return string(b)
+func (p *Plugin) hasHook(event string) bool {
+	_, ok := p.hooks[event]
+	return ok
 }
 
 // hookContextInput builds the {session, mode, messages} input for
@@ -1099,14 +990,14 @@ func (p *Plugin) callCommand(ctx context.Context, c *Command, args string, timeo
 }
 
 // callHook converts the handler's result before releasing the runtime lock.
-func (p *Plugin) callHook(ctx context.Context, fn *moejs.Value, inputJSON string, timeout time.Duration) (any, error) {
+func (p *Plugin) callHook(ctx context.Context, event, inputJSON string, timeout time.Duration) (any, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensureReadyLocked(ctx); err != nil {
 		return nil, err
 	}
-	rt, handler := p.rt, *fn
-	asJSON := fn == &p.contextHook
+	rt, handler := p.rt, p.hooks[event]
+	asJSON := event == "context"
 	argVal, err := rt.ParseJSONString(inputJSON)
 	if err != nil {
 		return nil, fmt.Errorf("bad hook input JSON: %w", err)
@@ -1589,16 +1480,12 @@ func (p *Plugin) installRestartLocked(fresh *Plugin, now time.Time) {
 	for _, c := range p.commands {
 		c.handler = fresh.commandsByName[c.Name].handler
 	}
-	p.toolCallHook, p.toolResultHook = fresh.toolCallHook, fresh.toolResultHook
-	p.beforeAgentStartHook, p.contextHook = fresh.beforeAgentStartHook, fresh.contextHook
-	p.sessionBeforeCompactHook, p.sessionStartHook = fresh.sessionBeforeCompactHook, fresh.sessionStartHook
-	p.sessionSwitchHook, p.sessionRenameHook = fresh.sessionSwitchHook, fresh.sessionRenameHook
-	p.stopHook = fresh.stopHook
+	p.hooks = fresh.hooks
 	fmt.Fprintf(os.Stderr, "warning: plugin %s wedged; restarted runtime (%d/%d in %s)\n", p.Name, len(p.restartTimes), maxPluginRestarts, pluginRestartWindow)
 }
 
 func (p *Plugin) sameRegistrations(fresh *Plugin) bool {
-	if len(p.byName) != len(fresh.byName) || len(p.commandsByName) != len(fresh.commandsByName) {
+	if len(p.byName) != len(fresh.byName) || len(p.commandsByName) != len(fresh.commandsByName) || len(p.hooks) != len(fresh.hooks) {
 		return false
 	}
 	for _, t := range p.tools {
@@ -1613,11 +1500,12 @@ func (p *Plugin) sameRegistrations(fresh *Plugin) bool {
 			return false
 		}
 	}
-	return p.hasToolCallHook == fresh.hasToolCallHook && p.hasToolResultHook == fresh.hasToolResultHook &&
-		p.hasBeforeAgentStartHook == fresh.hasBeforeAgentStartHook && p.hasContextHook == fresh.hasContextHook &&
-		p.hasSessionBeforeCompactHook == fresh.hasSessionBeforeCompactHook && p.hasSessionStartHook == fresh.hasSessionStartHook &&
-		p.hasSessionSwitchHook == fresh.hasSessionSwitchHook && p.hasSessionRenameHook == fresh.hasSessionRenameHook &&
-		p.hasStopHook == fresh.hasStopHook
+	for ev := range p.hooks {
+		if _, ok := fresh.hooks[ev]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func resultString(rt *moejs.Runtime, v moejs.Value) (string, error) {

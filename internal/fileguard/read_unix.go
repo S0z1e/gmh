@@ -4,4 +4,5 @@ package fileguard
 
 import "syscall"
 
-const nonblockingRead = syscall.O_NONBLOCK
+// NonblockRead prevents opening a FIFO/special file from blocking before Stat.
+const NonblockRead = syscall.O_NONBLOCK

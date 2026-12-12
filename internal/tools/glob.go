@@ -51,11 +51,6 @@ func (e *Executor) globResult(ctx context.Context, a GlobArgs) (ToolResult, erro
 	return r, err
 }
 
-func (e *Executor) globRg(ctx context.Context, dir, pattern string, limit int) (string, int, error) {
-	r, err := e.globRgResult(ctx, dir, pattern, limit)
-	return r.Text, r.Count, err
-}
-
 func (e *Executor) globRgResult(ctx context.Context, dir, pattern string, limit int) (ToolResult, error) {
 	rel, err := filepath.Rel(e.Root, dir)
 	if err != nil {
