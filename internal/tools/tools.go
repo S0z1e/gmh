@@ -102,6 +102,8 @@ type Executor struct {
 	// tool needs no approval: it runs JS only, inside its runtime,
 	// with its file access jailed to its own data dir.
 	Plugins PluginRunner
+	// MCP runs tools discovered from configured MCP servers.
+	MCP MCPRunner
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -670,6 +672,12 @@ func diffDetail(oldText, newText string) string {
 	return capDetail(strings.TrimRight(b.String(), "\n"))
 }
 
+// MCPRunner executes tools provided by connected MCP servers.
+type MCPRunner interface {
+	Has(name string) bool
+	Call(ctx context.Context, name, argsJSON string) (string, error)
+}
+
 // PluginRunner runs plugin-registered tools. The plugins package
 // implements it; the tools package only knows this interface.
 type PluginRunner interface {
@@ -835,6 +843,10 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		out, err := e.Webfetch(ctx, a)
 		return ToolResult{Text: out}, err
 	default:
+		if e.MCP != nil && e.MCP.Has(name) {
+			out, err := e.MCP.Call(ctx, name, argsJSON)
+			return ToolResult{Text: out}, err
+		}
 		if e.Plugins != nil && e.Plugins.Has(name) {
 			out, err := e.Plugins.Call(ctx, name, argsJSON)
 			return ToolResult{Text: out}, err

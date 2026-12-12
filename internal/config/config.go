@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"minimalharness/internal/approvalmode"
+	"minimalharness/internal/mcp"
 	"minimalharness/internal/verification"
 )
 
@@ -220,6 +221,9 @@ type File struct {
 	// is disabled). A project file's section replaces the global
 	// one, like a provider's models list.
 	Plugins *PluginsConfig `json:"plugins"`
+	// MCPServers configures external Model Context Protocol servers
+	// (stdio subprocesses or Streamable HTTP endpoints).
+	MCPServers map[string]mcp.ServerConfig `json:"mcpServers"`
 }
 
 // GlobalPath returns ~/.minimal-harness/config.json.
@@ -372,6 +376,14 @@ func Merge(dst, src *File) {
 	}
 	if src.TUITheme != "" {
 		dst.TUITheme = src.TUITheme
+	}
+	if len(src.MCPServers) > 0 {
+		if dst.MCPServers == nil {
+			dst.MCPServers = make(map[string]mcp.ServerConfig, len(src.MCPServers))
+		}
+		for name, srv := range src.MCPServers {
+			dst.MCPServers[name] = srv
+		}
 	}
 	if src.Plugins != nil {
 		dst.Plugins = src.Plugins
