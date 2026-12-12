@@ -23,6 +23,7 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
+	"minimalharness/internal/memory"
 	"minimalharness/internal/plugins"
 	"minimalharness/internal/session"
 	"minimalharness/internal/skills"
@@ -240,6 +241,8 @@ type App struct {
 	MCP *mcp.Manager
 	// LSP manages lazily started language servers for this workspace.
 	LSP *lsp.Manager
+	// Memory manages persistent cross-session notes for this workspace.
+	Memory *memory.Store
 	// toolMode is the loop's active tool set (agent.ToolModeDefault
 	// or ToolModePlan — NOT Cfg.Mode, the approval mode). Set only
 	// between turns, via SetToolMode; the registry's ModeSetter
@@ -450,6 +453,11 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	a.Skills = skillList
 	system := agent.SystemPrompt
 	system += skills.Listing(skillList)
+	memStore := memory.Open(absRoot)
+	a.Memory = memStore
+	if idx := memStore.PromptIndex(4096); idx != "" {
+		system += "\n\n" + idx
+	}
 
 	// Plugins: a bad plugin is skipped with a warning on stderr; it
 	// never fails Setup. Disabled with HARNESS_PLUGINS=0, or one by
@@ -475,7 +483,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	pluginReg.ModeGetter = func() string { return string(a.ToolMode()) }
 	pluginReg.SessionGetter = a.sessionID
 
-	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg}
+	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Memory: memStore}
 	if trusted {
 		executor.Guidance = guidance.ForWorkspace(identity)
 	}

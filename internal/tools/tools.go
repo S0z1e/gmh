@@ -106,6 +106,8 @@ type Executor struct {
 	MCP MCPRunner
 	// LSP queries language servers for diagnostics, definitions, references, and hover.
 	LSP LSPRunner
+	// Memory persists and recalls cross-session notes.
+	Memory MemoryRunner
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -674,6 +676,21 @@ func diffDetail(oldText, newText string) string {
 	return capDetail(strings.TrimRight(b.String(), "\n"))
 }
 
+// MemoryRunner persists and recalls cross-session memories.
+type MemoryRunner interface {
+	Execute(action, scope, key, content, query string, tags []string) (string, error)
+}
+
+// MemoryArgs are the arguments for the memory tool.
+type MemoryArgs struct {
+	Action  string   `json:"action"`
+	Scope   string   `json:"scope,omitempty"`
+	Key     string   `json:"key,omitempty"`
+	Content string   `json:"content,omitempty"`
+	Query   string   `json:"query,omitempty"`
+	Tags    []string `json:"tags,omitempty"`
+}
+
 // LSPRunner queries language servers for semantic code intelligence.
 type LSPRunner interface {
 	Query(ctx context.Context, action, absPath string, line, character int) (string, error)
@@ -862,6 +879,16 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			return ToolResult{}, err
 		}
 		out, err := e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character)
+		return ToolResult{Text: out}, err
+	case MemoryTool:
+		a, err := decodeToolArgs[MemoryArgs](name, argsJSON)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		if e.Memory == nil {
+			return ToolResult{}, fmt.Errorf("persistent memory is not configured")
+		}
+		out, err := e.Memory.Execute(a.Action, a.Scope, a.Key, a.Content, a.Query, a.Tags)
 		return ToolResult{Text: out}, err
 	case "load_skill":
 		a, err := decodeToolArgs[LoadSkillArgs](name, argsJSON)
