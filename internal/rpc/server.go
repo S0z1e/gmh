@@ -347,7 +347,7 @@ func (s *Server) handleLine(line string) {
 		s.handleSteerPrompt(req)
 	case "set_approval_mode":
 		s.handleSetApprovalMode(req)
-	case "clear", "compact", "new_session", "skill", "quit", "attach_image", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "set_tool_mode", "rollback", "prune_artifacts", "stop_job", "command":
+	case "clear", "compact", "new_session", "skill", "quit", "attach_image", "attach_file", "list_pending_files", "set_model", "rename_session", "resume_session", "delete_session", "set_tool_mode", "undo", "rollback", "prune_artifacts", "stop_job", "command":
 		s.enqueue(req, workControl)
 	default:
 		s.respond(req, nil, fmt.Errorf("unknown request type %q", req.Type))
@@ -467,6 +467,8 @@ func slashRequest(line string) (typ, arg string) {
 		return "list_plugins", ""
 	case line == "/resume" || strings.HasPrefix(line, "/resume "):
 		return "resume_session", strings.TrimSpace(strings.TrimPrefix(line, "/resume"))
+	case line == "/undo":
+		return "undo", ""
 	case line == "/rollback" || strings.HasPrefix(line, "/rollback "):
 		return "rollback", strings.TrimSpace(strings.TrimPrefix(line, "/rollback"))
 	case line == "/rename" || strings.HasPrefix(line, "/rename "):
@@ -1399,6 +1401,13 @@ func (s *Server) doControl(req Request) {
 			return
 		}
 		s.respond(req, map[string]any{"ok": true}, nil)
+	case "undo":
+		paths, err := s.app.Undo.UndoLastTurn()
+		if err != nil {
+			s.respond(req, nil, err)
+			return
+		}
+		s.respond(req, map[string]any{"restored": paths}, nil)
 	case "rollback":
 		n := req.Count
 		if n <= 0 {

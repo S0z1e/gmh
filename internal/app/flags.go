@@ -16,7 +16,7 @@ func (s *StringList) Set(v string) error {
 	return nil
 }
 
-// CommonFlags registers and holds the CLI flags shared by harness and harness-tui.
+// CommonFlags registers and holds the CLI flags for harness.
 type CommonFlags struct {
 	Root           *string
 	WorkspaceTrust *string
