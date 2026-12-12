@@ -1033,16 +1033,6 @@ func applyDeltaInPlace(out *State, d Delta) error {
 	return nil
 }
 
-func upsertFailures(old, added []Failure) []Failure {
-	out := slices.Clone(old)
-	for i := range out {
-		if len(out[i].Members) > 0 {
-			out[i].Members = slices.Clone(out[i].Members)
-		}
-	}
-	return upsertFailuresInPlace(out, added)
-}
-
 func upsertFailuresInPlace(out, added []Failure) []Failure {
 	nextSeq := ensureFailureSeqs(out)
 	if len(added) == 0 {

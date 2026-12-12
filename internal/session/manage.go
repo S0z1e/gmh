@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"velorax/internal/privatefile"
-	"velorax/internal/workspace"
 	"os"
 	"path/filepath"
 	"sort"
@@ -73,114 +72,6 @@ func activeSessionEntries(dir string, entries []os.DirEntry) ([]string, map[stri
 		ids = append(ids, id)
 	}
 	return ids, headers, nil
-}
-
-// SessionIDs returns every active session id. Unlike List, it is not capped
-// at the GUI page size and it fails when a transcript cannot be classified.
-func SessionIDs() ([]string, error) {
-	unlock, err := lockManagement()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	if _, err := recoverOperations(); err != nil {
-		return nil, err
-	}
-	entries, err := artifactEntries()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	ids, _, err := activeSessionEntries(Dir(), entries)
-	return ids, err
-}
-
-// WorkspaceSession describes an active (non-archive) session bound to a workspace.
-type WorkspaceSession struct {
-	ID        string
-	OutputID  string
-	JobsDir   string
-	OutputDir string
-	Busy      bool
-}
-
-func isSessionWriterBusy(dir, id string) bool {
-	if err := ValidateSessionID(id); err != nil {
-		return true
-	}
-	lockPath := filepath.Join(dir, ".writers", id+".lock")
-	f, err := openWriterLease(lockPath, os.O_RDWR)
-	if os.IsNotExist(err) {
-		return false
-	}
-	if err != nil {
-		return true
-	}
-	defer f.Close()
-	return errors.Is(tryLockWriter(f), ErrSessionBusy)
-}
-
-// ListWorkspaceSessions returns non-archive sessions bound to root that have a
-// durable jobs directory, along with whether another writer holds each lock.
-func ListWorkspaceSessions(root string) ([]WorkspaceSession, error) {
-	identity, err := workspace.Identify(root)
-	if err != nil {
-		return nil, err
-	}
-	repo := repositoryIdentity(identity.Path)
-	unlock, err := lockManagement()
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	if _, err := recoverOperations(); err != nil {
-		return nil, err
-	}
-
-	dir := Dir()
-	entries, err := artifactEntries()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	ids, headers, err := activeSessionEntries(dir, entries)
-	if err != nil {
-		return nil, err
-	}
-	var out []WorkspaceSession
-	seenOutput := map[string]bool{}
-	for _, id := range ids {
-		h := headers[id+".jsonl"]
-		if checkBinding(h, identity, repo) != nil {
-			continue
-		}
-		outputID := id
-		if h.OutputID != "" {
-			outputID = h.OutputID
-		}
-		if seenOutput[outputID] {
-			continue
-		}
-		jobsDir := filepath.Join(dir, outputID, "bash-output-jobs")
-		st, statErr := os.Stat(jobsDir)
-		if statErr != nil || !st.IsDir() {
-			continue
-		}
-		seenOutput[outputID] = true
-		out = append(out, WorkspaceSession{
-			ID:        id,
-			OutputID:  outputID,
-			JobsDir:   jobsDir,
-			OutputDir: filepath.Join(dir, outputID, "bash-output"),
-			Busy:      isSessionWriterBusy(dir, id),
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out, nil
 }
 
 // List returns the sessions in Dir(), newest first. Audit sidecars

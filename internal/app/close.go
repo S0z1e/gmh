@@ -10,20 +10,6 @@ import (
 	"velorax/internal/session"
 )
 
-// HoldStore keeps store open beside the current session, the same way an
-// undelivered background job does.
-func (a *App) HoldStore(store *session.Store) {
-	if a == nil || store == nil {
-		return
-	}
-	a.orphansMu.Lock()
-	defer a.orphansMu.Unlock()
-	if a.retainedStores == nil {
-		a.retainedStores = map[*session.Store]struct{}{}
-	}
-	a.retainedStores[store] = struct{}{}
-}
-
 func (a *App) releasePreviousSession(old *session.Store, _ string) {
 	a.retainOrClose(old)
 }

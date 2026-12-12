@@ -170,12 +170,6 @@ func recoveryBackups(path string) ([]string, error) {
 	return backups, nil
 }
 
-func recoveryBackupSuffix(path string) string {
-	// A generated nonce cannot contain '-', so the final marker is unambiguous
-	// even when the source ID contains markers or uses another casing.
-	return path[strings.LastIndex(path, "-torn-"):]
-}
-
 // rand.Text uses the RFC 4648 base32 alphabet. Restricting the nonce prevents
 // another valid session ID (and its backups) from matching this session family.
 func validBackupID(id string) bool {
