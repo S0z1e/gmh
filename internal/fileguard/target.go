@@ -10,7 +10,7 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 )
 
 // Target binds a mutation to a parent directory and leaf name, following

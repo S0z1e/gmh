@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 type streamedStep struct {

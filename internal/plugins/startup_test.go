@@ -13,9 +13,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"minimalharness/internal/app"
-	"minimalharness/internal/plugins"
-	"minimalharness/internal/rpc"
+	"velorax/internal/app"
+	"velorax/internal/plugins"
+	"velorax/internal/rpc"
 )
 
 func startupWorkspace(t *testing.T) string {
@@ -23,10 +23,10 @@ func startupWorkspace(t *testing.T) string {
 	home, root := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("HARNESS_PLUGINS", "1")
+	t.Setenv("VELORAX_PLUGINS", "1")
 	t.Setenv("OPENAI_API_KEY", "test")
 	cfg := `{"providers":{"mock":{"apiKey":"$OPENAI_API_KEY","baseUrl":"http://127.0.0.1:1","api":"chat","model":"mock"}}}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0600); err != nil {
 		t.Fatal(err)
 	}
 	return root

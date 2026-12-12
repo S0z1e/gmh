@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 func TestGitStatusIsReadOnlyAndHonorsHostApproval(t *testing.T) {

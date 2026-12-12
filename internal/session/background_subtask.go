@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"slices"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 // SubtaskStartedKind is the tool reply that commits a background launch.

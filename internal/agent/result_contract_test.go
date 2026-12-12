@@ -3,9 +3,9 @@ package agent
 import (
 	"context"
 	"fmt"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 	"net/http"
 	"net/http/httptest"
 	"os"

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
+	"velorax/internal/agent"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestTurnContextKeepsWirePrefixAcrossTurnsAndResume(t *testing.T) {

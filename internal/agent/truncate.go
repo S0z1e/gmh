@@ -2,9 +2,9 @@ package agent
 
 import (
 	"fmt"
-	"minimalharness/internal/textutil"
+	"velorax/internal/textutil"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 // Each tool result has one deterministic cap. Between context checkpoints,

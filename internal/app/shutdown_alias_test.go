@@ -2,8 +2,8 @@ package app
 
 import (
 	"context"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 	"os"
 	"path/filepath"
 	"testing"

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/skills"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/skills"
 )
 
 func TestHistoryControlPersistence(t *testing.T) {

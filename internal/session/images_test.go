@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestImageBlobsSurviveEveryTranscriptWriter(t *testing.T) {

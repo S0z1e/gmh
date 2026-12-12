@@ -13,15 +13,15 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/plugins"
-	"minimalharness/internal/session"
-	"minimalharness/internal/skills"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
-	"minimalharness/internal/workspace"
+	"velorax/internal/checkpoint"
+	"velorax/internal/guidance"
+	"velorax/internal/llm"
+	"velorax/internal/plugins"
+	"velorax/internal/session"
+	"velorax/internal/skills"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
+	"velorax/internal/workspace"
 )
 
 func subtaskConfig(t *testing.T) *Config {
@@ -73,7 +73,7 @@ func setSubtaskGuidance(t *testing.T, c *Config, text string) {
 
 func installInvestigationPlugin(t *testing.T, c *Config, source string) string {
 	t.Helper()
-	t.Setenv("HARNESS_PLUGINS", "1")
+	t.Setenv("VELORAX_PLUGINS", "1")
 	dir := filepath.Join(c.Exec.Root, ".agents", "plugins", "policy")
 	if err := os.MkdirAll(filepath.Join(dir, "data"), 0700); err != nil {
 		t.Fatal(err)

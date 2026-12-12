@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 func verificationConfig(t *testing.T, command string) *Config {

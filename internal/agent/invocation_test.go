@@ -12,9 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestEffectiveInvocationIsDurableBeforeApproval(t *testing.T) {

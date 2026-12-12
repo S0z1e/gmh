@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func setupBenchSessions(b *testing.B, count, msgsPerSession int) string {

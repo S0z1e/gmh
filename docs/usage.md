@@ -51,7 +51,7 @@
   rejected in full, with durable unexecuted results. A fresh turn gets fresh counters.
   The deadline includes provider requests, tools, retries, background-result waits
   and approval, continuation, and question waits. Setting
-  `approvalTimeoutSeconds: 0` (or `HARNESS_APPROVAL_TIMEOUT_SECONDS=0`)
+  `approvalTimeoutSeconds: 0` (or `VELORAX_APPROVAL_TIMEOUT_SECONDS=0`)
   disables only the RPC dialog timeout; the wait is still bounded by
   `maxDurationSeconds` and is unbounded only when `maxDurationSeconds` is also
   `0`. Custom prompt callbacks must observe the request's `Context`. Detached
@@ -282,7 +282,7 @@
   a small change. Run builds and tests bare,
   never piped through `head`/`tail`, so the exit code is visible.
 - Skills: put `SKILL.md` files under `.agents/skills/<name>/` in the
-  project, or `~/.config/minimal-harness/skills/`. Only name +
+  project, or `~/.config/velorax/skills/`. Only name +
   description are loaded at startup; the full text loads on demand
   when the user types `/skill:<name>` or the model calls the
   `load_skill` tool when a task matches a skill. A skill's
@@ -307,7 +307,7 @@
   inspecting submodule working trees or reporting upstream tracking status.
   The working tree scan requires Git 2.32 or later. With older or unrecognized
   versions the tool reports only the branch or detached commit.
-- Sessions live in `~/.minimal-harness/sessions/<id>.jsonl`. A session has
+- Sessions live in `~/.velorax/sessions/<id>.jsonl`. A session has
   one transcript writer across processes; opening, renaming or deleting another
   process's active session fails immediately. Closing or crashing releases the
   lease, including after rollback and rename. Lock files in the `.writers/`
@@ -581,6 +581,6 @@ blue background, `[n] Deny`, `esc = deny` (single key, Esc = deny).
 The composer is a `┃` input line with a meta line: left is the mode
 chip · model · api, right is the workspace git branch and the session
 totals (`3 turns · 12,345 tokens`). Themes:
-`HARNESS_TUI_THEME=default|terminal|catppuccin-mocha`; `terminal`
+`VELORAX_TUI_THEME=default|terminal|catppuccin-mocha`; `terminal`
 paints no raised background, `catppuccin-mocha` is the Catppuccin
 Mocha palette.

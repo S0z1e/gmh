@@ -1,8 +1,8 @@
 package agent
 
 import (
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // Event stream seam (P1-3a). The loop emits events; the CLI is one

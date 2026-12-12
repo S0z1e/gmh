@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 )
 
 func TestWindowsExtendedScopePath(t *testing.T) {

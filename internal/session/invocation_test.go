@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestInvocationReplayScopesIDsToTheirAssistantBatch(t *testing.T) {

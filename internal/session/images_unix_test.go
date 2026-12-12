@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestNonRegularImageBlobsDoNotBlockHydration(t *testing.T) {

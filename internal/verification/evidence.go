@@ -5,7 +5,7 @@ package verification
 
 import (
 	"fmt"
-	"minimalharness/internal/workdir"
+	"velorax/internal/workdir"
 	"os"
 	"path/filepath"
 	"strings"

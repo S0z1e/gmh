@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/tools"
+	"velorax/internal/tools"
 )
 
 func TestPersistedBashExecutionAudit(t *testing.T) {

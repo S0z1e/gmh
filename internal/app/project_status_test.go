@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/tools"
+	"velorax/internal/tools"
 )
 
 func TestProjectGitStatusIsObservedOnDemand(t *testing.T) {
@@ -81,7 +81,7 @@ func TestProjectGitStatusReadsExternalLinkedWorktreeMetadata(t *testing.T) {
 	a.Cfg.Exec.Sandbox = true
 	a.Cfg.Exec.BwrapPath = filepath.Join(t.TempDir(), "missing-bwrap")
 	result, err := a.Cfg.Exec.Dispatch(context.Background(), tools.GitStatusTool, `{}`)
-	if err != nil || !strings.Contains(result.Text, "linked-branch") || !hasGitStatusPathOrOmission(result.Text, "?? .harness.json") {
+	if err != nil || !strings.Contains(result.Text, "linked-branch") || !hasGitStatusPathOrOmission(result.Text, "?? .velorax.json") {
 		t.Fatalf("linked worktree status = %q, %v", result.Text, err)
 	}
 }

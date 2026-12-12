@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // fakePluginRunner stands in for the plugin registry in loop tests:

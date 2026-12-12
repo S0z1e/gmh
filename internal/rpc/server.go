@@ -26,13 +26,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/app"
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/config"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/app"
+	"velorax/internal/approvalmode"
+	"velorax/internal/config"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 const (
@@ -141,7 +141,7 @@ type Server struct {
 	gap *outputGap
 	// detachCancels is read without the server lock. The default keeps a
 	// detached turn running. Tests and operators set it from
-	// HARNESS_RPC_DETACH_CANCEL before Run.
+	// VELORAX_RPC_DETACH_CANCEL before Run.
 	detachCancels atomic.Bool
 
 	workMu        sync.Mutex // guards the work queue and its state
@@ -222,7 +222,7 @@ func (s *Server) onOutputFailure() {
 		return
 	}
 	// Stdout is gone, so this process cannot deliver another frame. The turn
-	// itself keeps running unless HARNESS_RPC_DETACH_CANCEL=1. Pending dialogs
+	// itself keeps running unless VELORAX_RPC_DETACH_CANCEL=1. Pending dialogs
 	// still fail: nobody on this connection can answer them. A later process
 	// reads the durable log.
 	s.detach()
@@ -1568,10 +1568,10 @@ func applyApprovalTimeout(s *Server) {
 			s.onEvent(agent.Event{Kind: agent.EventNotice, Text: msg})
 		}
 	}
-	if raw := strings.TrimSpace(os.Getenv("HARNESS_APPROVAL_TIMEOUT_SECONDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("VELORAX_APPROVAL_TIMEOUT_SECONDS")); raw != "" {
 		secs, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || secs < 0 || secs > config.MaxApprovalTimeoutSeconds {
-			msg := fmt.Sprintf("invalid HARNESS_APPROVAL_TIMEOUT_SECONDS %q (must be an integer between 0 and %d); using %s", raw, config.MaxApprovalTimeoutSeconds, s.approvalTimeout)
+			msg := fmt.Sprintf("invalid VELORAX_APPROVAL_TIMEOUT_SECONDS %q (must be an integer between 0 and %d); using %s", raw, config.MaxApprovalTimeoutSeconds, s.approvalTimeout)
 			fmt.Fprintf(os.Stderr, "warning: %s\n", msg)
 			s.onEvent(agent.Event{Kind: agent.EventNotice, Text: msg})
 			return
@@ -1581,7 +1581,7 @@ func applyApprovalTimeout(s *Server) {
 }
 
 func rpcDetachGrace() time.Duration {
-	if raw := strings.TrimSpace(os.Getenv("HARNESS_RPC_DETACH_GRACE_SECONDS")); raw != "" {
+	if raw := strings.TrimSpace(os.Getenv("VELORAX_RPC_DETACH_GRACE_SECONDS")); raw != "" {
 		if secs, err := strconv.Atoi(raw); err == nil && secs >= 0 {
 			return time.Duration(secs) * time.Second
 		}
@@ -1594,7 +1594,7 @@ func rpcDetachGrace() time.Duration {
 // without failing the connection. "disconnect" restores the old behaviour of
 // failing the connection once the output bounds are exceeded.
 func rpcOutputPolicy() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_OUTPUT_POLICY"))) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("VELORAX_RPC_OUTPUT_POLICY"))) {
 	case outputPolicyDisconnect, "fail", "detach":
 		return outputPolicyDisconnect
 	default:
@@ -1604,11 +1604,11 @@ func rpcOutputPolicy() string {
 
 // rpcDetachCancels reports whether losing stdout should cancel the active
 // turn. The default is no: the turn keeps running and persists, and a new
-// process replays it. Set HARNESS_RPC_DETACH_CANCEL=1 to cancel after the
+// process replays it. Set VELORAX_RPC_DETACH_CANCEL=1 to cancel after the
 // detach grace. "0" and "false" keep the turn running even if a caller set
 // the variable empty-adjacent values.
 func rpcDetachCancels() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("HARNESS_RPC_DETACH_CANCEL"))) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("VELORAX_RPC_DETACH_CANCEL"))) {
 	case "1", "true", "yes":
 		return true
 	default:
@@ -1627,8 +1627,8 @@ func (s *Server) isDetached() bool {
 // disconnects. Pending dialogs fail immediately: this connection can no
 // longer answer them. The active turn is not cancelled. It keeps running and
 // persists, and a new process replays the durable log. Set
-// HARNESS_RPC_DETACH_CANCEL=1 to cancel that turn after the detach grace
-// (HARNESS_RPC_DETACH_GRACE_SECONDS, default five seconds; zero cancels at
+// VELORAX_RPC_DETACH_CANCEL=1 to cancel that turn after the detach grace
+// (VELORAX_RPC_DETACH_GRACE_SECONDS, default five seconds; zero cancels at
 // once). A slow client that stays connected never reaches detach: deltas are
 // coalesced or dropped first.
 func (s *Server) detach() {

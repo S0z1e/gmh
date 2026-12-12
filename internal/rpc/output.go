@@ -30,9 +30,9 @@ const maxCriticalBytes = 8 << 20
 // defaultOutputPolicy keeps a slow but still-connected client attached.
 // Deltas are coalesced or dropped, with an output_gap marker, before the
 // connection fails. A real write error still detaches. Set
-// HARNESS_RPC_OUTPUT_POLICY=disconnect to fail the connection on sustained
+// VELORAX_RPC_OUTPUT_POLICY=disconnect to fail the connection on sustained
 // delta backpressure instead of dropping. Either way, detach does not cancel
-// the active turn (see HARNESS_RPC_DETACH_CANCEL).
+// the active turn (see VELORAX_RPC_DETACH_CANCEL).
 const (
 	outputPolicyDrop       = "drop"
 	outputPolicyDisconnect = "disconnect"

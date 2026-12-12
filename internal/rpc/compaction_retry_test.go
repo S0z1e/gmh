@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
 )
 
 func TestCompactionRetriesThroughRPC(t *testing.T) {

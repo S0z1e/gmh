@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/app"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/app"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 type usageRegressionTransport func(*http.Request) (*http.Response, error)

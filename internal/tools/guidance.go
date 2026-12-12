@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/llm"
+	"velorax/internal/guidance"
+	"velorax/internal/llm"
 )
 
 const GuidanceTool = "read_guidance"

@@ -15,10 +15,10 @@ import (
 )
 
 func TestPrintStepLimitProcessHelper(t *testing.T) {
-	if os.Getenv("GMH_STEP_LIMIT_HELPER") != "1" {
+	if os.Getenv("VELORAX_STEP_LIMIT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"harness"}, strings.Split(os.Getenv("GMH_STEP_LIMIT_ARGS"), "|")...)
+	os.Args = append([]string{"harness"}, strings.Split(os.Getenv("VELORAX_STEP_LIMIT_ARGS"), "|")...)
 	main()
 }
 
@@ -30,8 +30,8 @@ func runCLIStepLimitHelper(t *testing.T, args []string) (string, error) {
 	}
 	c := exec.Command(exe, "-test.run=^TestPrintStepLimitProcessHelper$")
 	c.Env = append(os.Environ(),
-		"GMH_STEP_LIMIT_HELPER=1",
-		"GMH_STEP_LIMIT_ARGS="+strings.Join(args, "|"),
+		"VELORAX_STEP_LIMIT_HELPER=1",
+		"VELORAX_STEP_LIMIT_ARGS="+strings.Join(args, "|"),
 		"HOME="+t.TempDir(),
 	)
 	out, err := c.CombinedOutput()

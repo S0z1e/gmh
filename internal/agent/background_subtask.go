@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 // The two background slots are independent of the existing foreground call.

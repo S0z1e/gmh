@@ -3,8 +3,8 @@ package session
 import (
 	"context"
 	"encoding/base64"
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
 	"os"
 	"path/filepath"
 	"strings"

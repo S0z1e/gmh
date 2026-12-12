@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/app"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/app"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestRPCCancelDelegatedInvestigationAndResumeParent(t *testing.T) {
@@ -217,8 +217,8 @@ func TestRPCDisconnectDuringChildApproval(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const timeout = 10 * time.Second
-			t.Setenv("HARNESS_RPC_DETACH_CANCEL", tc.detachCancel)
-			t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "0")
+			t.Setenv("VELORAX_RPC_DETACH_CANCEL", tc.detachCancel)
+			t.Setenv("VELORAX_RPC_DETACH_GRACE_SECONDS", "0")
 			read := fakeStep{kind: "tool", tool: "read", args: map[string]any{"path": "t.txt"}}
 			follow := fakeStep{kind: "text", text: "Done"}
 			if tc.gatedFollowUp {

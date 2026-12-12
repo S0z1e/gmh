@@ -12,14 +12,14 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/lsp"
-	"minimalharness/internal/tools"
+	"velorax/internal/lsp"
+	"velorax/internal/tools"
 )
 
 // TestHelperMockLSPServer acts as a real stdio LSP server when invoked with
-// GMH_MOCK_LSP_SERVER=1 by the end-to-end test below.
+// VELORAX_MOCK_LSP_SERVER=1 by the end-to-end test below.
 func TestHelperMockLSPServer(t *testing.T) {
-	if os.Getenv("GMH_MOCK_LSP_SERVER") != "1" {
+	if os.Getenv("VELORAX_MOCK_LSP_SERVER") != "1" {
 		return
 	}
 	r := bufio.NewReader(os.Stdin)
@@ -154,7 +154,7 @@ func TestLSPManagerAndToolDispatchEndToEnd(t *testing.T) {
 			Args:       []string{"-test.run=^TestHelperMockLSPServer$"},
 			Extensions: []string{".mock"},
 			LanguageID: "mock",
-			Env:        map[string]string{"GMH_MOCK_LSP_SERVER": "1"},
+			Env:        map[string]string{"VELORAX_MOCK_LSP_SERVER": "1"},
 		},
 	})
 	defer mgr.Close()

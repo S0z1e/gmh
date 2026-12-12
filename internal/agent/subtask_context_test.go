@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestSubtaskReceiptsAcrossCompaction(t *testing.T) {

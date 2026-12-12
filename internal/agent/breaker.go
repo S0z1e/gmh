@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"minimalharness/internal/failureguard"
+	"velorax/internal/failureguard"
 )
 
 // Failure admission is owned by failureguard. These messages explain its

@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/app"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/app"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestRPCShutdownStopsJobsAndSavesResults(t *testing.T) {
@@ -50,7 +50,7 @@ func TestRPCQuitCanRetryFailedResultSave(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			root := t.TempDir()
 			config := `{"providers":{"mock":{"apiKey":"test","baseUrl":"https://example.invalid","api":"chat","model":"mock"}}}`
-			if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(config), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
 			a, err := app.Setup(app.Params{WorkspaceTrust: "trust", Root: root, Mode: "auto"})

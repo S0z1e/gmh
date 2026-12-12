@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/failureguard"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/checkpoint"
+	"velorax/internal/failureguard"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestFailureProgressRerunsRepairedCommandAfterThreeFailures(t *testing.T) {

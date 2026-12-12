@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/privatefile"
-	"minimalharness/internal/workspace"
+	"velorax/internal/privatefile"
+	"velorax/internal/workspace"
 )
 
 const headerRole = "__session__"

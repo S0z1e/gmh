@@ -5,8 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,8 +16,8 @@ import (
 )
 
 func TestRPCOutputDisconnectCancelsProviderWithoutStdinEOF(t *testing.T) {
-	t.Setenv("HARNESS_RPC_DETACH_GRACE_SECONDS", "0")
-	t.Setenv("HARNESS_RPC_DETACH_CANCEL", "1")
+	t.Setenv("VELORAX_RPC_DETACH_GRACE_SECONDS", "0")
+	t.Setenv("VELORAX_RPC_DETACH_CANCEL", "1")
 	for _, operation := range []string{"prompt", "compact"} {
 		t.Run(operation, func(t *testing.T) {
 			s, _ := usageRegressionServer(t, false)

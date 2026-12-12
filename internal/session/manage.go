@@ -3,8 +3,8 @@ package session
 import (
 	"errors"
 	"fmt"
-	"minimalharness/internal/privatefile"
-	"minimalharness/internal/workspace"
+	"velorax/internal/privatefile"
+	"velorax/internal/workspace"
 	"os"
 	"path/filepath"
 	"sort"

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/approvalmode"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 const reviewTimeout = 45 * time.Second

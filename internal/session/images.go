@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 const maxImageBlobBytes = 10 << 20

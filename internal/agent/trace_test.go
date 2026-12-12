@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestRequestTraceIncludesRetryAttempts(t *testing.T) {

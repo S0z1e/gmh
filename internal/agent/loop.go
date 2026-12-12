@@ -15,15 +15,15 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/failureguard"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/toolargs"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/approvalmode"
+	"velorax/internal/checkpoint"
+	"velorax/internal/failureguard"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
+	"velorax/internal/toolargs"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 // DefaultMaxSteps bounds agent steps per turn when Config.MaxSteps is 0 (omitted).

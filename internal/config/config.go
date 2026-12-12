@@ -5,8 +5,8 @@
 // field is id, the rest have defaults or are unset.
 //
 // Files:
-//   - global:  ~/.minimal-harness/config.json
-//   - project: <root>/.harness.json (wins where it sets a value)
+//   - global:  ~/.velorax/config.json
+//   - project: <root>/.velorax.json (wins where it sets a value)
 //
 // A provider must be configured by the user: there is no built-in
 // default provider. A config with no providers is a setup error.
@@ -62,12 +62,12 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/hooks"
-	"minimalharness/internal/lsp"
-	"minimalharness/internal/mcp"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/approvalmode"
+	"velorax/internal/hooks"
+	"velorax/internal/lsp"
+	"velorax/internal/mcp"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 // Defaults and bounds for optional config fields. A model that omits contextWindow/maxTokens gets these.
@@ -78,11 +78,11 @@ const (
 	MaxApprovalTimeoutSeconds     = math.MaxInt64 / int64(time.Second)
 )
 
-// GlobalFileName is the config file name under ~/.minimal-harness/.
+// GlobalFileName is the config file name under ~/.velorax/.
 // ProjectFileName is the config file name under the workspace root.
 const (
 	GlobalFileName  = "config.json"
-	ProjectFileName = ".harness.json"
+	ProjectFileName = ".velorax.json"
 )
 
 // PluginsConfig is the optional plugins section of the config file:
@@ -237,16 +237,16 @@ type File struct {
 	WebSearch *tools.WebSearchConfig `json:"webSearch"`
 }
 
-// GlobalPath returns ~/.minimal-harness/config.json.
+// GlobalPath returns ~/.velorax/config.json.
 func GlobalPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".minimal-harness", GlobalFileName), nil
+	return filepath.Join(home, ".velorax", GlobalFileName), nil
 }
 
-// ProjectPath returns <root>/.harness.json.
+// ProjectPath returns <root>/.velorax.json.
 func ProjectPath(root string) string {
 	return filepath.Join(root, ProjectFileName)
 }

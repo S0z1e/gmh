@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/textutil"
+	"velorax/internal/textutil"
 )
 
 const (

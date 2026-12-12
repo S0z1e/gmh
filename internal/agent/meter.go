@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 const notExecutedKind = "not_executed"

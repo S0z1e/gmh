@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestToolsForMode(t *testing.T) {

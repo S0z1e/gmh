@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/config"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/config"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 func TestUntrustedWorkspaceCannotOverrideProviderOrApproval(t *testing.T) {

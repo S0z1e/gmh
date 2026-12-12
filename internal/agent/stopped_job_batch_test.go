@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestStoppedJobLargeBatchKeepsVisibleResults(t *testing.T) {

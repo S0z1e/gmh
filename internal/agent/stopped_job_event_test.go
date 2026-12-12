@@ -11,10 +11,10 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestStoppedJobSuccessEventRequiresSavedOutcome(t *testing.T) {

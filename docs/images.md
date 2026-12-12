@@ -16,7 +16,7 @@ The model receives the image in its own format: chat gets an
 base64 image block. One image is capped at 10 MiB, ten per message.
 Sessions store a SHA-256 digest, media type and origin path. Image bytes
 are saved separately in private, immutable blobs under
-`~/.minimal-harness/blobs/sha256/`, shared across sessions by digest.
+`~/.velorax/blobs/sha256/`, shared across sessions by digest.
 Resuming or switching sessions loads those saved bytes; changing or deleting
 the origin file does not change history. Missing or corrupt blobs, and legacy
 path-only attachments, are explicitly marked unavailable. Their origin paths

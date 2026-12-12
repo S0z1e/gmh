@@ -16,8 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/verification"
+	"velorax/internal/textutil"
+	"velorax/internal/verification"
 )
 
 const (

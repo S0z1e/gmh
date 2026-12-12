@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 )
 
 const GitStatusTool = "git_status"

@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"minimalharness/internal/privatefile"
+	"velorax/internal/privatefile"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 type Store struct {
@@ -192,7 +192,7 @@ func Dir() string {
 	if err != nil {
 		home = "."
 	}
-	return filepath.Join(home, ".minimal-harness", "sessions")
+	return filepath.Join(home, ".velorax", "sessions")
 }
 
 // createAutoStore runs under the management lock. A generated name is

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 )
 
 // TestPropertyToolsInvariantsAndCounterexamples covers Bug Groups 11–13 and

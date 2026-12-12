@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func writeMsgs(t *testing.T, s *Store, contents ...string) {

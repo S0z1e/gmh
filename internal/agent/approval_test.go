@@ -15,11 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/workdir"
+	"velorax/internal/approvalmode"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/workdir"
 )
 
 func TestApprovalReceivesCompleteInvocation(t *testing.T) {
@@ -170,8 +170,8 @@ func TestFullAccessSkipsProtectedApproval(t *testing.T) {
 			return false, nil
 		},
 	}
-	events, _ := runTwoTurns(t, cfg, toolCallSSE("protected", "write", `{"path":".harness.json","content":"{}"}`))
-	if _, err := os.Stat(filepath.Join(root, ".harness.json")); err != nil {
+	events, _ := runTwoTurns(t, cfg, toolCallSSE("protected", "write", `{"path":".velorax.json","content":"{}"}`))
+	if _, err := os.Stat(filepath.Join(root, ".velorax.json")); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range events {

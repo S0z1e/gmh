@@ -12,14 +12,14 @@ import (
 func TestBashDefaultEnvironmentExcludesCredentialsAndStartupScript(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("OPENAI_API_KEY", "fake-provider-secret")
-	t.Setenv("GMH_VENDOR_API_KEY", "fake-vendor-secret")
+	t.Setenv("VELORAX_VENDOR_API_KEY", "fake-vendor-secret")
 	marker := filepath.Join(root, "unexpected-startup")
 	script := filepath.Join(root, "bootstrap.sh")
 	if err := os.WriteFile(script, []byte("printf executed > unexpected-startup\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BASH_ENV", script)
-	command := `printf '%s|%s|%s' "${OPENAI_API_KEY-unset}" "${GMH_VENDOR_API_KEY-unset}" "${PATH-unset}"`
+	command := `printf '%s|%s|%s' "${OPENAI_API_KEY-unset}" "${VELORAX_VENDOR_API_KEY-unset}" "${PATH-unset}"`
 	for _, background := range []bool{false, true} {
 		e := &Executor{Root: root}
 		var out string
@@ -55,14 +55,14 @@ func TestBashDefaultEnvironmentExcludesCredentialsAndStartupScript(t *testing.T)
 }
 
 func TestBashEnvironmentExplicitOptInAndEmptyList(t *testing.T) {
-	t.Setenv("GMH_VENDOR_API_KEY", "fake-opt-in")
-	e := &Executor{Root: t.TempDir(), BashEnv: []string{"PATH", "GMH_VENDOR_API_KEY"}}
-	out, err := e.Bash(context.Background(), BashArgs{Command: `printf '%s' "${GMH_VENDOR_API_KEY-unset}"`})
+	t.Setenv("VELORAX_VENDOR_API_KEY", "fake-opt-in")
+	e := &Executor{Root: t.TempDir(), BashEnv: []string{"PATH", "VELORAX_VENDOR_API_KEY"}}
+	out, err := e.Bash(context.Background(), BashArgs{Command: `printf '%s' "${VELORAX_VENDOR_API_KEY-unset}"`})
 	if err != nil || out != "fake-opt-in" {
 		t.Fatalf("explicit variable not inherited: %q %v", out, err)
 	}
 	e.BashEnv = []string{}
-	out, err = e.Bash(context.Background(), BashArgs{Command: `printf '%s' "${GMH_VENDOR_API_KEY-unset}"`})
+	out, err = e.Bash(context.Background(), BashArgs{Command: `printf '%s' "${VELORAX_VENDOR_API_KEY-unset}"`})
 	if err != nil || out != "unset" {
 		t.Fatalf("empty list inherited parent: %q %v", out, err)
 	}

@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // TestStopHookBlocksOnceThenEnds: the stop hook vetoes the first

@@ -1,7 +1,7 @@
 package verification
 
 import (
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 	"os"
 )
 

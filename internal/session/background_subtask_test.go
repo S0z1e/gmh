@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestBackgroundSubtasksRecoverByInvocation(t *testing.T) {

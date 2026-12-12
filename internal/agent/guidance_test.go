@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
-	"minimalharness/internal/workspace"
+	"velorax/internal/guidance"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
+	"velorax/internal/workspace"
 )
 
 func guidanceFixture(t *testing.T) *Config {

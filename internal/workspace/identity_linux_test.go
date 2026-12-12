@@ -13,9 +13,9 @@ import (
 // Install the real seccomp restriction only in an isolated helper process. It
 // must not alter the test runner's or container runtime's syscall permissions.
 func TestSeccompDeniedBirthtimeRemainsUntrusted(t *testing.T) {
-	if os.Getenv("GMH_TRUST_SECCOMP_HELPER") != "1" {
+	if os.Getenv("VELORAX_TRUST_SECCOMP_HELPER") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestSeccompDeniedBirthtimeRemainsUntrusted$", "-test.v")
-		cmd.Env = append(os.Environ(), "GMH_TRUST_SECCOMP_HELPER=1", "GMH_TRUST_TEST_ROOT="+t.TempDir(), "HOME="+t.TempDir())
+		cmd.Env = append(os.Environ(), "VELORAX_TRUST_SECCOMP_HELPER=1", "VELORAX_TRUST_TEST_ROOT="+t.TempDir(), "HOME="+t.TempDir())
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("seccomp helper: %v\n%s", err, out)
 		}
@@ -37,7 +37,7 @@ func TestSeccompDeniedBirthtimeRemainsUntrusted(t *testing.T) {
 	if errno != 0 {
 		t.Fatal(errno)
 	}
-	id, err := Identify(os.Getenv("GMH_TRUST_TEST_ROOT"))
+	id, err := Identify(os.Getenv("VELORAX_TRUST_TEST_ROOT"))
 	if err != nil {
 		t.Fatalf("untrusted startup failed: %v", err)
 	}

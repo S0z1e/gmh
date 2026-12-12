@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
 )
 
 // Compaction (P0-2d). When the context used by the last LLM call reaches

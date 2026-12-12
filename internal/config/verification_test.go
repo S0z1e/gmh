@@ -1,7 +1,7 @@
 package config
 
 import (
-	"minimalharness/internal/verification"
+	"velorax/internal/verification"
 	"testing"
 )
 

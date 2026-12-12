@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/approvalmode"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func initTestGitRepo(t *testing.T) string {

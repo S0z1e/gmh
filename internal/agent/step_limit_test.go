@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 type recordedLLMRequest struct {

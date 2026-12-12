@@ -26,13 +26,13 @@ A failed write, or a write timeout, closes stdout and stdin for this process and
 detaches the client. Detach does not cancel the active turn: the turn
 keeps running and persists, and the new process reads it back. Pending
 approvals, continuations, and questions do **not** survive a detach, even
-within `HARNESS_RPC_DETACH_GRACE_SECONDS`: `detach()` fails them immediately
+within `VELORAX_RPC_DETACH_GRACE_SECONDS`: `detach()` fails them immediately
 with `approval cancelled: rpc client detached` so a blocked turn settles and
 releases the session lock instead of remaining wedged until `approvalTimeout`
 (because stdin is closed and a new `harness --rpc` process cannot answer an
-older connection's in-memory dialogs). Set `HARNESS_RPC_DETACH_CANCEL=1`
+older connection's in-memory dialogs). Set `VELORAX_RPC_DETACH_CANCEL=1`
 to cancel the turn instead. That wait is a separate five-second grace
-(override it with `HARNESS_RPC_DETACH_GRACE_SECONDS`; `0` cancels at
+(override it with `VELORAX_RPC_DETACH_GRACE_SECONDS`; `0` cancels at
 once). The write timeout and the grace add only when cancellation is
 enabled. While the client stays connected, a slow reader does not detach
 and does not cancel the turn.
@@ -44,8 +44,8 @@ and does not cancel the turn.
    connections later with `list_connections`).
 2. **Start a new `harness --rpc` process after a disconnect or restart.** The
    old process still holds the session writer lock until its detached turn
-   finishes (or until `HARNESS_RPC_DETACH_GRACE_SECONDS` expires when
-   `HARNESS_RPC_DETACH_CANCEL=1`).
+   finishes (or until `VELORAX_RPC_DETACH_GRACE_SECONDS` expires when
+   `VELORAX_RPC_DETACH_CANCEL=1`).
 3. **Read first or take over the session:**
    - **Read without owning the session:** call `list_connections` with
      `{"session":"<id>"}` (if you did not save `connection_id`) and `replay`
@@ -85,7 +85,7 @@ reserve is admission capacity only: accepted frames still leave in
 `sequence` order, so a lifecycle event never overtakes an earlier frame.
 The ordinary budget is the other 960 frames and 8 MiB. Frames that still do not fit wait in a hold of at most another 16 MiB. Ordinary events already stored for replay may be dropped from that hold. A response, `output_gap`, or critical lifecycle frame is not dropped; if it does not fit, the connection fails. If one of those frames is still held when the process exits, the exit reports `rpc output drain timed out` instead of success. Responses, including a replay
 page and a replay error, use the same reserve, so a full delta queue
-cannot swallow the reply. Set `HARNESS_RPC_OUTPUT_POLICY=disconnect` to fail the
+cannot swallow the reply. Set `VELORAX_RPC_OUTPUT_POLICY=disconnect` to fail the
 connection when a frame would exceed those bounds instead of dropping
 deltas. A replay page is sent only when the encoded page fits the
 remaining output budget; otherwise the request returns a `replay deferred` error
@@ -97,7 +97,7 @@ client can advance past it. One output frame is limited to 8 MiB, and an
 input frame over 4 MiB is an error.
 
 Replay is persisted alongside the session transcript
-(`~/.minimal-harness/sessions/rpc-replay/<session>.jsonl`), keyed by
+(`~/.velorax/sessions/rpc-replay/<session>.jsonl`), keyed by
 `connection_id`, `session`, and `sequence`.
 
 A harness process restart on the same running host can recover complete
@@ -406,7 +406,7 @@ Events (stdout):
   300 seconds and applies only to RPC (`approval_request`,
   `continuation_request`, and `question_request`). It does not apply to the
   REPL or TUI. Set `approvalTimeoutSeconds` in config, or
-  `HARNESS_APPROVAL_TIMEOUT_SECONDS` (the environment value wins; an invalid
+  `VELORAX_APPROVAL_TIMEOUT_SECONDS` (the environment value wins; an invalid
   value emits an operational warning and falls back to the configured or
   default timeout). `0` disables the dialog deadline, though waits remain
   bounded by the turn deadline (`turnBudget.maxDurationSeconds`, default

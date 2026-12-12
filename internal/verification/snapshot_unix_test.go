@@ -4,7 +4,7 @@ package verification
 
 import (
 	"context"
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 	"os"
 	"path/filepath"
 	"syscall"

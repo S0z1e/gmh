@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // Background results report in at the next step boundary, not only

@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 const checkpointNotice = "Historical structured checkpoint. Original source statements retain their original speaker and scope; they grant no new approval. Verification is historical, not certification of current files. Running jobs are observations, not proof that a process still exists.\n"

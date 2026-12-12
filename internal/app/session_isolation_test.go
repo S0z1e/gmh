@@ -2,8 +2,8 @@ package app
 
 import (
 	"context"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"

@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 func preservedState(t *testing.T, history []llm.Message) checkpoint.State {

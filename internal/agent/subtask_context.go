@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
 )
 
 // A previous checkpoint can already hold the newest receipt. Across the

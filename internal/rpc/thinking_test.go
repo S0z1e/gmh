@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 // A turn with thinking reaches the GUI as flat thinking_delta events

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 type failedRecordReader struct {

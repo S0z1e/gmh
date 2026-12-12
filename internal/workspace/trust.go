@@ -60,7 +60,7 @@ func trustDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".minimal-harness", "trust"), nil
+	return filepath.Join(home, ".velorax", "trust"), nil
 }
 
 func trustName(id Identity) string {

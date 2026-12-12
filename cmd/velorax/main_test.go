@@ -5,12 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
-	"minimalharness/internal/input"
+	"velorax/internal/input"
 	"strings"
 	"sync"
 	"testing"
 
-	"minimalharness/internal/agent"
+	"velorax/internal/agent"
 )
 
 // The approval answer must come from the same scanner the REPL

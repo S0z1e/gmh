@@ -16,7 +16,7 @@ import (
 
 	"github.com/MoeForge/moejs"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 const echoPlugin = `harness.registerTool("echo", "Echo back the message.", {type: "object", properties: {msg: {type: "string"}}, required: ["msg"]}, (args) => "echo:" + args.msg);`
@@ -667,7 +667,7 @@ func TestLoadMissingDirIsEmpty(t *testing.T) {
 }
 
 func TestLoadKillSwitch(t *testing.T) {
-	t.Setenv("HARNESS_PLUGINS", "0")
+	t.Setenv("VELORAX_PLUGINS", "0")
 	root := t.TempDir()
 	writePlugin(t, root, "echo", "", "echo.js", echoPlugin)
 	reg, errs := Load(root, nil)
@@ -1041,7 +1041,7 @@ func TestLoadFailedAppearsInList(t *testing.T) {
 }
 
 func TestLoadKillSwitchListsDisabled(t *testing.T) {
-	t.Setenv("HARNESS_PLUGINS", "0")
+	t.Setenv("VELORAX_PLUGINS", "0")
 	root := t.TempDir()
 	writePlugin(t, root, "echo", "", "echo.js", echoPlugin)
 	reg, errs := Load(root, nil)

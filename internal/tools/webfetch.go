@@ -215,7 +215,7 @@ func (e *Executor) fetchPage(ctx context.Context, u *url.URL, format string, tim
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "minimalharness/1.0 (+https://github.com/S0z1e/gmh)")
+	req.Header.Set("User-Agent", "velorax/1.0 (+https://github.com/S0z1e/gmh)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	// Pin the connection to the validated addresses (no-op when the
 	// fetch is proxied or the host is a localhost name: then there

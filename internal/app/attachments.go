@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"slices"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 const maxFilesPerMessage = 10

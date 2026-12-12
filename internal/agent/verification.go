@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 const maxVerificationFeedback = 3

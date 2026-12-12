@@ -5,8 +5,8 @@ import (
 	"os"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestViewSessionWhileWriterOpen(t *testing.T) {

@@ -11,8 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/privatefile"
+	"velorax/internal/llm"
+	"velorax/internal/privatefile"
 )
 
 // scanRecords ignores only a damaged, unterminated final record. Complete

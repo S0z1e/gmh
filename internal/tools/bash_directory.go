@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"minimalharness/internal/workdir"
-	"minimalharness/internal/workspace"
+	"velorax/internal/workdir"
+	"velorax/internal/workspace"
 )
 
 // BashDirectory records the path and directory identity presented for review.

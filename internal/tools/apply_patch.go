@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 )
 
 const ApplyPatchTool = "apply_patch"

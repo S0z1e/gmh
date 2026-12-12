@@ -1,7 +1,7 @@
 package session
 
 import (
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 	"testing"
 )
 

@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestSaveJobResultsRetriesWithoutLosingOrDuplicatingOutcome(t *testing.T) {

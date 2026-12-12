@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/workspace"
+	"velorax/internal/llm"
+	"velorax/internal/workspace"
 )
 
 func TestBindingHeaderPersistsWithoutEnteringHistory(t *testing.T) {

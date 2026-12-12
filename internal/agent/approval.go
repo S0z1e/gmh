@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"minimalharness/internal/input"
-	"minimalharness/internal/tools"
+	"velorax/internal/input"
+	"velorax/internal/tools"
 )
 
 var defaultPromptInput = input.New(os.Stdin)

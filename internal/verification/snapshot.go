@@ -13,8 +13,8 @@ import (
 	"sort"
 	"strings"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/workspace"
+	"velorax/internal/fileguard"
+	"velorax/internal/workspace"
 )
 
 const (

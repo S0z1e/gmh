@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"os"
 
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 )
 
 // atomicWriteFile prepares and pins a target for callers without an approval lease.

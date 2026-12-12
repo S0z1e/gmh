@@ -4,7 +4,7 @@ package skills
 
 import (
 	"fmt"
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,7 +53,7 @@ func parseFrontmatter(path string) (Skill, error) {
 }
 
 // Discover scans root/.agents/skills/*/SKILL.md and, if present,
-// ~/.config/minimal-harness/skills/*/SKILL.md. Project skills win on name clash.
+// ~/.config/velorax/skills/*/SKILL.md. Project skills win on name clash.
 func Discover(root string) []Skill {
 	return DiscoverForTrust(root, true)
 }
@@ -86,7 +86,7 @@ func DiscoverForTrust(root string, trusted bool) []Skill {
 		add(filepath.Join(root, ".agents", "skills"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		add(filepath.Join(home, ".config", "minimal-harness", "skills"))
+		add(filepath.Join(home, ".config", "velorax", "skills"))
 	}
 	return out
 }

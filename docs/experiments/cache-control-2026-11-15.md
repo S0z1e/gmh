@@ -44,8 +44,8 @@ contents are not recorded.
 To repeat deliberately (makes ten paid provider calls; normal test runs skip it):
 
 ```sh
-GMH_CACHE_PROBE_CONFIG="$HOME/.minimal-harness/config.json" \
-GMH_CACHE_PROBE_OUTPUT=/tmp/gmh-cache-control-new.jsonl \
+VELORAX_CACHE_PROBE_CONFIG="$HOME/.velorax/config.json" \
+VELORAX_CACHE_PROBE_OUTPUT=/tmp/gmh-cache-control-new.jsonl \
 go test ./internal/agent -run '^TestLiveCacheControl$' -count=1 -v
 ```
 

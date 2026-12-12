@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 const invocationMarkerRole = "__tool_invocation__"

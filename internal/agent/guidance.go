@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/tools"
+	"velorax/internal/guidance"
+	"velorax/internal/llm"
+	"velorax/internal/textutil"
+	"velorax/internal/tools"
 )
 
 const guidanceDeferredKind = "guidance_deferred"

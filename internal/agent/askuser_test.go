@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 func TestParseAskUserArgs(t *testing.T) {

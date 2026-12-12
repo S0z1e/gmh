@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 type boundTool struct {

@@ -3,7 +3,7 @@ package rpc
 import (
 	"fmt"
 	"io"
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 	"net/http"
 	"net/http/httptest"
 	"os"

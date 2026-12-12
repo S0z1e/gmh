@@ -163,7 +163,7 @@ func credentialPath(path string) bool {
 	}
 	credTargets := []string{
 		"/.ssh", "/.aws", "/.config/gcloud", "/.kube", "/.docker",
-		"/.gnupg", "/.netrc", "/.npmrc", "/.pypirc", "/.minimal-harness",
+		"/.gnupg", "/.netrc", "/.npmrc", "/.pypirc", "/.velorax",
 	}
 	for _, base := range bases {
 		for _, dir := range credTargets {

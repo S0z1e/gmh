@@ -16,7 +16,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"minimalharness/internal/textutil"
+	"velorax/internal/textutil"
 	"os"
 	"path/filepath"
 	"strings"

@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/mcp"
-	"minimalharness/internal/tools"
+	"velorax/internal/mcp"
+	"velorax/internal/tools"
 )
 
 // TestHelperMCPStdioServer acts as a real subprocess stdio MCP server when
-// invoked with GMH_TEST_MCP_STDIO=1.
+// invoked with VELORAX_TEST_MCP_STDIO=1.
 func TestHelperMCPStdioServer(t *testing.T) {
-	if os.Getenv("GMH_TEST_MCP_STDIO") != "1" {
+	if os.Getenv("VELORAX_TEST_MCP_STDIO") != "1" {
 		return
 	}
 	sc := bufio.NewScanner(os.Stdin)
@@ -214,7 +214,7 @@ func TestMCPStdioAndHTTPManagerEndToEnd(t *testing.T) {
 			Command: os.Args[0],
 			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
 			Env: map[string]string{
-				"GMH_TEST_MCP_STDIO": "1",
+				"VELORAX_TEST_MCP_STDIO": "1",
 				"ECHO_PREFIX":        "hi:",
 			},
 		},

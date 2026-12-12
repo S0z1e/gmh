@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/llm"
+	"velorax/internal/fileguard"
+	"velorax/internal/llm"
 )
 
 const MaxTextAttachmentBytes = 64 << 10

@@ -18,13 +18,13 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/app"
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/config"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/app"
+	"velorax/internal/approvalmode"
+	"velorax/internal/config"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 // fakeStep is one scripted LLM reply, mirroring /tmp/tui-shot/
@@ -242,7 +242,7 @@ func setupTestApp(t *testing.T, mode string, steps []fakeStep, writePlugins ...f
 	// provider at the fake server, explicitly referencing the test key.
 	// The mock model declares image input so attach_image works.
 	cfg := fmt.Sprintf(`{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": %q, "api": "chat", "models": [{"id": "mock", "input": ["text", "image"]}, {"id": "mock2", "api": "openai-responses"}]}}}`, srv.URL+"/v1")
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// writePlugins runs last, before Setup: a test can add plugin
@@ -1301,7 +1301,7 @@ func TestListPlugins(t *testing.T) {
 		// Disable "off" in the project config (replaces the config
 		// setupTestApp wrote).
 		cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "models": [{"id": "mock", "input": ["text", "image"]}]}}, "plugins": {"disabled": ["off"]}}`
-		if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1469,7 +1469,7 @@ func TestCompactedEventAuto(t *testing.T) {
 	// The previous request reached 80% of the window. The next
 	// request must compact first and retain the active user task.
 	tinyWindow := func(root string) {
-		path := filepath.Join(root, ".harness.json")
+		path := filepath.Join(root, ".velorax.json")
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)

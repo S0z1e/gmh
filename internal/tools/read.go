@@ -7,7 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 	"os"
 	"strings"
 	"unicode/utf8"

@@ -5,13 +5,13 @@ the `models.json` shape.
 Two files, merged field by field after the workspace is explicitly trusted
 (project wins where it sets a value):
 
-- global: `~/.minimal-harness/config.json`
-- project: `<root>/.harness.json`
+- global: `~/.velorax/config.json`
+- project: `<root>/.velorax.json`
 
 Workspaces start untrusted. Run `harness --workspace-trust trust` (or the
 same flag with `harness-tui`) to save trust for this canonical directory.
 Future runs reuse the decision. `--workspace-trust untrust` revokes it.
-Decisions live under `~/.minimal-harness/trust/`, bind the directory identity,
+Decisions live under `~/.velorax/trust/`, bind the directory identity,
 including creation time, and do not apply to child or replacement directories.
 Case/Unicode aliases of the same directory share the decision. Filesystems
 without a creation identity remain untrusted;
@@ -165,7 +165,7 @@ the `providers` map. The `mode` field accepts `ask-for-approval`,
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by
 `turnBudget.maxDurationSeconds`, so an unbounded wait requires
-`maxDurationSeconds: 0` too; `HARNESS_APPROVAL_TIMEOUT_SECONDS`
+`maxDurationSeconds: 0` too; `VELORAX_APPROVAL_TIMEOUT_SECONDS`
 overrides the file and warns if invalid), `bgThresholdSeconds` (`0`
 disables backgrounding), `backgroundMaxLifetimeSeconds` (default 7200 / 2 hours;
 `0` disables the lifetime cap; `OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS` and

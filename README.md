@@ -1,4 +1,4 @@
-# minimal-harness
+# velorax
 
 A slim, powerful coding agent harness in Go. The core (CLI, agent loop, tools, sessions, config, MCP, LSP, memory, shell hooks, RPC) is lightweight and mostly stdlib-only, with an embedded JS plugin runtime (`moejs`).
 
@@ -16,13 +16,13 @@ It supports:
 You need Go and an API key. Set the key in an environment variable or in your provider's `apiKey` config field.
 
 ```bash
-go build -o harness ./cmd/harness
+go build -o harness ./cmd/velorax
 ```
 
 Copy the example config into place (see [docs/configuration.md](docs/configuration.md) for the full format):
 
 ```bash
-cp config.example.json ~/.minimal-harness/config.json
+cp config.example.json ~/.velorax/config.json
 ```
 
 Then run it in the project you want it to work in:
@@ -77,13 +77,13 @@ go test ./...
 ### Release archives
 
 ```bash
-go run ./cmd/harness-package -version v1.0.0 -out dist
+go run ./cmd/velorax-package -version v1.0.0 -out dist
 # Or build just the current target:
-go run ./cmd/harness-package -targets darwin/arm64 -version dev -out dist
+go run ./cmd/velorax-package -targets darwin/arm64 -version dev -out dist
 ```
 
 ### Fixed scenario baseline
 
 ```bash
-go run ./cmd/harness-eval > /tmp/harness-scenario-baseline.json
+go run ./cmd/velorax-eval > /tmp/harness-scenario-baseline.json
 ```

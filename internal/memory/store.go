@@ -1,5 +1,5 @@
 // Package memory provides persistent cross-session memory scoped per workspace
-// (and optionally global across workspaces) under ~/.minimal-harness/memory/.
+// (and optionally global across workspaces) under ~/.velorax/memory/.
 package memory
 
 import (
@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/textutil"
+	"velorax/internal/textutil"
 )
 
 const (
@@ -49,13 +49,13 @@ type Store struct {
 	mu sync.Mutex
 }
 
-// Open creates a Store backed by ~/.minimal-harness/memory/ for workspaceRoot.
+// Open creates a Store backed by ~/.velorax/memory/ for workspaceRoot.
 func Open(workspaceRoot string) *Store {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		home = os.TempDir()
 	}
-	baseDir := filepath.Join(home, ".minimal-harness", "memory")
+	baseDir := filepath.Join(home, ".velorax", "memory")
 	return OpenAt(baseDir, workspaceRoot)
 }
 

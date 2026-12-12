@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 const SubtaskResultKind = "subtask_result"

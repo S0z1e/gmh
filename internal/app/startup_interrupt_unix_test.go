@@ -16,7 +16,7 @@ import (
 
 func TestSecondInterruptDuringStartupTerminates(t *testing.T) {
 	const firstInterrupt = "first interrupt cancelled startup"
-	if os.Getenv("GMH_STARTUP_INTERRUPT_CHILD") == "1" {
+	if os.Getenv("VELORAX_STARTUP_INTERRUPT_CHILD") == "1" {
 		ctx, stop := StartupInterruptContext()
 		defer stop()
 		interrupt := func() {
@@ -34,7 +34,7 @@ func TestSecondInterruptDuringStartupTerminates(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSecondInterruptDuringStartupTerminates$")
-	cmd.Env = append(os.Environ(), "GMH_STARTUP_INTERRUPT_CHILD=1")
+	cmd.Env = append(os.Environ(), "VELORAX_STARTUP_INTERRUPT_CHILD=1")
 	out, err := cmd.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGINT ||

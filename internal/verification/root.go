@@ -2,7 +2,7 @@ package verification
 
 import (
 	"fmt"
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 	"os"
 )
 

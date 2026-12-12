@@ -1,7 +1,7 @@
 package app
 
 import (
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 	"os"
 	"testing"
 )

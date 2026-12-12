@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/session"
-	"minimalharness/internal/workspace"
+	"velorax/internal/session"
+	"velorax/internal/workspace"
 )
 
 func TestPrintModeProcessHelper(t *testing.T) {
-	if os.Getenv("GMH_PRINT_HELPER") != "1" {
+	if os.Getenv("VELORAX_PRINT_HELPER") != "1" {
 		return
 	}
 	os.Args = append([]string{"harness"}, flag.Args()...)
@@ -28,7 +28,7 @@ func runPrintMode(t *testing.T, args ...string) (string, error) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestPrintModeProcessHelper$", "--"}, args...)...)
-	cmd.Env = append(os.Environ(), "GMH_PRINT_HELPER=1")
+	cmd.Env = append(os.Environ(), "VELORAX_PRINT_HELPER=1")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

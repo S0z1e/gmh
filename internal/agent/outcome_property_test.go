@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/failureguard"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/failureguard"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // TestPropertyTaskOutcomeAndPruneCheckpointEquivalence covers Bug Group 18

@@ -118,7 +118,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		"protocolVersion": ProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "minimal-harness",
+			"name":    "velorax",
 			"version": "1.0.0",
 		},
 	}

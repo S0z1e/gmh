@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestStoppedJobShortSiblingRetainsMetadata(t *testing.T) {

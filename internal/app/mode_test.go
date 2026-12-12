@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/llm"
+	"velorax/internal/agent"
+	"velorax/internal/llm"
 )
 
 // installPlanPlugin copies the shipped plan pilot into the test root.

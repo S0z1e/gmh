@@ -3,9 +3,9 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"minimalharness/internal/agent"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"

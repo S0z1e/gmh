@@ -45,11 +45,11 @@ func TestPropertyConfigMergeAndMaxStepsInvariants(t *testing.T) {
 	}
 
 	// Literal API keys vs $ENV references.
-	t.Setenv("GMH_PROP_TEST_KEY", "secret-from-env")
+	t.Setenv("VELORAX_PROP_TEST_KEY", "secret-from-env")
 	if got, err := ResolveAPIKey("sk-literal-123"); err != nil || got != "sk-literal-123" {
 		t.Fatalf("ResolveAPIKey literal = %q, %v", got, err)
 	}
-	if got, err := ResolveAPIKey("$GMH_PROP_TEST_KEY"); err != nil || got != "secret-from-env" {
+	if got, err := ResolveAPIKey("$VELORAX_PROP_TEST_KEY"); err != nil || got != "secret-from-env" {
 		t.Fatalf("ResolveAPIKey env = %q, %v", got, err)
 	}
 }

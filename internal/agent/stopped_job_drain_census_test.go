@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestStoppedJobOrdinaryDrainEmitsAbort(t *testing.T) {

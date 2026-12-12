@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/llm"
+	"velorax/internal/fileguard"
+	"velorax/internal/llm"
 )
 
 const (

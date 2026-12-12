@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"minimalharness/internal/workspace"
+	"velorax/internal/workspace"
 )
 
 // Resolver is constructed only for a workspace the caller has already trusted.

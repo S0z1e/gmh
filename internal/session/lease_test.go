@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestWriterLeaseSurvivesRewriteRenameAndClose(t *testing.T) {
@@ -96,11 +96,11 @@ func TestWriterLeaseCaseAliases(t *testing.T) {
 }
 
 func TestWriterLeaseProcessHelper(t *testing.T) {
-	mode := os.Getenv("GMH_LEASE_HELPER")
+	mode := os.Getenv("VELORAX_LEASE_HELPER")
 	if mode == "" {
 		return
 	}
-	workspace := os.Getenv("GMH_LEASE_ROOT")
+	workspace := os.Getenv("VELORAX_LEASE_ROOT")
 	if workspace == "" {
 		workspace = "."
 	}
@@ -132,7 +132,7 @@ func TestWriterLeaseAcrossProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(exe, "-test.run=^TestWriterLeaseProcessHelper$")
-	cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "GMH_LEASE_HELPER=hold")
+	cmd.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "VELORAX_LEASE_HELPER=hold")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +153,7 @@ func TestWriterLeaseAcrossProcesses(t *testing.T) {
 		t.Fatalf("helper ready = %q, %v", line, err)
 	}
 	busy := exec.Command(exe, "-test.run=^TestWriterLeaseProcessHelper$")
-	busy.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "GMH_LEASE_HELPER=busy")
+	busy.Env = append(os.Environ(), "HOME="+home, "USERPROFILE="+home, "VELORAX_LEASE_HELPER=busy")
 	if out, err := busy.CombinedOutput(); err != nil {
 		t.Fatalf("busy check failed: %v\n%s", err, out)
 	}

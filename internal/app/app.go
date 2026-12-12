@@ -1,5 +1,5 @@
 // Package app holds the setup and turn-running logic shared by the plain
-// CLI (cmd/harness) and the TUI (cmd/harness-tui). It never imports any
+// CLI (cmd/velorax) and the TUI (cmd/velorax-tui). It never imports any
 // UI code: the caller supplies the event renderer and the line printer.
 package app
 
@@ -16,20 +16,20 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/approvalmode"
-	"minimalharness/internal/config"
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/hooks"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/lsp"
-	"minimalharness/internal/mcp"
-	"minimalharness/internal/memory"
-	"minimalharness/internal/plugins"
-	"minimalharness/internal/session"
-	"minimalharness/internal/skills"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/workspace"
+	"velorax/internal/agent"
+	"velorax/internal/approvalmode"
+	"velorax/internal/config"
+	"velorax/internal/guidance"
+	"velorax/internal/hooks"
+	"velorax/internal/llm"
+	"velorax/internal/lsp"
+	"velorax/internal/mcp"
+	"velorax/internal/memory"
+	"velorax/internal/plugins"
+	"velorax/internal/session"
+	"velorax/internal/skills"
+	"velorax/internal/tools"
+	"velorax/internal/workspace"
 )
 
 type Params struct {
@@ -51,15 +51,15 @@ type Params struct {
 	// (defaultProvider when empty).
 	Provider string
 	// ConfigPath names one config file explicitly. Empty means
-	// auto-discover: ~/.minimal-harness/config.json, then
-	// <root>/.harness.json on top of it.
+	// auto-discover: ~/.velorax/config.json, then
+	// <root>/.velorax.json on top of it.
 	ConfigPath string
 	// DenyInsteadOfPrompt refuses requests that need approval.
 	DenyInsteadOfPrompt bool
 	// Headless disables interactive approval prompts in -p mode.
 	Headless bool
 	// Sandbox runs bash calls under bwrap (opt-in): the workspace
-	// root is the only writable directory. The flag, HARNESS_SANDBOX
+	// root is the only writable directory. The flag, VELORAX_SANDBOX
 	// or the config sandbox field turn it on; Setup fails fast when
 	// bwrap is missing or cannot create a sandbox here.
 	Sandbox bool
@@ -447,7 +447,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 
 	// Plugins: a bad plugin is skipped with a warning on stderr; it
-	// never fails Setup. Disabled with HARNESS_PLUGINS=0, or one by
+	// never fails Setup. Disabled with VELORAX_PLUGINS=0, or one by
 	// one in the config file (plugins.disabled).
 	disabled := []string{}
 	if cfg.Plugins != nil {
@@ -531,7 +531,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	// probed now so a broken sandbox fails at startup, not on the
 	// first bash call.
 	sandbox := p.Sandbox
-	if v := os.Getenv("HARNESS_SANDBOX"); v == "1" || strings.EqualFold(v, "true") {
+	if v := os.Getenv("VELORAX_SANDBOX"); v == "1" || strings.EqualFold(v, "true") {
 		sandbox = true
 	}
 	if cfg.Sandbox != nil && *cfg.Sandbox {
@@ -632,7 +632,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
 
-	a.TUITheme = os.Getenv("HARNESS_TUI_THEME")
+	a.TUITheme = os.Getenv("VELORAX_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme
 	}

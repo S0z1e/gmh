@@ -11,13 +11,13 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/plugins"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/workspace"
+	"velorax/internal/guidance"
+	"velorax/internal/llm"
+	"velorax/internal/plugins"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
+	"velorax/internal/tools"
+	"velorax/internal/workspace"
 )
 
 const investigationArg = "--internal-foreground-investigation"

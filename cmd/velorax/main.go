@@ -13,11 +13,11 @@ import (
 	"strings"
 	"sync"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/app"
-	"minimalharness/internal/input"
-	"minimalharness/internal/rpc"
-	"minimalharness/internal/session"
+	"velorax/internal/agent"
+	"velorax/internal/app"
+	"velorax/internal/input"
+	"velorax/internal/rpc"
+	"velorax/internal/session"
 )
 
 func main() {

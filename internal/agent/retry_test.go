@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // retryTestServer returns a server that fails the first failCount

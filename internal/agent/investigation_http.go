@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 var errChildTransportLimit = errors.New("configured provider transport calls are still running")

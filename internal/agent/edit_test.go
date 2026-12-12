@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 // Line-edit recovery: the model first fails an oldText edit (stale

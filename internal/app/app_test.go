@@ -16,10 +16,10 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func mockServer(t *testing.T) *httptest.Server {
@@ -46,7 +46,7 @@ func TestSetupResolvesConfigFile(t *testing.T) {
 		"contextLimit": 12345,
 		"tuiTheme": "terminal"
 	}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5})
@@ -102,14 +102,14 @@ func TestSetupResolvesConfigFile(t *testing.T) {
 func TestSetupAndSwitchResolveAPIKeyForms(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OPENAI_API_KEY", "fallback-key")
-	t.Setenv("GMH_TEST_PROVIDER_KEY", "env-key")
+	t.Setenv("VELORAX_TEST_PROVIDER_KEY", "env-key")
 	auth := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth <- r.Header.Get("Authorization")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer srv.Close()
-	for _, value := range []string{"literal-key", "$GMH_TEST_PROVIDER_KEY", "${GMH_TEST_PROVIDER_KEY}"} {
+	for _, value := range []string{"literal-key", "$VELORAX_TEST_PROVIDER_KEY", "${VELORAX_TEST_PROVIDER_KEY}"} {
 		t.Run(value, func(t *testing.T) {
 			root := t.TempDir()
 			raw, err := json.Marshal(map[string]any{"providers": map[string]any{
@@ -119,7 +119,7 @@ func TestSetupAndSwitchResolveAPIKeyForms(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(root, ".harness.json"), raw, 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, ".velorax.json"), raw, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 1})
@@ -173,7 +173,7 @@ func TestSetupResolvesModelsArray(t *testing.T) {
 			"openconsole": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "https://www.openconsole.cn/v1", "api": "chat", "model": "deepseek-v4.1-flash"}
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Default: the defaultModel entry, with the spelling normalised.
@@ -246,7 +246,7 @@ func TestSetupResolvesModelsArray(t *testing.T) {
 func writeMockProvider(t *testing.T, root string) {
 	t.Helper()
 	cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "model": "mock"}}}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -490,7 +490,7 @@ func TestImageAttachAndSend(t *testing.T) {
 	t.Setenv("OPENAI_BASE_URL", srv.URL)
 	root := t.TempDir()
 	cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "models": [{"id": "mock", "input": ["text", "image"]}]}}}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	writeTestPNG(t, root, "pic.png")
@@ -601,7 +601,7 @@ func writeSwitchConfig(t *testing.T, root string) {
 			}
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -802,7 +802,7 @@ func TestPluginsCommand(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-key")
 	root := t.TempDir()
 	cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "model": "mock"}}, "plugins": {"disabled": ["off"]}}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	writePlugin := func(name, entry, src string) {
@@ -990,7 +990,7 @@ func TestSetupSandbox(t *testing.T) {
 
 	// (c) Config sandbox:true enables it without the flag.
 	cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "model": "mock"}}, "sandbox": true}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err = Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5})
@@ -1002,18 +1002,18 @@ func TestSetupSandbox(t *testing.T) {
 	}
 	a.Store.Close()
 
-	// (d) Env HARNESS_SANDBOX=1 enables it too.
+	// (d) Env VELORAX_SANDBOX=1 enables it too.
 	cfg = `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "http://127.0.0.1:1", "api": "chat", "model": "mock"}}}`
-	if err := os.WriteFile(filepath.Join(root, ".harness.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HARNESS_SANDBOX", "1")
+	t.Setenv("VELORAX_SANDBOX", "1")
 	a, err = Setup(Params{WorkspaceTrust: "trust", Root: root, MaxSteps: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !a.Cfg.Exec.Sandbox {
-		t.Fatal("HARNESS_SANDBOX=1 did not enable the sandbox")
+		t.Fatal("VELORAX_SANDBOX=1 did not enable the sandbox")
 	}
 	a.Store.Close()
 }

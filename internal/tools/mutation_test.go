@@ -93,14 +93,14 @@ func TestProtectedDirectoryAliasesEndingInDots(t *testing.T) {
 }
 
 func TestUnresolvableProtectedRootsRequireApproval(t *testing.T) {
-	for _, link := range []string{".harness.json", "absolute"} {
+	for _, link := range []string{".velorax.json", "absolute"} {
 		t.Run(link, func(t *testing.T) {
 			root := t.TempDir()
 			target := link
 			if link == "absolute" {
 				target = filepath.Join(root, "actual")
 			}
-			if err := os.Symlink(target, filepath.Join(root, ".harness.json")); err != nil {
+			if err := os.Symlink(target, filepath.Join(root, ".velorax.json")); err != nil {
 				t.Skipf("symlinks unavailable: %v", err)
 			}
 			e := &Executor{Root: root}
@@ -123,11 +123,11 @@ func TestPreparedMutationIsBoundToRequestedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	_, err = e.Dispatch(WithMutation(context.Background(), m), "write", `{"path":".harness.json","content":"bad"}`)
+	_, err = e.Dispatch(WithMutation(context.Background(), m), "write", `{"path":".velorax.json","content":"bad"}`)
 	if err == nil {
 		t.Fatal("approved lease reused for another path")
 	}
-	if _, err := os.Stat(filepath.Join(e.Root, ".harness.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(e.Root, ".velorax.json")); !os.IsNotExist(err) {
 		t.Fatalf("unapproved target created: %v", err)
 	}
 }

@@ -7,8 +7,8 @@ import (
 	"os"
 	"strconv"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/workspace"
+	"velorax/internal/fileguard"
+	"velorax/internal/workspace"
 )
 
 func openSnapshotRoot(identity workspace.Identity) (*os.Root, error) {

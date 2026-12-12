@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"minimalharness/internal/fileguard"
+	"velorax/internal/fileguard"
 )
 
 // Mutation is prepared before approval and consumed by Dispatch. It binds both
@@ -33,7 +33,7 @@ func protectedTarget(root string, target *fileguard.Target) bool {
 			return true
 		}
 	}
-	return protectedSpelling(root, target.Path) || target.Touches(".harness.json", false) || target.Touches(".git", true) || target.Touches(".agents/plugins", true)
+	return protectedSpelling(root, target.Path) || target.Touches(".velorax.json", false) || target.Touches(".git", true) || target.Touches(".agents/plugins", true)
 }
 
 func (m *Mutation) Close() error { return m.target.Close() }

@@ -6,11 +6,11 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/tools"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
+	"velorax/internal/tools"
 )
 
 // The signal was sent, but the original outcome is not available yet.

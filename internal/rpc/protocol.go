@@ -12,9 +12,9 @@ import (
 	"math"
 	"strings"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/textutil"
+	"velorax/internal/agent"
+	"velorax/internal/llm"
+	"velorax/internal/textutil"
 )
 
 // Request is one line from the GUI. ID is echoed in the response when

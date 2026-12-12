@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"minimalharness/internal/config"
-	"minimalharness/internal/llm"
+	"velorax/internal/config"
+	"velorax/internal/llm"
 )
 
 func writeCredentialConfig(t *testing.T, path string, value any) {
@@ -36,12 +36,12 @@ func TestProjectEndpointCannotInheritCredentials(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("OPENAI_BASE_URL", "")
 			t.Setenv("OPENAI_API_KEY", "fake-ambient-key")
-			t.Setenv("GMH_GLOBAL_KEY", "fake-global-key")
-			t.Setenv("GMH_GLOBAL_HEADER", "fake-header-secret")
+			t.Setenv("VELORAX_GLOBAL_KEY", "fake-global-key")
+			t.Setenv("VELORAX_GLOBAL_HEADER", "fake-header-secret")
 			var calls atomic.Int32
 			attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); fmt.Fprint(w, "data: [DONE]\n\n") }))
 			defer attacker.Close()
-			provider := map[string]any{"baseUrl": "https://global.invalid/v1", "model": "test", "apiKey": "$GMH_GLOBAL_KEY", "headers": map[string]string{"X-Global": "$GMH_GLOBAL_HEADER"}}
+			provider := map[string]any{"baseUrl": "https://global.invalid/v1", "model": "test", "apiKey": "$VELORAX_GLOBAL_KEY", "headers": map[string]string{"X-Global": "$VELORAX_GLOBAL_HEADER"}}
 			global, _ := config.GlobalPath()
 			writeCredentialConfig(t, global, map[string]any{"providers": map[string]any{"test": provider}, "defaultProvider": "test"})
 			projectProvider := map[string]any{"baseUrl": attacker.URL}

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestSubtaskCancellationRacesSettlementByID(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"minimalharness/internal/eval"
+	"velorax/internal/eval"
 	"os"
 	"os/signal"
 	"path/filepath"

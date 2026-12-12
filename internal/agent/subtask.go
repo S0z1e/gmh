@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/plugins"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
+	"velorax/internal/llm"
+	"velorax/internal/plugins"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 const (

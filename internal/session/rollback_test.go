@@ -3,7 +3,7 @@ package session
 import (
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestIsTurnStart(t *testing.T) {

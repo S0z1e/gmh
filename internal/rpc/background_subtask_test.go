@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestRPCBackgroundSubtasks(t *testing.T) {

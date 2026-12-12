@@ -9,7 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"minimalharness/internal/textutil"
+	"velorax/internal/textutil"
 	"net"
 	"net/http"
 	"os"
@@ -20,13 +20,13 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/guidance"
-	"minimalharness/internal/hooks"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/skills"
-	"minimalharness/internal/toolargs"
-	"minimalharness/internal/workdir"
+	"velorax/internal/fileguard"
+	"velorax/internal/guidance"
+	"velorax/internal/hooks"
+	"velorax/internal/llm"
+	"velorax/internal/skills"
+	"velorax/internal/toolargs"
+	"velorax/internal/workdir"
 )
 
 const (
@@ -1097,7 +1097,7 @@ func protectedSpelling(root, path string) bool {
 		}
 		rel = strings.Join(parts, "/")
 	}
-	return rel == ".harness.json" ||
+	return rel == ".velorax.json" ||
 		rel == ".git" || strings.HasPrefix(rel, ".git/") ||
 		rel == ".agents/plugins" || strings.HasPrefix(rel, ".agents/plugins/")
 }

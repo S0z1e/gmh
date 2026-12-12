@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"os"
 
-	"minimalharness/internal/endpoint"
+	"velorax/internal/endpoint"
 )
 
 type credentialKind uint8

@@ -4,7 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"minimalharness/internal/release"
+	"velorax/internal/release"
 	"os"
 	"strings"
 )

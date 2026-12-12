@@ -11,8 +11,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"minimalharness/internal/checkpoint"
-	"minimalharness/internal/llm"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
 )
 
 func TestSummaryEvictsOptionalFactsToFitButKeepsUnresolvedFailures(t *testing.T) {

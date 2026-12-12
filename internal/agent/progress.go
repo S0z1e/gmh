@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/failureguard"
-	"minimalharness/internal/session"
-	"minimalharness/internal/tools"
-	"minimalharness/internal/verification"
-	"minimalharness/internal/workdir"
+	"velorax/internal/failureguard"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
+	"velorax/internal/workdir"
 )
 
 const maxProgressCaptures = 64

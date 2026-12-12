@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"minimalharness/internal/config"
-	"minimalharness/internal/endpoint"
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/tools"
+	"velorax/internal/config"
+	"velorax/internal/endpoint"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/textutil"
+	"velorax/internal/tools"
 )
 
 const (

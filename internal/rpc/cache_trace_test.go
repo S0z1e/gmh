@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func TestRequestTraceOverRPCAndAudit(t *testing.T) {

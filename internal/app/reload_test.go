@@ -2,7 +2,7 @@ package app
 
 import (
 	"context"
-	"minimalharness/internal/agent"
+	"velorax/internal/agent"
 	"os"
 	"strings"
 	"testing"

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"minimalharness/internal/failureguard"
+	"velorax/internal/failureguard"
 )
 
 func failThree(g *failureguard.Guard, key string, kind failureguard.Kind, revision string) {

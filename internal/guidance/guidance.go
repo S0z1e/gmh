@@ -16,9 +16,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"minimalharness/internal/fileguard"
-	"minimalharness/internal/textutil"
-	"minimalharness/internal/workspace"
+	"velorax/internal/fileguard"
+	"velorax/internal/textutil"
+	"velorax/internal/workspace"
 )
 
 const (

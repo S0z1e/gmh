@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"minimalharness/internal/agent"
+	"velorax/internal/agent"
 )
 
 func TestToolEventsPreserveInvocationIdentity(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/tools"
+	"velorax/internal/agent"
+	"velorax/internal/tools"
 )
 
 func TestAttachFileRejectsBinaryAndBoundsQueue(t *testing.T) {

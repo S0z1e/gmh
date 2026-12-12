@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/memory"
-	"minimalharness/internal/tools"
+	"velorax/internal/memory"
+	"velorax/internal/tools"
 )
 
 func TestMemoryStorePersistenceScopingSearchAndPromptIndex(t *testing.T) {

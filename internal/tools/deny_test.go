@@ -56,7 +56,7 @@ func TestDeniedCommandAbsoluteHomeAndExtraCreds(t *testing.T) {
 		"cp key " + home + "/.ssh/authorized_keys",
 		"echo tok > " + home + "/.npmrc",
 		"cat > ~/.gnupg/gpg.conf",
-		"cp bad.json ~/.minimal-harness/config.json",
+		"cp bad.json ~/.velorax/config.json",
 	}
 	for _, cmd := range denied {
 		if reason := DeniedCommand(cmd); reason == "" {

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"minimalharness/internal/agent"
-	"minimalharness/internal/session"
+	"velorax/internal/agent"
+	"velorax/internal/session"
 )
 
 // HoldStore keeps store open beside the current session, the same way an

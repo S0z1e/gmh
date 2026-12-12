@@ -3,7 +3,7 @@ package session
 import (
 	"encoding/json"
 	"errors"
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 	"os"
 	"path/filepath"
 	"slices"

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 func toolMsg(content string) llm.Message {

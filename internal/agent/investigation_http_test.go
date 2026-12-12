@@ -16,8 +16,8 @@ import (
 	"testing/iotest"
 	"time"
 
-	"minimalharness/internal/llm"
-	"minimalharness/internal/session"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestDelegateUsesConfiguredProviderTransport(t *testing.T) {

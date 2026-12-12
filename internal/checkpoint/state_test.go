@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"minimalharness/internal/verification"
+	"velorax/internal/verification"
 )
 
 func testEvidence(code int, note string) verification.Evidence {

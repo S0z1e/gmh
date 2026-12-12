@@ -25,7 +25,7 @@ import (
 	"sync"
 	"time"
 
-	"minimalharness/internal/endpoint"
+	"velorax/internal/endpoint"
 )
 
 type Message struct {

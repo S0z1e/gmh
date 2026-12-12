@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"testing"
 
-	"minimalharness/internal/llm"
+	"velorax/internal/llm"
 )
 
 type interruptedRecordFile struct {
