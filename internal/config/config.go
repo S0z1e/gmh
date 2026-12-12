@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"minimalharness/internal/approvalmode"
+	"minimalharness/internal/hooks"
 	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
 	"minimalharness/internal/verification"
@@ -228,6 +229,9 @@ type File struct {
 	// LSPServers configures or overrides Language Server Protocol servers
 	// used by the lsp tool.
 	LSPServers map[string]lsp.ServerConfig `json:"lspServers"`
+	// Hooks configures optional declarative shell hooks (PreToolUse,
+	// PostToolUse, Stop, SessionStart) that coexist with JS plugins.
+	Hooks hooks.Config `json:"hooks"`
 }
 
 // GlobalPath returns ~/.minimal-harness/config.json.
@@ -395,6 +399,14 @@ func Merge(dst, src *File) {
 		}
 		for name, srv := range src.LSPServers {
 			dst.LSPServers[name] = srv
+		}
+	}
+	if len(src.Hooks) > 0 {
+		if dst.Hooks == nil {
+			dst.Hooks = make(hooks.Config, len(src.Hooks))
+		}
+		for event, rules := range src.Hooks {
+			dst.Hooks[event] = append(dst.Hooks[event], rules...)
 		}
 	}
 	if src.Plugins != nil {

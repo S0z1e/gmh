@@ -20,6 +20,7 @@ import (
 	"minimalharness/internal/approvalmode"
 	"minimalharness/internal/config"
 	"minimalharness/internal/guidance"
+	"minimalharness/internal/hooks"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/lsp"
 	"minimalharness/internal/mcp"
@@ -230,6 +231,8 @@ type App struct {
 	// Kept so later commands can list plugins; the executor holds
 	// the same registry for dispatch.
 	Plugins *plugins.Registry
+	// Hooks runs optional declarative shell hooks configured in config.json.
+	Hooks *hooks.Runner
 	// MCP manages connected Model Context Protocol servers (nil = none configured).
 	MCP *mcp.Manager
 	// LSP manages lazily started language servers for this workspace.
@@ -465,7 +468,12 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	pluginReg.ModeGetter = func() string { return string(a.ToolMode()) }
 	pluginReg.SessionGetter = a.sessionID
 
-	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Memory: memStore}
+	hookRunner, err := hooks.NewRunner(absRoot, cfg.Hooks)
+	if err != nil {
+		return nil, fmt.Errorf("compile hooks: %w", err)
+	}
+	a.Hooks = hookRunner
+	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore}
 	if trusted {
 		executor.Guidance = guidance.ForWorkspace(identity)
 	}

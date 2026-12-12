@@ -22,6 +22,7 @@ import (
 
 	"minimalharness/internal/fileguard"
 	"minimalharness/internal/guidance"
+	"minimalharness/internal/hooks"
 	"minimalharness/internal/llm"
 	"minimalharness/internal/skills"
 	"minimalharness/internal/toolargs"
@@ -108,6 +109,8 @@ type Executor struct {
 	LSP LSPRunner
 	// Memory persists and recalls cross-session notes.
 	Memory MemoryRunner
+	// Hooks runs optional declarative shell hooks (PreToolUse / PostToolUse).
+	Hooks *hooks.Runner
 
 	jobsMu      sync.Mutex
 	jobs        *JobRegistry
@@ -765,6 +768,26 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 			}
 			break
 		}
+	}
+	if e.Hooks != nil {
+		if _, err := e.Hooks.Run(ctx, hooks.Payload{
+			Event:     hooks.EventPreToolUse,
+			Tool:      name,
+			Args:      json.RawMessage(argsJSON),
+			Workspace: e.Root,
+		}); err != nil {
+			return ToolResult{Status: ResultNotExecuted}, err
+		}
+		defer func() {
+			_, _ = e.Hooks.Run(ctx, hooks.Payload{
+				Event:     hooks.EventPostToolUse,
+				Tool:      name,
+				Args:      json.RawMessage(argsJSON),
+				Output:    result.Text,
+				IsError:   resultErr != nil,
+				Workspace: e.Root,
+			})
+		}()
 	}
 	switch name {
 	case GitStatusTool:
