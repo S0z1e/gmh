@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"os/signal"
 	"slices"
 	"strconv"
@@ -531,15 +530,12 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		sandbox = true
 	}
 	if sandbox {
-		bwrap, err := exec.LookPath("bwrap")
+		sandboxBin, err := tools.LocateAndProbeSandbox()
 		if err != nil {
-			return nil, fmt.Errorf("--sandbox needs bwrap installed (bubblewrap), not found on PATH: %w", err)
-		}
-		if err := tools.ProbeSandbox(bwrap); err != nil {
 			return nil, err
 		}
 		executor.Sandbox = true
-		executor.BwrapPath = bwrap
+		executor.BwrapPath = sandboxBin
 	}
 
 	deny := p.DenyInsteadOfPrompt
