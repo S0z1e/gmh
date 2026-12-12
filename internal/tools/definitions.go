@@ -2,7 +2,10 @@ package tools
 
 import "minimalharness/internal/llm"
 
-const DelegateTool = "delegate"
+const (
+	DelegateTool              = "delegate"
+	bashShellCompletionPolicy = "Output capture stops shortly after the shell exits and remaining child processes in the command's process group are stopped."
+)
 
 func Defs() []llm.ToolDef {
 	return []llm.ToolDef{

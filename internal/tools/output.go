@@ -13,8 +13,11 @@ package tools
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"fmt"
 	"minimalharness/internal/textutil"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -253,4 +256,53 @@ func (e *Executor) outputDirBase(p string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type bashOutputFile struct {
+	path      string
+	file      *os.File
+	legacy    bool
+	closeOnce sync.Once
+}
+
+func (f *bashOutputFile) publicPath() string {
+	if f.legacy {
+		return ""
+	}
+	return f.path
+}
+
+func (f *bashOutputFile) Close() {
+	f.closeOnce.Do(func() {
+		if f.file != nil {
+			_ = f.file.Close()
+		}
+		if f.legacy && f.path != "" {
+			_ = os.Remove(f.path)
+		}
+	})
+}
+
+func (e *Executor) newBashOutput(_ context.Context) (*bashOutputFile, error) {
+	if e.OutputDir == "" {
+		f, err := os.CreateTemp("", "gmh-bash-out-*")
+		if err != nil {
+			return nil, fmt.Errorf("create temp bash output file: %w", err)
+		}
+		return &bashOutputFile{path: f.Name(), file: f, legacy: true}, nil
+	}
+	dir, err := filepath.Abs(e.OutputDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("create bash output directory: %w", err)
+	}
+	name := fmt.Sprintf("bash-%s.log", rand.Text())
+	path := filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create bash output file: %w", err)
+	}
+	return &bashOutputFile{path: path, file: f}, nil
 }

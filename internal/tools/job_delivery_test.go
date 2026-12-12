@@ -5,13 +5,13 @@ import "testing"
 func TestJobRegistryPreservesFinishedResultsUntilDelivery(t *testing.T) {
 	var registry JobRegistry
 	pendingDelivery := &Job{done: make(chan struct{})}
-	registry.add(pendingDelivery)
+	registry.Add(pendingDelivery)
 	pendingDelivery.finish(JobResult{Output: "finished while another session was selected"})
 
 	var oldestDelivered *Job
 	for i := 0; i < 50; i++ {
 		job := &Job{done: make(chan struct{})}
-		registry.add(job)
+		registry.Add(job)
 		job.finish(JobResult{})
 		job.MarkDelivered()
 		if oldestDelivered == nil {
@@ -31,7 +31,7 @@ func TestJobRegistryTrimsOverflowAfterDelivery(t *testing.T) {
 	var pending []*Job
 	for i := 0; i < 53; i++ {
 		job := &Job{done: make(chan struct{})}
-		registry.add(job)
+		registry.Add(job)
 		job.finish(JobResult{})
 		pending = append(pending, job)
 	}

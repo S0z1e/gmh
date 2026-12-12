@@ -318,9 +318,6 @@ func (s *Server) run() error {
 	}
 	s.refreshState()
 	fmt.Fprintf(os.Stderr, "harness rpc ready: session %s (stdin/stdout JSONL)\n", s.app.Store.ID)
-	if s.app.OrphanedJobsNotice != "" {
-		fmt.Fprintln(os.Stderr, s.app.OrphanedJobsNotice)
-	}
 	readyMaxSteps := s.state.maxSteps
 	s.writeEvent(Event{
 		Type: "ready", Protocol: protocolVersion,
@@ -328,10 +325,8 @@ func (s *Server) run() error {
 		Mode: s.app.Cfg.ApprovalMode(), Root: s.app.Root,
 		MaxSteps: &readyMaxSteps,
 		Resumed:  s.app.ResumedMessage != "", Messages: len(s.app.History),
-		ResumedMessage: s.app.ResumedMessage, RecoveredJobs: s.app.RecoveredJobs,
-		RecoveryNotices: s.app.RecoveryNotices,
-		OrphanedJobs:    s.app.OrphanedJobs, OrphanedJobsNotice: s.app.OrphanedJobsNotice,
-		ReplayLog: s.replayHealthLocked(),
+		ResumedMessage: s.app.ResumedMessage,
+		ReplayLog:      s.replayHealthLocked(),
 	})
 	s.noticeMu.Lock()
 	s.readySent = true
@@ -796,13 +791,7 @@ func (s *Server) handleQuery(req Request) {
 		}
 		s.respond(req, data, nil)
 	case "jobs":
-		orphans, notice := s.app.RefreshOrphanedJobs()
-		resp := map[string]any{"jobs": s.jobsList()}
-		if len(orphans) > 0 {
-			resp["orphaned_jobs"] = orphans
-			resp["orphaned_jobs_notice"] = notice
-		}
-		s.respond(req, resp, nil)
+		s.respond(req, map[string]any{"jobs": s.jobsList()}, nil)
 	case "list_sessions":
 		list, err := session.List()
 		if err != nil {
@@ -2148,32 +2137,15 @@ func (s *Server) jobsList() []map[string]any {
 		if snap.OutputFile != "" {
 			item["output_file"] = snap.OutputFile
 		}
-		if snap.Identity.PID > 0 {
-			item["pid"] = snap.Identity.PID
-		}
-		if snap.Identity.PGID > 0 {
-			item["pgid"] = snap.Identity.PGID
-		}
-		if snap.Adopted {
-			item["adopted"] = true
-		}
-		if snap.RecoveryNote != "" {
-			item["recovery_note"] = snap.RecoveryNote
-		}
-		if snap.WaitError != "" {
-			item["wait_error"] = snap.WaitError
-			item["error"] = snap.WaitError
+		if snap.PID > 0 {
+			item["pid"] = snap.PID
 		}
 		if snap.Status == tools.JobDone {
-			if !snap.Result.ExitCodeUnknown {
-				code := snap.Result.ExitCode
-				item["exit_code"] = &code
-			}
+			code := snap.Result.ExitCode
+			item["exit_code"] = &code
 			if snap.Result.Err != nil {
 				item["error"] = snap.Result.Err.Error()
 			}
-		} else if snap.Status == tools.JobUnknown && snap.RecoveryNote != "" {
-			item["error"] = snap.RecoveryNote
 		}
 		list = append(list, item)
 	}
@@ -2541,15 +2513,7 @@ func (s *Server) onEvent(ev agent.Event) {
 	}
 }
 
-func (s *Server) emitPendingAppNotices() {
-	for _, n := range s.app.DrainPendingNotices() {
-		e := Event{Type: "notice", Session: n.SessionID, Text: n.Message, Job: n.JobID}
-		if n.Err != nil {
-			e.Error = n.Err.Error()
-		}
-		s.writeEvent(e)
-	}
-}
+func (s *Server) emitPendingAppNotices() {}
 
 // agentLoop runs one work item at a time until shutdown.
 func (s *Server) agentLoop() {
@@ -2881,8 +2845,7 @@ func (s *Server) doControl(req Request) {
 		}
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n,
-			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
-			"recovery_notices": s.app.RecoveryNotices,
+			"resumed_message": s.app.ResumedMessage,
 		}, nil)
 		s.emitPendingAppNotices()
 	case "steal_session":
@@ -2904,8 +2867,7 @@ func (s *Server) doControl(req Request) {
 		}
 		s.respond(req, map[string]any{
 			"session": req.Session, "messages": n, "stolen": true,
-			"resumed_message": s.app.ResumedMessage, "recovered_jobs": s.app.RecoveredJobs,
-			"recovery_notices": s.app.RecoveryNotices,
+			"resumed_message": s.app.ResumedMessage,
 		}, nil)
 		s.emitPendingAppNotices()
 	case "delete_session":
