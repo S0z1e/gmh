@@ -42,6 +42,38 @@ func BenchmarkMergeUnboundedFold500(b *testing.B) {
 	}
 }
 
+func BenchmarkMergeUnboundedBatch500(b *testing.B) {
+	deltas := make([]Delta, 500)
+	for i := range deltas {
+		ex, err := Observe(fmt.Sprintf("error output line %d: %s", i, strings.Repeat("x", 120)), 256)
+		if err != nil {
+			b.Fatal(err)
+		}
+		deltas[i] = Delta{
+			Decisions: []Text{{Source: fmt.Sprintf("dec:%04d", i), Content: fmt.Sprintf("decision %d content", i)}},
+			Artifacts: []Artifact{{Kind: "workspace_path", Path: fmt.Sprintf("pkg/file_%04d.go", i), Source: fmt.Sprintf("art:%04d", i)}},
+			Failures: []Failure{{
+				Fingerprint: fmt.Sprintf("fp:%04d", i%50),
+				Source:      fmt.Sprintf("fail:%04d", i),
+				Tool:        "bash",
+				Command:     fmt.Sprintf("go test ./pkg/%d", i%10),
+				Output:      ex,
+			}},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		st, err := MergeUnboundedBatch(State{}, deltas)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(st.Artifacts) != 500 {
+			b.Fatalf("artifacts = %d", len(st.Artifacts))
+		}
+	}
+}
+
 func BenchmarkEncodeWithEviction500(b *testing.B) {
 	var base State
 	base.Version = Version

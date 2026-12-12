@@ -272,6 +272,27 @@ func MergeUnbounded(previous State, d Delta) (State, error) {
 	return mergeValidatedWithStats(previous, d, false, true, nil)
 }
 
+// MergeUnboundedBatch applies a slice of deltas onto previous in a single clone,
+// avoiding O(N^2) intermediate slice copies when folding many deltas.
+func MergeUnboundedBatch(previous State, deltas []Delta) (State, error) {
+	if previous.Version == 0 {
+		if previous.ActiveTask != nil || len(previous.Constraints)+len(previous.Decisions)+len(previous.Verification)+len(previous.Failures)+len(previous.Pending)+len(previous.Jobs)+len(previous.Artifacts) != 0 {
+			return State{}, fmt.Errorf("unversioned checkpoint contains state")
+		}
+		previous.Version = Version
+	}
+	out := Clone(previous)
+	for _, d := range deltas {
+		if err := d.validate(false); err != nil {
+			return State{}, err
+		}
+		if err := applyDeltaInPlace(&out, d); err != nil {
+			return State{}, err
+		}
+	}
+	return out, nil
+}
+
 // FinalizeWithEvictionStats bounds constraints and evicts/compacts historical
 // records as needed so s fits within MaxEntries and MaxBytes.
 func FinalizeWithEvictionStats(s State) (State, EvictionStats, error) {
@@ -349,84 +370,13 @@ func mergeValidatedWithStats(previous State, d Delta, allowEviction bool, skipBo
 		}
 		out = Clone(previous)
 	}
-	var err error
-	nextActive := out.ActiveTask
-	if d.ActiveTask != nil {
-		cp := *d.ActiveTask
-		nextActive = &cp
-	}
-	constraints := d.Constraints
-	if d.ActiveTask != nil {
-		constraints = make([]Text, len(d.Constraints)+1)
-		copy(constraints, d.Constraints)
-		constraints[len(d.Constraints)] = *d.ActiveTask
-	}
-	if out.Constraints, err = mergeConstraints(out.Constraints, constraints, nextActive); err != nil {
+	if err := applyDeltaInPlace(&out, d); err != nil {
 		return State{}, err
-	}
-	if out.Decisions, err = mergeText(out.Decisions, d.Decisions); err != nil {
-		return State{}, err
-	}
-	if d.ActiveTask != nil {
-		out.ActiveTask = nextActive
-	}
-	if len(d.Verification) > 0 {
-		addedVer := make([]verification.Evidence, len(d.Verification))
-		for i, v := range d.Verification {
-			if v.ExitCode != nil {
-				code := *v.ExitCode
-				v.ExitCode = &code
-			}
-			addedVer[i] = v
-		}
-		out.Verification = upsertKey(out.Verification, addedVer, func(e verification.Evidence) string { return e.Check })
-	}
-	out.Failures = removeFailures(out.Failures, d.ResolvedFailures)
-	out.Failures = upsertFailures(out.Failures, d.Failures)
-	if len(d.ResolvedCalls) > 0 {
-		out.Pending = remove(out.Pending, d.ResolvedCalls, func(p PendingCall) string { return p.ID })
-	}
-	if len(d.Pending) > 0 {
-		knownCalls := make(map[string]PendingCall, len(out.Pending)+len(d.Pending))
-		for _, old := range out.Pending {
-			knownCalls[old.ID] = old
-		}
-		for _, added := range d.Pending {
-			if old, ok := knownCalls[added.ID]; ok && old != added {
-				return State{}, fmt.Errorf("pending checkpoint call identity changed")
-			}
-			knownCalls[added.ID] = added
-		}
-		out.Pending = upsertKey(out.Pending, d.Pending, func(p PendingCall) string { return p.ID })
-	}
-	if d.RefreshJobs {
-		seen := make(map[string]bool, len(d.Jobs))
-		for _, job := range d.Jobs {
-			seen[jobKey(job)] = true
-		}
-		for i := range out.Jobs {
-			if out.Jobs[i].Status == Running && !seen[jobKey(out.Jobs[i])] {
-				out.Jobs[i].Status = Unknown
-			}
-		}
-	}
-	if len(d.Jobs) > 0 {
-		addedJobs := make([]Job, len(d.Jobs))
-		for i, j := range d.Jobs {
-			if j.ExitCode != nil {
-				code := *j.ExitCode
-				j.ExitCode = &code
-			}
-			addedJobs[i] = j
-		}
-		out.Jobs = upsertKey(out.Jobs, addedJobs, jobKey)
-	}
-	if len(d.Artifacts) > 0 {
-		out.Artifacts = upsertKey(out.Artifacts, d.Artifacts, func(a Artifact) Artifact { return a })
 	}
 	if skipBounds {
 		return out, nil
 	}
+	var err error
 	var encoded []byte
 	if allowEviction {
 		boundConstraints(&out, stats)
@@ -995,16 +945,108 @@ func ensureFailureSeqs(failures []Failure) int64 {
 	return nextSeq
 }
 
+// applyDeltaInPlace mutates an already-cloned State with a validated Delta.
+func applyDeltaInPlace(out *State, d Delta) error {
+	var err error
+	nextActive := out.ActiveTask
+	if d.ActiveTask != nil {
+		cp := *d.ActiveTask
+		nextActive = &cp
+	}
+	constraints := d.Constraints
+	if d.ActiveTask != nil {
+		constraints = make([]Text, len(d.Constraints)+1)
+		copy(constraints, d.Constraints)
+		constraints[len(d.Constraints)] = *d.ActiveTask
+	}
+	if len(constraints) > 0 {
+		if out.Constraints, err = mergeConstraints(out.Constraints, constraints, nextActive); err != nil {
+			return err
+		}
+	}
+	if len(d.Decisions) > 0 {
+		if out.Decisions, err = mergeText(out.Decisions, d.Decisions); err != nil {
+			return err
+		}
+	}
+	if d.ActiveTask != nil {
+		out.ActiveTask = nextActive
+	}
+	if len(d.Verification) > 0 {
+		addedVer := make([]verification.Evidence, len(d.Verification))
+		for i, v := range d.Verification {
+			if v.ExitCode != nil {
+				code := *v.ExitCode
+				v.ExitCode = &code
+			}
+			addedVer[i] = v
+		}
+		out.Verification = upsertKey(out.Verification, addedVer, func(e verification.Evidence) string { return e.Check })
+	}
+	if len(d.ResolvedFailures) > 0 {
+		out.Failures = removeFailures(out.Failures, d.ResolvedFailures)
+	}
+	if len(d.Failures) > 0 {
+		out.Failures = upsertFailuresInPlace(out.Failures, d.Failures)
+	}
+	if len(d.ResolvedCalls) > 0 {
+		out.Pending = remove(out.Pending, d.ResolvedCalls, func(p PendingCall) string { return p.ID })
+	}
+	if len(d.Pending) > 0 {
+		knownCalls := make(map[string]PendingCall, len(out.Pending)+len(d.Pending))
+		for _, old := range out.Pending {
+			knownCalls[old.ID] = old
+		}
+		for _, added := range d.Pending {
+			if old, ok := knownCalls[added.ID]; ok && old != added {
+				return fmt.Errorf("pending checkpoint call identity changed")
+			}
+			knownCalls[added.ID] = added
+		}
+		out.Pending = upsertKey(out.Pending, d.Pending, func(p PendingCall) string { return p.ID })
+	}
+	if d.RefreshJobs {
+		seen := make(map[string]bool, len(d.Jobs))
+		for _, job := range d.Jobs {
+			seen[jobKey(job)] = true
+		}
+		for i := range out.Jobs {
+			if out.Jobs[i].Status == Running && !seen[jobKey(out.Jobs[i])] {
+				out.Jobs[i].Status = Unknown
+			}
+		}
+	}
+	if len(d.Jobs) > 0 {
+		addedJobs := make([]Job, len(d.Jobs))
+		for i, j := range d.Jobs {
+			if j.ExitCode != nil {
+				code := *j.ExitCode
+				j.ExitCode = &code
+			}
+			addedJobs[i] = j
+		}
+		out.Jobs = upsertKey(out.Jobs, addedJobs, jobKey)
+	}
+	if len(d.Artifacts) > 0 {
+		out.Artifacts = upsertKey(out.Artifacts, d.Artifacts, func(a Artifact) Artifact { return a })
+	}
+	return nil
+}
+
 func upsertFailures(old, added []Failure) []Failure {
 	out := slices.Clone(old)
-	nextSeq := ensureFailureSeqs(out)
-	if len(added) == 0 {
-		return out
-	}
 	for i := range out {
 		if len(out[i].Members) > 0 {
 			out[i].Members = slices.Clone(out[i].Members)
 		}
+	}
+	return upsertFailuresInPlace(out, added)
+}
+
+func upsertFailuresInPlace(out, added []Failure) []Failure {
+	nextSeq := ensureFailureSeqs(out)
+	if len(added) == 0 {
+		return out
 	}
 	for _, item := range added {
 		if len(item.Members) > 0 {
