@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"velorax/internal/privatefile"
@@ -276,9 +277,17 @@ func decodeHeader(line []byte) (*Header, error) {
 // Read only the first nonblank record, bounded by the transcript record limit.
 // Legacy corruption is left for recoverTail after explicit adoption; default
 // opens never repair or otherwise modify a differently bound/legacy transcript.
+var headerReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 4096) },
+}
+
 func readHeader(f *os.File) (*Header, int64, error) {
-	const initialHeaderBuf = 4096
-	reader := bufio.NewReaderSize(f, initialHeaderBuf)
+	reader := headerReaderPool.Get().(*bufio.Reader)
+	reader.Reset(f)
+	defer func() {
+		reader.Reset(nil)
+		headerReaderPool.Put(reader)
+	}()
 	var offset int64
 	var lineBuf []byte
 	for {
@@ -311,6 +320,9 @@ func readHeader(f *os.File) (*Header, int64, error) {
 				return nil, 0, nil
 			}
 			continue
+		}
+		if !bytes.Contains(line, []byte(headerRole)) {
+			return nil, 0, nil
 		}
 		var marker struct {
 			Role string `json:"role"`
