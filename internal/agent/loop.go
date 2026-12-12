@@ -347,7 +347,7 @@ func (c *Config) ApprovalRequired(mode string, req ApprovalRequest) bool {
 	}
 	// Network and plugin tools can send data or cause side effects.
 	switch name {
-	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool, tools.LSPTool:
+	case "read", "grep", "glob", "load_skill", "ask_user", tools.GuidanceTool, tools.LSPTool, tools.MemoryTool:
 		return false
 	case tools.DelegateTool:
 		var args struct {
