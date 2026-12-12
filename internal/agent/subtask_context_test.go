@@ -17,7 +17,7 @@ func TestSubtaskReceiptsAcrossCompaction(t *testing.T) {
 	marker := func(i int) string { return fmt.Sprintf("child%03d", i) }
 	for _, mode := range []string{"prune", "summary"} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := subtaskConfig(t, nil)
+			cfg := subtaskConfig(t)
 			cfg.ContextLimit = 50000
 			legacy := session.SubtaskResult{Status: "completed", Transcript: "legacy.jsonl", Result: strings.Repeat("old-text", 512)}
 			snapshot, err := checkpointMessage(checkpoint.State{Version: checkpoint.Version, Decisions: []checkpoint.Text{

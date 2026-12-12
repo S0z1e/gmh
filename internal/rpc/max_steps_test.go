@@ -143,20 +143,4 @@ func TestRPCPositiveOverrideAndConfiguredUnlimited(t *testing.T) {
 		}
 		d.quit(t)
 	})
-
-	t.Run("turn_budget_preempts_step_limit", func(t *testing.T) {
-		a, runner, calls := setupFreshStepRPCApp(t, `"turnBudget":{"maxToolCalls":2},`, 5, 10)
-		d := startDriver(t, a, runner)
-		d.waitFor("ready", 5*time.Second)
-		d.send(map[string]any{"id": "p1", "type": "prompt", "message": "run"})
-		d.waitFor("response", 5*time.Second)
-		settled := d.waitFor("agent_settled", 10*time.Second)
-		if settled["reason"] != "budget_exceeded" || settled["outcome"] != "incomplete" {
-			t.Fatalf("settled = %v, want budget_exceeded/incomplete", settled)
-		}
-		if got := calls.Load(); got != 3 {
-			t.Fatalf("calls = %d, want 3", got)
-		}
-		d.quit(t)
-	})
 }

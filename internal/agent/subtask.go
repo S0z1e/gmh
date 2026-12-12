@@ -14,7 +14,10 @@ import (
 	"minimalharness/internal/tools"
 )
 
-const maxSubtaskSteps = 8
+const (
+	maxSubtaskSteps = 8
+	subtaskTimeout  = 5 * time.Minute
+)
 
 var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
 
@@ -51,7 +54,7 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
 		Client: c.Client, Tools: investigationTools(c.Tools), History: history, Invocation: inv, Intent: intent,
 		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
-		Trace: c.TraceRequests, Strict: c.invalidUsageStopsTurn(),
+		Trace: c.TraceRequests,
 		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
 		HasContinuation: c.ConfirmContinuation != nil,
 	}
@@ -89,7 +92,6 @@ type delegation struct {
 	spec    *investigationSpec
 	specErr error
 	model   *Config
-	budget  *turnResources
 	posts   chan struct{}
 	inv     llm.ToolInvocation
 	ctx     context.Context
@@ -164,31 +166,23 @@ func (d *delegation) start(background bool) {
 	if d.spec != nil && d.spec.HTTPTimeout != nil {
 		d.posts = d.parent.providerRelays.slots(background)
 	}
-	meter := d.parent.resources.turnMeter
-	deadline, _ := d.ctx.Deadline()
-	meter.mu.Lock()
-	claim := meter.tracker.ChildAllowance(time.Now(), deadline, background)
-	meter.mu.Unlock()
+	deadline := time.Now().Add(subtaskTimeout)
+	if parentDeadline, ok := d.ctx.Deadline(); ok && parentDeadline.Before(deadline) {
+		deadline = parentDeadline
+	}
 	d.ctx = d.parent.activeSubtasks.start(d.ctx, SubtaskStatus{InvocationID: inv.ID, ToolCallID: inv.ToolCallID,
-		Transcript: d.store.Path, Background: background}, claim.Deadline())
-	d.budget = &turnResources{turnMeter: meter, child: claim, childCtx: d.ctx}
+		Transcript: d.store.Path, Background: background}, deadline)
 	d.parent.emit(Event{Kind: EventSubtaskStarted, ToolName: inv.ToolName, ToolCallID: inv.ToolCallID,
 		InvocationID: inv.ID, ToolOutputFile: d.store.Path, Background: background})
 }
 
 func (d *delegation) run() subtaskCompletion {
-	inv, budget := d.inv, d.budget
-	defer func() {
-		budget.mu.Lock()
-		budget.child.Release()
-		budget.wakeLocked()
-		budget.mu.Unlock()
-	}()
+	inv := d.inv
 	model := d.model
 	if model == nil {
 		model = d.parent
 	}
-	host := investigationHost{parent: d.parent, model: model, posts: d.posts, accounting: Config{Session: d.parent.Session, resources: budget}}
+	host := investigationHost{parent: d.parent, model: model, posts: d.posts}
 	var result investigationResult
 	if d.specErr != nil {
 		result = failedInvestigation("error", d.specErr)
@@ -205,9 +199,9 @@ func (d *delegation) run() subtaskCompletion {
 	case errors.Is(cancelErr, context.DeadlineExceeded):
 		report.Status, report.Reason = "failed", "child_deadline"
 	}
-	stopParent := host.accounting.persistErr
+	var stopParent error
 	if result.StorageError != "" {
-		stopParent = errors.Join(stopParent, errors.New(result.StorageError))
+		stopParent = errors.New(result.StorageError)
 	}
 	finalErr := d.store.FinalizeSubtask(report)
 	if finalErr != nil {

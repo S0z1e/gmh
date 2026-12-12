@@ -16,12 +16,10 @@ import (
 	"minimalharness/internal/session"
 	"minimalharness/internal/textutil"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 )
 
 const (
-	reasonModelUnavailable   = "model_unavailable"
-	reasonPricingUnavailable = "pricing_unavailable"
+	reasonModelUnavailable = "model_unavailable"
 )
 
 // investigationChoice is the model selected for one investigation.
@@ -29,7 +27,6 @@ const (
 type investigationChoice struct {
 	inherit                         bool
 	client                          *llm.Client
-	rates                           llm.Rates
 	contextLimit                    int
 	imageInput                      bool
 	provider, model, reason, detail string
@@ -104,17 +101,6 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 			detail: fmt.Sprintf("model %q on provider %q: %s", mdl.ID, provName, err.Error()),
 		}, nil
 	}
-	envRates, err := llm.RatesFromEnv()
-	if err != nil {
-		return investigationChoice{}, err
-	}
-	rates := config.ModelRates(envRates, provName, mdl)
-	if positiveDollarCap(c.TurnBudget) && !investigationRatesReady(rates, api) {
-		return investigationChoice{
-			provider: provName, model: mdl.ID, reason: reasonPricingUnavailable,
-			detail: fmt.Sprintf("model %q on provider %q has no usable rates for the active dollar cap", mdl.ID, provName),
-		}, nil
-	}
 	maxTokens := outputLimit(mdl, cfg)
 	contextLimit := contextLimit(mdl, cfg)
 	timeout, idle := modelTimeouts(mdl)
@@ -129,24 +115,9 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 		client.HTTP = &copied
 	}
 	return investigationChoice{
-		client: client, rates: rates, contextLimit: contextLimit,
+		client: client, contextLimit: contextLimit,
 		imageInput: slices.Contains(mdl.Input, "image"), provider: provName, model: mdl.ID,
 	}, nil
-}
-
-func positiveDollarCap(p *turnbudget.Policy) bool {
-	if p == nil {
-		return false
-	}
-	return positiveUSD(p.MaxCostUSD) || positiveUSD(p.MaxSessionCostUSD)
-}
-
-func positiveUSD(v *float64) bool {
-	return v != nil && *v > 0
-}
-
-func investigationRatesReady(rates llm.Rates, api string) bool {
-	return rates.BudgetReady() && (api != "anthropic" || rates.CacheWriteConfigured)
 }
 
 func outputLimit(mdl config.Model, cfg *config.File) int {
@@ -236,7 +207,7 @@ func applyInvestigation(s *investigationSpec, parent *Config, choice investigati
 		timeout := parent.Client.HTTP.Timeout
 		s.ReviewTimeout = &timeout
 	}
-	return &Config{Client: choice.client, UsageRates: choice.rates}
+	return &Config{Client: choice.client}
 }
 
 func (c *Config) finishUnavailable(ctx context.Context, store *session.Store, inv llm.ToolInvocation, choice investigationChoice, resolveErr error) (tools.ToolResult, error, error) {

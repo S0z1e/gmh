@@ -32,14 +32,6 @@ func main() {
 		if *printMode != "" {
 			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: harness -root /path/to/project -p \"your task\"", flag.Arg(0)))
 		}
-		switch flag.Arg(0) {
-		case "usage-repair":
-			runUsageRepair(flag.Args()[1:])
-			return
-		case "usage-status":
-			runUsageStatus(flag.Args()[1:])
-			return
-		}
 	}
 	if *viewSessionID != "" {
 		if *rpcMode || *printMode != "" || *cf.Resume != "" || *cf.Steal || *cf.SessionID != "" || *cf.RebindSession || len(cf.Files) > 0 {
@@ -95,9 +87,6 @@ func main() {
 	runner := &app.Runner{App: a, Print: func(format string, args ...any) {
 		fmt.Printf(format+"\n", args...)
 	}}
-	if err := runner.RefreshUsage(); err != nil {
-		fatal(err)
-	}
 
 	// RPC mode: the server owns the event stream and the approval
 	// bridge; usage lines and diagnostics go to stderr so stdout
@@ -125,9 +114,6 @@ func main() {
 		} else {
 			fmt.Println(notice)
 		}
-	}
-	if a.CostCapNotice != "" {
-		fmt.Fprintln(os.Stderr, "notice: "+a.CostCapNotice)
 	}
 
 	// Plain renderer: the CLI is one consumer of the loop's event stream.

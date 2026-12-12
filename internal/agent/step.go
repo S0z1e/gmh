@@ -41,7 +41,7 @@ func (c *Config) streamTurnStep(ctx context.Context, history []llm.Message, guid
 		result, err := c.streamVisibleStep(ctx, request, c.Tools)
 		c.addObservedUsage(total, result.spent)
 		c.emit(Event{Kind: EventStepUsage, Usage: result.spent})
-		if !llm.IsContextLengthExceeded(err) || ctx.Err() != nil || c.budgetError() != nil || c.persistErr != nil || compactions >= maxOverflowCompactions {
+		if !llm.IsContextLengthExceeded(err) || ctx.Err() != nil || c.persistErr != nil || compactions >= maxOverflowCompactions {
 			return result, request, history, err
 		}
 		var prepare *checkpointPreparation

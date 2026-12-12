@@ -10,8 +10,9 @@ import (
 	"time"
 
 	"minimalharness/internal/llm"
-	"minimalharness/internal/turnbudget"
 )
+
+var errChildTransportLimit = errors.New("configured provider transport calls are still running")
 
 // The parent loop owns these channels across turns and session switches.
 // Calls that outlive a cancelled worker retain their slot until they return.
@@ -43,7 +44,7 @@ func (h *investigationHost) reservePost(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return &turnbudget.ChildStop{Reason: "child_transport_limit", Detail: "configured provider transport calls are still running"}
+		return errChildTransportLimit
 	}
 }
 

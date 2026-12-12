@@ -35,7 +35,7 @@ func (s *Store) NewSubtask() (*Store, error) {
 		return nil, err
 	}
 	defer unlock()
-	family, path, err := s.openUsageFamilyRootLocked(true)
+	family, path, err := s.openFamilyRootLocked(true)
 	if err != nil {
 		return nil, err
 	}
@@ -134,15 +134,85 @@ func (s *Store) FinalizeSubtask(report SubtaskResult) error {
 	return s.Append(llm.Message{Role: subtaskFinalRole, InvocationID: report.InvocationID, Content: report.Text()})
 }
 
+func (s *Store) familyDirLocked() string {
+	id := s.ID
+	if s.header != nil && s.header.OutputID != "" {
+		id = s.header.OutputID
+	}
+	return filepath.Join(Dir(), id)
+}
+
+func openSessionChildDirRoot(parent *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := parent.Mkdir(name, 0700); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+	}
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s must be a directory without symlinks", name)
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := child.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		child.Close()
+		return nil, fmt.Errorf("%s directory changed while opening", name)
+	}
+	return child, nil
+}
+
+func (s *Store) openFamilyRootLocked(create bool) (*os.Root, string, error) {
+	sessionsRoot, err := os.OpenRoot(Dir())
+	if err != nil {
+		return nil, "", err
+	}
+	defer sessionsRoot.Close()
+	familyPath := s.familyDirLocked()
+	familyName := filepath.Base(familyPath)
+	if create {
+		if err := sessionsRoot.Mkdir(familyName, 0700); err != nil && !os.IsExist(err) {
+			return nil, "", err
+		}
+		if err := syncRecoveryDirectory(Dir()); err != nil {
+			return nil, "", err
+		}
+	}
+	familyRoot, err := openSessionChildDirRoot(sessionsRoot, familyName, false)
+	if err != nil {
+		return nil, "", err
+	}
+	return familyRoot, familyPath, nil
+}
+
+func checkRootRegularOrMissing(root *os.Root, name, label string) (os.FileInfo, error) {
+	info, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %s is not a regular file", label, name)
+	}
+	return info, nil
+}
+
 // finalizedSubtask runs under the parent's output-family lease and management
 // lock. Open only a direct child of the stable family, including after rename.
 func (s *Store) finalizedSubtask(invocationID, transcript string) (*SubtaskResult, error) {
 	name := filepath.Base(transcript)
-	dirPath := filepath.Join(filepath.Dir(s.usagePathLocked()), subtaskDir)
+	dirPath := filepath.Join(s.familyDirLocked(), subtaskDir)
 	if invocationID == "" || transcript != filepath.Join(dirPath, name) || filepath.Ext(name) != ".jsonl" {
 		return nil, nil
 	}
-	family, _, err := s.openUsageFamilyRootLocked(false)
+	family, _, err := s.openFamilyRootLocked(false)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}

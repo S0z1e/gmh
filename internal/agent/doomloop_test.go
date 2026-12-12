@@ -17,7 +17,6 @@ import (
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 )
 
 func TestCanonicalToolKeyIgnoresArgOrder(t *testing.T) {
@@ -494,7 +493,6 @@ func TestRunDoomLoopContinuationTimeoutPreservesTimeoutDuringPendingJobDrain(t *
 	exec := &tools.Executor{Root: root, BackgroundThreshold: tools.DefaultBackgroundThreshold}
 	defer func() { _ = exec.CloseJobs(context.Background()) }()
 
-	maxDur := int64(1)
 	cfg := &Config{
 		Client:            &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
 		Exec:              exec,
@@ -504,60 +502,12 @@ func TestRunDoomLoopContinuationTimeoutPreservesTimeoutDuringPendingJobDrain(t *
 		MaxSteps:          10,
 		DoomLoopThreshold: 2,
 		DrainTimeout:      5 * time.Second,
-		TurnBudget:        &turnbudget.Policy{MaxDurationSeconds: &maxDur},
 		ConfirmContinuation: func(ContinuationRequest) (ContinuationDecision, error) {
 			time.Sleep(20 * time.Millisecond)
 			return ContinuationDecision{Outcome: ContinuationDeny}, fmt.Errorf("%w: continuation request cont-1 after 20ms", ErrApprovalTimedOut)
 		},
 	}
 	_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "start job then read"}})
-	if !errors.Is(err, ErrApprovalTimedOut) {
-		t.Fatalf("Run error = %v, want ErrApprovalTimedOut", err)
-	}
-	if cfg.LastTerminalReason != TerminalContinuationTimedOut {
-		t.Fatalf("terminal reason = %q, want %q", cfg.LastTerminalReason, TerminalContinuationTimedOut)
-	}
-	if cfg.LastTaskOutcome != OutcomeIncomplete {
-		t.Fatalf("task outcome = %q, want %q", cfg.LastTaskOutcome, OutcomeIncomplete)
-	}
-}
-
-func TestRunDoomLoopContinuationTimeoutPreservesTimeoutDuringToolEndCallback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n")
-		fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer srv.Close()
-
-	maxDur := int64(1)
-	cfg := &Config{
-		Client:            &llm.Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", API: "chat"},
-		Exec:              &tools.Executor{Root: root},
-		Tools:             ToolDefs(),
-		System:            "test system",
-		Mode:              "auto",
-		MaxSteps:          10,
-		DoomLoopThreshold: 2,
-		TurnBudget:        &turnbudget.Policy{MaxDurationSeconds: &maxDur},
-		ConfirmContinuation: func(ContinuationRequest) (ContinuationDecision, error) {
-			return ContinuationDecision{Outcome: ContinuationDeny}, fmt.Errorf("%w: continuation request cont-1 after 20ms", ErrApprovalTimedOut)
-		},
-	}
-	cfg.OnEvent = func(ev Event) {
-		if ev.Kind == EventToolEnd && errors.Is(ev.ToolErr, ErrApprovalTimedOut) {
-			if deadline, ok := cfg.resources.tracker.Deadline(); ok {
-				time.Sleep(time.Until(deadline) + 20*time.Millisecond)
-			}
-		}
-	}
-	_, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "read a.txt"}})
 	if !errors.Is(err, ErrApprovalTimedOut) {
 		t.Fatalf("Run error = %v, want ErrApprovalTimedOut", err)
 	}

@@ -367,18 +367,13 @@ func TestRunnerLoadsSkillOnExplicitRequest(t *testing.T) {
 	}
 }
 
-// Cost estimates appear only when rates are configured, labelled with
-// the rate source, and the session cost accumulates across turns.
-func TestRunnerCostEstimate(t *testing.T) {
+// Session token usage accumulates across turns.
+func TestRunnerSessionUsageAccumulates(t *testing.T) {
 	srv := mockServer(t)
 	defer srv.Close()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OPENAI_API_KEY", "test-key")
 	t.Setenv("OPENAI_BASE_URL", srv.URL)
-	t.Setenv("OPENAI_PRICE_INPUT_PER_MTOK", "1000")
-	t.Setenv("OPENAI_PRICE_OUTPUT_PER_MTOK", "2000")
-	t.Setenv("OPENAI_PRICE_CACHED_PER_MTOK", "1000")
-	t.Setenv("OPENAI_PRICE_SOURCE", "test rates")
 	root := t.TempDir()
 	writeMockProvider(t, root)
 	a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", MaxSteps: 5})
@@ -386,62 +381,17 @@ func TestRunnerCostEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer a.Store.Close()
-	if !a.Rates.Configured {
-		t.Fatal("rates should be configured from env")
-	}
 	var printed []string
 	r := &Runner{App: a, Print: func(format string, args ...any) {
 		printed = append(printed, fmt.Sprintf(format, args...))
 	}}
 	r.Handle(context.Background(), "say hi")
-	// Mock usage is prompt 10 / completion 5: (10*1000 + 5*2000)/1e6 = $0.02.
-	joined := strings.Join(printed, "\n")
-	if !strings.Contains(joined, "est. cost: ~$0.0200") {
-		t.Fatalf("turn cost not printed: %v", printed)
-	}
-	if !strings.Contains(joined, "rates: test rates") {
-		t.Fatalf("rate source not labelled: %v", printed)
-	}
-	if !strings.Contains(joined, "price unverified") {
-		t.Fatalf("unverified label missing: %v", printed)
-	}
-	if r.SessionCost != 0.02 {
-		t.Fatalf("session cost = %v, want 0.02", r.SessionCost)
+	if r.SessionUsage.TotalTokens != 15 {
+		t.Fatalf("session tokens = %d, want 15", r.SessionUsage.TotalTokens)
 	}
 	r.Handle(context.Background(), "say hi again")
-	if r.SessionCost != 0.04 {
-		t.Fatalf("session cost after 2 turns = %v, want 0.04", r.SessionCost)
-	}
-}
-
-// Without rates, no estimate appears — only the unverified label.
-func TestRunnerNoCostWithoutRates(t *testing.T) {
-	srv := mockServer(t)
-	defer srv.Close()
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("OPENAI_API_KEY", "test-key")
-	t.Setenv("OPENAI_BASE_URL", srv.URL)
-	root := t.TempDir()
-	writeMockProvider(t, root)
-	a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", MaxSteps: 5})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer a.Store.Close()
-	var printed []string
-	r := &Runner{App: a, Print: func(format string, args ...any) {
-		printed = append(printed, fmt.Sprintf(format, args...))
-	}}
-	r.Handle(context.Background(), "say hi")
-	joined := strings.Join(printed, "\n")
-	if strings.Contains(joined, "est. cost") {
-		t.Fatalf("no estimate should appear without rates: %v", printed)
-	}
-	// The label names the provider from the base URL: the mock server
-	// is not OpenConsole, so it shows its own host. The mapping
-	// itself is covered by TestAnthropicEndpointNormalisation.
-	if !strings.Contains(joined, "fee: 127.0.0.1") || !strings.Contains(joined, "price unverified") {
-		t.Fatalf("unverified label missing: %v", printed)
+	if r.SessionUsage.TotalTokens != 30 {
+		t.Fatalf("session tokens after 2 turns = %d, want 30", r.SessionUsage.TotalTokens)
 	}
 }
 
@@ -717,13 +667,6 @@ func TestSwitchModel(t *testing.T) {
 	if _, _, _, err := a.SwitchModel("prov-nokey", "n1"); err == nil || !strings.Contains(err.Error(), "KEY_MISSING") {
 		t.Fatalf("missing key err = %v", err)
 	}
-	t.Run("invalid rate override", func(t *testing.T) {
-		t.Setenv("OPENAI_PRICE_OUTPUT_PER_MTOK", "invalid")
-		client := a.Cfg.Client
-		if _, _, _, err := a.SwitchModel("prov-b", "b1"); err == nil || a.Cfg.Client != client {
-			t.Fatalf("switched client with invalid rates: %v", err)
-		}
-	})
 	if a.Model.ID != "a1" || a.Provider != "prov-a" {
 		t.Fatalf("failed switches moved the model to %s/%s", a.Provider, a.Model.ID)
 	}

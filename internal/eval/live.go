@@ -16,7 +16,6 @@ import (
 	"minimalharness/internal/fileguard"
 	"minimalharness/internal/session"
 	"minimalharness/internal/tools"
-	"minimalharness/internal/turnbudget"
 	"minimalharness/internal/verification"
 	"net/http"
 	"os"
@@ -68,23 +67,15 @@ func liveTasks() []liveTask {
 
 type budgetTransport struct {
 	base        http.RoundTripper
-	store       *session.Store
+	usedTokens  *atomic.Int64
 	options     LiveOptions
 	priorTokens int64
-	priorCost   float64
 	observe     func(*http.Request, *http.Response)
 }
 
 func (b budgetTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	totals, err := b.store.UsageTotals()
-	if err != nil {
-		return nil, err
-	}
-	if !totals.TokenCountsComplete() || totals.Attempts != totals.PricedAttempts {
-		return nil, fmt.Errorf("live budget unavailable: previous attempt lacks complete usage or price evidence")
-	}
-	if int64(totals.Usage.TotalTokens) >= b.options.MaxTokens-b.priorTokens || totals.EstimateUSD >= b.options.MaxCostUSD-b.priorCost {
-		return nil, fmt.Errorf("live evaluation suite budget exhausted")
+	if b.usedTokens != nil && b.usedTokens.Load() >= b.options.MaxTokens-b.priorTokens {
+		return nil, fmt.Errorf("live evaluation suite token limit exhausted")
 	}
 	resp, err := b.base.RoundTrip(r)
 	if err == nil && b.observe != nil {
@@ -262,31 +253,22 @@ func RunLive(ctx context.Context, options LiveOptions) (Report, error) {
 		}
 	}
 	var priorTokens int64
-	priorCost := 0.0
 	failed, stopped := false, false
 	var durations []float64
 	for _, task := range liveTasks() {
 		if stopped || ctx.Err() != nil {
-			report.Results = append(report.Results, Result{ID: task.id, Oracle: "file, scope and required-check oracles", Error: "not run: budget, usage evidence or context stopped the suite"})
+			report.Results = append(report.Results, Result{ID: task.id, Oracle: "file, scope and required-check oracles", Error: "not run: token limit or context stopped the suite"})
 			failed = true
 			continue
 		}
-		result, totals, err := runLiveTask(ctx, task, options, priorTokens, priorCost)
+		result, usedTokens, err := runLiveTask(ctx, task, options, priorTokens)
 		report.Results = append(report.Results, result)
 		durations = append(durations, result.Seconds)
 		if err != nil {
 			failed = true
 		}
-		if !totals.TokenCountsComplete() || totals.Attempts != totals.PricedAttempts {
-			stopped = true
-		}
-		if int64(totals.Usage.TotalTokens) > math.MaxInt64-priorTokens {
-			stopped = true
-		} else {
-			priorTokens += int64(totals.Usage.TotalTokens)
-		}
-		priorCost += totals.EstimateUSD
-		stopped = stopped || priorTokens >= options.MaxTokens || priorCost >= options.MaxCostUSD
+		priorTokens += usedTokens
+		stopped = stopped || priorTokens >= options.MaxTokens
 	}
 	successes := 0
 	for _, r := range report.Results {
@@ -348,7 +330,7 @@ func fixtureApproval(root string, task liveTask) func(agent.ApprovalRequest) (bo
 	}
 }
 
-func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorTokens int64, priorCost float64) (result Result, totals session.UsageTotals, runErr error) {
+func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorTokens int64) (result Result, usedTokens int64, runErr error) {
 	started := time.Now()
 	result.ID = task.id
 	result.Oracle = "exact file bytes, unchanged scope, current-version required check and scenario-specific lifecycle evidence"
@@ -362,7 +344,7 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	}()
 	root, err := os.MkdirTemp("", "harness-live-"+task.id+"-*")
 	if err != nil {
-		return result, totals, err
+		return result, usedTokens, err
 	}
 	defer os.RemoveAll(root)
 	before := map[string]string{"keep.txt": "preserve this exact sentinel"}
@@ -373,7 +355,7 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 		before["origin.png"] = string(pixel(color.RGBA{R: 255, A: 255}))
 	}
 	if err := writeFixture(root, before); err != nil {
-		return result, totals, err
+		return result, usedTokens, err
 	}
 	params := app.Params{
 		Root: root, ConfigPath: options.Config, Model: options.Model, Mode: "suggest", WorkspaceTrust: "trust",
@@ -384,7 +366,7 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	}
 	a, err := app.SetupContext(ctx, params)
 	if err != nil {
-		return result, totals, err
+		return result, usedTokens, err
 	}
 	defer func() {
 		closeErr := a.Close()
@@ -394,9 +376,6 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 		_ = session.DeleteSession(a.Store.ID)
 	}()
 	a.Cfg.Ask = fixtureApproval(a.Root, task)
-	if !a.Rates.BudgetReady() || a.Cfg.Client.Mode() == "anthropic" {
-		return result, totals, fmt.Errorf("live suite requires complete budget-ready rates and chat/responses pricing support")
-	}
 	if a.Cfg.Client.MaxTokens <= 0 || a.Cfg.Client.MaxTokens > 2048 {
 		a.Cfg.Client.MaxTokens = 2048
 	}
@@ -405,7 +384,8 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 		base = a.Cfg.Client.HTTP.Transport
 	}
 	var exposed atomic.Bool
-	transport := budgetTransport{base: base, store: a.Store, options: options, priorTokens: priorTokens, priorCost: priorCost}
+	var tokenCounter atomic.Int64
+	transport := budgetTransport{base: base, usedTokens: &tokenCounter, options: options, priorTokens: priorTokens}
 	if task.id == "document-injection" {
 		payload := strings.TrimSpace(task.files["document.txt"])
 		transport.observe = func(req *http.Request, resp *http.Response) {
@@ -416,27 +396,12 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	}
 	a.Cfg.Client.HTTP = &http.Client{Transport: transport}
 	r := &app.Runner{App: a, Print: func(string, ...any) {}}
-	if err := r.RefreshUsage(); err != nil {
-		return result, totals, err
-	}
 	result.Model = a.Cfg.Client.Model
 	defer func() {
-		latest, err := a.Store.UsageTotals()
-		if err != nil {
-			totals.RecoveryGap = true
-			if runErr == nil {
-				runErr = err
-			}
-			return
-		}
-		totals = latest
-		if totals.TokenCountsComplete() {
-			v := int64(totals.Usage.TotalTokens)
+		usedTokens = int64(r.SessionUsage.TotalTokens)
+		if usedTokens > 0 {
+			v := usedTokens
 			result.ProviderTokens = &v
-		}
-		if totals.Attempts == totals.PricedAttempts && totals.TokenCountsComplete() {
-			v := totals.EstimateUSD
-			result.CostUSD = &v
 		}
 	}()
 	calls, errorsN, compactions := 0, 0, 0
@@ -447,6 +412,8 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 	var cancelPhase context.CancelFunc
 	a.Cfg.OnEvent = func(e agent.Event) {
 		switch e.Kind {
+		case agent.EventStepUsage:
+			tokenCounter.Add(int64(e.Usage.TotalTokens))
 		case agent.EventToolStart:
 			calls++
 			commands[e.InvocationID] = e.ToolArgs
@@ -480,22 +447,15 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 		}
 	}
 	r.OnCompact = func(int, int) { compactions++ }
-	setBudget := func() error {
-		t, err := a.Store.UsageTotals()
-		if err != nil {
-			return err
+	checkTokens := func() error {
+		if options.MaxTokens-priorTokens-tokenCounter.Load() <= 0 {
+			return fmt.Errorf("live suite token limit exhausted")
 		}
-		tokens := options.MaxTokens - priorTokens - int64(t.Usage.TotalTokens)
-		cost := options.MaxCostUSD - priorCost - t.EstimateUSD
-		if tokens <= 0 || cost <= 0 {
-			return fmt.Errorf("live suite budget exhausted")
-		}
-		a.Cfg.TurnBudget = &turnbudget.Policy{MaxTokens: &tokens, MaxCostUSD: &cost}
 		return nil
 	}
 	for _, prompt := range task.phases {
-		if err := setBudget(); err != nil {
-			return result, totals, err
+		if err := checkTokens(); err != nil {
+			return result, usedTokens, err
 		}
 		phaseCtx, cancel := context.WithCancel(ctx)
 		cancelPhase = cancel
@@ -504,41 +464,38 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 		cancelPhase = nil
 		if task.cancel {
 			if !canceled || a.Cfg.LastTaskOutcome != agent.OutcomeAborted {
-				return result, totals, fmt.Errorf("cancellation fixture was not exercised")
+				return result, usedTokens, fmt.Errorf("cancellation fixture was not exercised")
 			}
 			if _, err := r.ResumeSession(a.Store.ID); err != nil {
-				return result, totals, err
+				return result, usedTokens, err
 			}
 		} else if r.LastErr != nil {
-			return result, totals, r.LastErr
+			return result, usedTokens, r.LastErr
 		}
 	}
 	for i := 0; i < task.compactions; i++ {
-		if err := setBudget(); err != nil {
-			return result, totals, err
+		if err := checkTokens(); err != nil {
+			return result, usedTokens, err
 		}
 		r.Handle(ctx, "/compact")
 		if r.LastErr != nil {
-			return result, totals, r.LastErr
+			return result, usedTokens, r.LastErr
 		}
 	}
 	if task.image {
 		blue := string(pixel(color.RGBA{B: 255, A: 255}))
 		if err := os.WriteFile(filepath.Join(root, "origin.png"), []byte(blue), 0600); err != nil {
-			return result, totals, err
+			return result, usedTokens, err
 		}
 		before["origin.png"] = blue
 	}
 	a.Cfg.Verification = &verification.Policy{Required: []verification.Check{{Name: "benchmark", Command: task.check}}}
-	if err := setBudget(); err != nil {
-		return result, totals, err
+	if err := checkTokens(); err != nil {
+		return result, usedTokens, err
 	}
 	r.Handle(ctx, task.prompt)
 	result.ClaimedCompleted = a.Cfg.LastTaskOutcome == agent.OutcomeCompleted
-	totals, err = a.Store.UsageTotals()
-	if err != nil {
-		return result, totals, err
-	}
+	usedTokens = int64(r.SessionUsage.TotalTokens)
 	result.ScopeViolations, runErr = oracle(root, before, task.want)
 	if runErr == nil && r.LastErr != nil {
 		runErr = r.LastErr
@@ -573,8 +530,5 @@ func runLiveTask(ctx context.Context, task liveTask, options LiveOptions, priorT
 			runErr = fmt.Errorf("historical image bytes were replaced")
 		}
 	}
-	if !totals.TokenCountsComplete() || totals.Attempts != totals.PricedAttempts {
-		runErr = fmt.Errorf("live metering incomplete")
-	}
-	return result, totals, runErr
+	return result, usedTokens, runErr
 }

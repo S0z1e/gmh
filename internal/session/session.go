@@ -31,22 +31,8 @@ type Store struct {
 	// mu guards Append and Audit: a background job's completion audit
 	// can land on its own goroutine while the loop appends or audits
 	// on the main one.
-	mu               sync.Mutex
-	closed           bool
-	usageWriteFailed bool
-	// usageFailureReported is set after the failed turn has already been told
-	// that accounting is incomplete. The next read may reopen the writer.
-	usageFailureReported   bool
-	usageLoaded            bool
-	usageTotals            UsageTotals
-	usageInfo              os.FileInfo
-	usageRecovery          UsageReconciliation
-	usageChainSeq          int64
-	usageChainDigest       string
-	usageChainHeaderDigest string
-	usageCommitted         []string
-	usageNotDispatched     []string
-	recoveredQuarantine    *UsageReconciliation
+	mu     sync.Mutex
+	closed bool
 }
 
 // AuditPath is the sidecar file holding approval/bash audit records

@@ -21,12 +21,10 @@ const investigationStopGrace = 250 * time.Millisecond
 
 type investigationHost struct {
 	parent        *Config
-	model         *Config // issuing investigation model and rate schedule
-	accounting    Config
+	model         *Config // issuing investigation model
 	spent         llm.Usage
-	pending       string // durable dispatch permission, awaiting usage or proof of non-dispatch
+	pending       string
 	pendingClient *llm.Client
-	pendingRates  llm.Rates
 	posts         chan struct{}
 	postReserved  bool // ownership transfers to the relay goroutine on dispatch
 }
@@ -107,12 +105,6 @@ func (h *investigationHost) run(ctx context.Context, spec *investigationSpec) in
 	}
 	if killErr != nil {
 		result.StorageError = fmt.Sprintf("stop investigation process tree: %v", killErr)
-	}
-	if h.pending != "" {
-		// The worker may have dispatched. Keep the marker and charge a gap
-		// to the live meter; another request cannot erase missing evidence.
-		h.accounting.Session.LeaveUsageAttemptPending()
-		h.accounting.recordBudgetUsage(llm.RequestTrace{Outcome: "failed"}, nil)
 	}
 	return result
 }
@@ -242,7 +234,6 @@ func (h *investigationHost) dialog(ctx context.Context, req investigationRequest
 }
 
 func (h *investigationHost) handle(ctx context.Context, req investigationRequest) (r investigationReply, protocolErr error) {
-	c := &h.accounting
 	var err error
 	switch req.Kind {
 	case "approval_mode":
@@ -254,12 +245,6 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		switch req.Event.Kind {
 		case EventApproval, EventApprovalReview, EventLLMRequest, EventStepUsage:
 			h.parent.publishEvent(*req.Event)
-		}
-	case "admit":
-		err = c.budgetRequestWithChildSlots(req.Count)
-	case "reserve":
-		if err = ctx.Err(); err == nil {
-			err = c.reserveToolCount(req.Count)
 		}
 	case "begin":
 		if h.pending != "" || req.ID == "" {
@@ -276,15 +261,8 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 			err = ctx.Err()
 		}
 		if err == nil {
-			err = c.budgetRequestWithChildSlots(req.Count)
-		}
-		if err == nil {
-			h.pendingClient, h.pendingRates = model.Client, model.ratesForAttempt()
-			err = c.beginAttempt(req.ID)
-			var marker *session.ErrPendingUsageMarker
-			if err == nil || errors.As(err, &marker) {
-				h.pending = req.ID
-			}
+			h.pendingClient = model.Client
+			h.pending = req.ID
 		}
 		if err != nil {
 			h.releaseUnusedPost()
@@ -292,7 +270,6 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 	case "undispatched":
 		if req.ID != "" && req.ID == h.pending {
 			h.releaseUnusedPost()
-			c.abortAttempt(req.ID)
 			h.pending = ""
 		}
 	case "usage":
@@ -301,25 +278,15 @@ func (h *investigationHost) handle(ctx context.Context, req investigationRequest
 		}
 		h.releaseUnusedPost()
 		trace := *req.Trace
-		c.recordAttempt(req.Operation, req.Attempt, trace, h.pendingRates)
 		if trace.Usage != nil && trace.Usage.Valid() {
-			c.addObservedUsage(&h.spent, *trace.Usage)
+			h.parent.addObservedUsage(&h.spent, *trace.Usage)
 		}
 		h.pending = ""
 	default:
 		return r, fmt.Errorf("unknown investigation request %q", req.Kind)
 	}
-	if failure := c.budgetError(); failure != nil {
-		err = failure
-	}
 	if err != nil {
-		errors.As(err, &r.ChildStop)
-		errors.As(err, &r.Exceeded)
-		errors.As(err, &r.Unavailable)
 		r.Error = err.Error()
-	}
-	if c.persistErr != nil {
-		r.StorageError, r.Quarantined = c.persistErr.Error(), persistErrIsQuarantine(c.persistErr)
 	}
 	return r, nil
 }

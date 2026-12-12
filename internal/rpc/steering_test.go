@@ -17,7 +17,6 @@ import (
 
 	"minimalharness/internal/llm"
 	"minimalharness/internal/session"
-	"minimalharness/internal/turnbudget"
 )
 
 func TestInlineSteeringAcknowledgesQueuedTurnBeforeStart(t *testing.T) {
@@ -204,42 +203,6 @@ func TestSteeringDuringAutomaticApprovalSkipsWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "obsolete.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("obsolete write was dispatched: %v", err)
-	}
-	d.quit(t)
-}
-
-func TestSteeringAtExactTokenLimitStaysQueued(t *testing.T) {
-	a, runner, _ := setupTestApp(t, "full-access", []fakeStep{{kind: "text", text: "Unused."}})
-	limit := int64(15) // fakeHandler reports exactly 15 tokens per response.
-	a.Cfg.TurnBudget = &turnbudget.Policy{MaxTokens: &limit}
-	url, responding, release := blockSteeringProvider(t, 1, []fakeStep{
-		{kind: "text", text: "Original answer"},
-		{kind: "text", text: "Queued answer"},
-	})
-	a.Cfg.Client.BaseURL = url
-	d := startDriver(t, a, runner)
-	t.Cleanup(func() { _ = d.inW.Close() })
-	d.waitFor("ready", steeringTestTimeout)
-	active := sendSteeringTestPrompt(d, "original", "Original task")
-	d.waitFor("turn_started", steeringTestTimeout)
-	waitForBlockedSteeringRequest(t, responding)
-	selected := scheduleSteeringTestPrompt(d, active, "Revised instructions")
-	release()
-
-	settled := d.waitFor("agent_settled", steeringTestTimeout)
-	if settled["turn_id"] != active || settled["reason"] != "end_turn" {
-		t.Fatalf("original turn should finish at the exact cap: %v", settled)
-	}
-	if started := d.waitFor("turn_started", steeringTestTimeout); started["turn_id"] != selected {
-		t.Fatalf("unapplied prompt should start as a standalone turn: %v", started)
-	}
-	if settled := d.waitFor("agent_settled", steeringTestTimeout); settled["reason"] != "end_turn" {
-		t.Errorf("standalone turn should finish with its own budget: %v", settled)
-	}
-	for _, ev := range d.pending {
-		if ev["type"] == "prompt_steered" {
-			t.Errorf("prompt reported as steered despite having no model request budget: %v", ev)
-		}
 	}
 	d.quit(t)
 }

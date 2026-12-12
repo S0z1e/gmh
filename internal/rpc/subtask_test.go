@@ -76,9 +76,8 @@ func TestRPCCancelDelegatedInvestigationAndResumeParent(t *testing.T) {
 			}
 			settled := d.waitFor("agent_settled", timeout)
 			wantReason := "end_turn"
-			wantCalls := 5
 			if action == "abort" {
-				wantReason, wantCalls = "abort", 3
+				wantReason = "abort"
 			}
 			if settled["reason"] != wantReason || action == "cancel_subtask" && !strings.Contains(settled["text"].(string), "Parent continued") {
 				t.Fatalf("parent settlement = %v", settled)
@@ -108,9 +107,8 @@ func TestRPCCancelDelegatedInvestigationAndResumeParent(t *testing.T) {
 					t.Fatal("child read escaped into parent history")
 				}
 			}
-			totals, err := reopened.Store.UsageTotals()
-			if err != nil || totals.Attempts != wantCalls || count != 1 {
-				t.Fatalf("resume: child results=%d requests=%d want=%d err=%v", count, totals.Attempts, wantCalls, err)
+			if count != 1 {
+				t.Fatalf("resume: child results=%d want=1", count)
 			}
 			transcript, err := os.ReadFile(ref)
 			if err != nil || !strings.Contains(string(transcript), "theta") {
