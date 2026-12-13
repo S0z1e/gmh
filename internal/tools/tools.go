@@ -797,6 +797,88 @@ func decodeToolArgs[T any](name, argsJSON string) (T, error) {
 // Dispatch runs a tool call by name and returns the observation.
 // A read of an image file (png, jpg, gif, webp) returns the image
 // alongside its marker text instead of the file's bytes as text.
+func dispatchTyped[T any](name, argsJSON string, fn func(T) (ToolResult, error)) (ToolResult, error) {
+	a, err := decodeToolArgs[T](name, argsJSON)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	return fn(a)
+}
+
+func dispatchText[T any](name, argsJSON string, fn func(T) (string, error)) (ToolResult, error) {
+	a, err := decodeToolArgs[T](name, argsJSON)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	out, err := fn(a)
+	return ToolResult{Text: out}, err
+}
+
+func (e *Executor) dispatchRead(ctx context.Context, a ReadArgs) (ToolResult, error) {
+	if _, ok := MediaTypeForPath(a.Path); ok {
+		if !e.ImageInput {
+			return ToolResult{}, fmt.Errorf("image input is not enabled for this model: add \"image\" to the model's input in the config file")
+		}
+		img, err := e.ReadImage(a.Path)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		return ToolResult{
+			Text:   fmt.Sprintf("Image %s — attached as an image below.", img.Describe()),
+			Images: []llm.Image{img},
+		}, nil
+	}
+	out, err := e.ReadContext(ctx, a)
+	return ToolResult{Text: out}, err
+}
+
+func (e *Executor) dispatchWrite(ctx context.Context, a WriteArgs) (ToolResult, error) {
+	target, err := e.mutationTarget(ctx, a.Path)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	out, err := e.write(a, target)
+	if err != nil {
+		return ToolResult{Text: out}, err
+	}
+	return ToolResult{Text: out, Detail: capDetail(a.Content)}, nil
+}
+
+func (e *Executor) dispatchEdit(ctx context.Context, a EditArgs) (ToolResult, error) {
+	if err := a.validateRange(); err != nil {
+		return ToolResult{}, err
+	}
+	target, err := e.mutationTarget(ctx, a.Path)
+	if err != nil {
+		return ToolResult{}, err
+	}
+	if target == nil {
+		target, err = fileguard.Prepare(e.Root, a.Path)
+		if err != nil {
+			return ToolResult{}, err
+		}
+		defer target.Close()
+	}
+	removed := a.OldText
+	if a.StartLine > 0 {
+		if data, rerr := target.ReadFile(); rerr == nil {
+			lines, n := splitFileLines(string(data))
+			end := a.EndLine
+			if end == 0 {
+				end = a.StartLine
+			}
+			if a.StartLine >= 1 && end >= a.StartLine && end <= n {
+				removed = strings.Join(lines[a.StartLine-1:end], "\n")
+			}
+		}
+	}
+	out, err := e.edit(a, target)
+	if err != nil {
+		return ToolResult{Text: out}, err
+	}
+	return ToolResult{Text: out, Detail: diffDetail(removed, a.NewText)}, nil
+}
+
 func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result ToolResult, resultErr error) {
 	defer func() {
 		if resultErr != nil && result.Status != ResultNotExecuted {
@@ -816,23 +898,16 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 	if e.Hooks != nil {
 		sessionID := e.currentSessionID()
 		if _, err := e.Hooks.Run(ctx, hooks.Payload{
-			Event:     hooks.EventPreToolUse,
-			SessionID: sessionID,
-			Tool:      name,
-			Args:      json.RawMessage(argsJSON),
-			Workspace: e.Root,
+			Event: hooks.EventPreToolUse, SessionID: sessionID,
+			Tool: name, Args: json.RawMessage(argsJSON), Workspace: e.Root,
 		}); err != nil {
 			return ToolResult{Status: ResultNotExecuted}, err
 		}
 		defer func() {
 			_, _ = e.Hooks.Run(ctx, hooks.Payload{
-				Event:     hooks.EventPostToolUse,
-				SessionID: sessionID,
-				Tool:      name,
-				Args:      json.RawMessage(argsJSON),
-				Output:    result.Text,
-				IsError:   resultErr != nil,
-				Workspace: e.Root,
+				Event: hooks.EventPostToolUse, SessionID: sessionID,
+				Tool: name, Args: json.RawMessage(argsJSON),
+				Output: result.Text, IsError: resultErr != nil, Workspace: e.Root,
 			})
 		}()
 	}
@@ -842,152 +917,45 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 	case GuidanceTool:
 		return e.readGuidance(ctx, argsJSON)
 	case "read":
-		a, err := decodeToolArgs[ReadArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		if _, ok := MediaTypeForPath(a.Path); ok {
-			if !e.ImageInput {
-				return ToolResult{}, fmt.Errorf("image input is not enabled for this model: add \"image\" to the model's input in the config file")
-			}
-			img, err := e.ReadImage(a.Path)
-			if err != nil {
-				return ToolResult{}, err
-			}
-			return ToolResult{
-				Text:   fmt.Sprintf("Image %s — attached as an image below.", img.Describe()),
-				Images: []llm.Image{img},
-			}, nil
-		}
-		out, err := e.ReadContext(ctx, a)
-		return ToolResult{Text: out}, err
+		return dispatchTyped(name, argsJSON, func(a ReadArgs) (ToolResult, error) { return e.dispatchRead(ctx, a) })
 	case "write":
-		a, err := decodeToolArgs[WriteArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		target, err := e.mutationTarget(ctx, a.Path)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.write(a, target)
-		if err != nil {
-			return ToolResult{Text: out}, err
-		}
-		return ToolResult{Text: out, Detail: capDetail(a.Content)}, nil
+		return dispatchTyped(name, argsJSON, func(a WriteArgs) (ToolResult, error) { return e.dispatchWrite(ctx, a) })
 	case "edit":
-		a, err := decodeToolArgs[EditArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		if err := a.validateRange(); err != nil {
-			return ToolResult{}, err
-		}
-		target, err := e.mutationTarget(ctx, a.Path)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		if target == nil {
-			target, err = fileguard.Prepare(e.Root, a.Path)
-			if err != nil {
-				return ToolResult{}, err
-			}
-			defer target.Close()
-		}
-		removed := a.OldText
-		if a.StartLine > 0 {
-			if data, rerr := target.ReadFile(); rerr == nil {
-				lines, n := splitFileLines(string(data))
-				end := a.EndLine
-				if end == 0 {
-					end = a.StartLine
-				}
-				if a.StartLine >= 1 && end >= a.StartLine && end <= n {
-					removed = strings.Join(lines[a.StartLine-1:end], "\n")
-				}
-			}
-		}
-		out, err := e.edit(a, target)
-		if err != nil {
-			return ToolResult{Text: out}, err
-		}
-		return ToolResult{Text: out, Detail: diffDetail(removed, a.NewText)}, nil
+		return dispatchTyped(name, argsJSON, func(a EditArgs) (ToolResult, error) { return e.dispatchEdit(ctx, a) })
 	case ApplyPatchTool:
-		a, err := decodeToolArgs[ApplyPatchArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return e.ApplyPatch(ctx, a)
+		return dispatchTyped(name, argsJSON, func(a ApplyPatchArgs) (ToolResult, error) { return e.ApplyPatch(ctx, a) })
 	case "bash":
-		a, err := decodeToolArgs[BashArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return e.bashResult(ctx, a)
+		return dispatchTyped(name, argsJSON, func(a BashArgs) (ToolResult, error) { return e.bashResult(ctx, a) })
 	case "grep":
-		a, err := decodeToolArgs[GrepArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return e.grepResult(ctx, a)
+		return dispatchTyped(name, argsJSON, func(a GrepArgs) (ToolResult, error) { return e.grepResult(ctx, a) })
 	case "glob":
-		a, err := decodeToolArgs[GlobArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		return e.globResult(ctx, a)
+		return dispatchTyped(name, argsJSON, func(a GlobArgs) (ToolResult, error) { return e.globResult(ctx, a) })
 	case LSPTool:
-		a, err := decodeToolArgs[LSPArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		if e.LSP == nil {
-			return ToolResult{}, fmt.Errorf("lsp is not enabled for this workspace")
-		}
-		absPath, err := e.resolve(a.Path)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character, a.Query)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, func(a LSPArgs) (string, error) {
+			if e.LSP == nil {
+				return "", fmt.Errorf("lsp is not enabled for this workspace")
+			}
+			absPath, err := e.resolve(a.Path)
+			if err != nil {
+				return "", err
+			}
+			return e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character, a.Query)
+		})
 	case MemoryTool:
-		a, err := decodeToolArgs[MemoryArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		if e.Memory == nil {
-			return ToolResult{}, fmt.Errorf("persistent memory is not configured")
-		}
-		out, err := e.Memory.Execute(a.Action, a.Scope, a.Key, a.Content, a.Query, a.Tags)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, func(a MemoryArgs) (string, error) {
+			if e.Memory == nil {
+				return "", fmt.Errorf("persistent memory is not configured")
+			}
+			return e.Memory.Execute(a.Action, a.Scope, a.Key, a.Content, a.Query, a.Tags)
+		})
 	case TodoWriteTool:
-		a, err := decodeToolArgs[TodoWriteArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.TodoWrite(a)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, e.TodoWrite)
 	case "load_skill":
-		a, err := decodeToolArgs[LoadSkillArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.LoadSkill(a)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, e.LoadSkill)
 	case "webfetch":
-		a, err := decodeToolArgs[WebfetchArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.Webfetch(ctx, a)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, func(a WebfetchArgs) (string, error) { return e.Webfetch(ctx, a) })
 	case WebSearchTool:
-		a, err := decodeToolArgs[WebSearchArgs](name, argsJSON)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		out, err := e.WebSearch(ctx, a)
-		return ToolResult{Text: out}, err
+		return dispatchText(name, argsJSON, func(a WebSearchArgs) (string, error) { return e.WebSearch(ctx, a) })
 	default:
 		if e.MCP != nil && e.MCP.Has(name) {
 			out, err := e.MCP.Call(ctx, name, argsJSON)

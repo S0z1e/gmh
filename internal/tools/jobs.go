@@ -563,13 +563,19 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	var cmd *exec.Cmd
 	var sandboxEnv []string
 	var sandboxCleanup func()
+	cleanupOnErr := func() {
+		if sandboxCleanup != nil {
+			sandboxCleanup()
+		}
+		cleanupScript()
+		cancel()
+		output.Close()
+	}
 	if e.Sandbox {
 		var err error
 		cmd, sandboxEnv, sandboxCleanup, err = e.buildSandboxCommand(runCtx, dir, bashArgs)
 		if err != nil {
-			cleanupScript()
-			cancel()
-			output.Close()
+			cleanupOnErr()
 			return nil, err
 		}
 	} else {
@@ -608,12 +614,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		if sandboxCleanup != nil {
-			sandboxCleanup()
-		}
-		cleanupScript()
-		cancel()
-		output.Close()
+		cleanupOnErr()
 		return nil, fmt.Errorf("create bash output pipe: %w", err)
 	}
 	cmd.Stdout = writer
@@ -632,12 +633,7 @@ func (e *Executor) startBashProcess(ctx context.Context, command string, timeout
 	if startErr != nil {
 		_ = reader.Close()
 		_ = writer.Close()
-		if sandboxCleanup != nil {
-			sandboxCleanup()
-		}
-		cleanupScript()
-		cancel()
-		output.Close()
+		cleanupOnErr()
 		return nil, fmt.Errorf("start bash: %w", startErr)
 	}
 	_ = writer.Close()
@@ -875,22 +871,22 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 	transferred = true
 
 	auditFn := e.auditSnapshot()
+	recordAudit := func(code int, runErr error) {
+		if auditFn != nil {
+			entry := bashExecutionAudit(a.Command, code, runErr)
+			entry.InvocationID = inv.id
+			entry.ToolCallID = inv.callID
+			auditFn(entry)
+		}
+	}
 	go func() {
 		defer finish()
 		defer cancel()
 		defer job.Detach()
 		proc, startErr := e.startBashProcess(commandCtx, a.Command, timeout, output, dir)
 		if startErr != nil {
-			if auditFn != nil {
-				entry := bashExecutionAudit(a.Command, -1, startErr)
-				entry.InvocationID = inv.id
-				entry.ToolCallID = inv.callID
-				auditFn(entry)
-			}
-			job.finish(JobResult{
-				Err:      startErr,
-				ExitCode: -1,
-			})
+			recordAudit(-1, startErr)
+			job.finish(JobResult{Err: startErr, ExitCode: -1})
 			return
 		}
 		job.mu.Lock()
@@ -898,18 +894,8 @@ func (e *Executor) startBashJob(ctx context.Context, a BashArgs, foreground bool
 		job.mu.Unlock()
 		var prev BashOutputPreview
 		out, code, runErr := e.waitStartedBashCmd(commandCtx, proc, timeout, bashOutputDrainTimeout, output, dir, &prev)
-		if auditFn != nil {
-			entry := bashExecutionAudit(a.Command, code, runErr)
-			entry.InvocationID = inv.id
-			entry.ToolCallID = inv.callID
-			auditFn(entry)
-		}
-		job.finish(JobResult{
-			Output:   out,
-			Err:      runErr,
-			ExitCode: code,
-			Preview:  &prev,
-		})
+		recordAudit(code, runErr)
+		job.finish(JobResult{Output: out, Err: runErr, ExitCode: code, Preview: &prev})
 	}()
 	return job, nil
 }
