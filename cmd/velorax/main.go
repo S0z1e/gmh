@@ -208,7 +208,7 @@ func main() {
 	}
 
 	// REPL
-	fmt.Println("Type a task, /attach <path> to attach a text file, /image <path> to attach an image, /model to list models or /model <provider>/<model> to switch model, /permissions [mode] to view or change approval mode, /sessions to list sessions, /resume <id> to switch session, /rename <old> <new> to rename one, /skill:<name> to load a skill, /usage for session totals, /jobs for background jobs, /todo for the task checklist, /prune-artifacts to remove unreferenced images older than seven days, /clear to drop context, /compact to summarise context, /undo to revert last turn's file edits, /rollback [N] to drop the last N turns, or /quit to exit.")
+	fmt.Println("Type a task, /help for commands, /status for session info, /todo for tasks, /undo to revert last turn's edits, or /quit to exit.")
 	scanner := input.New(os.Stdin)
 	defer scanner.Close()
 	// The approval prompt shares the REPL's scanner: the scanner

@@ -41,6 +41,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -521,6 +522,19 @@ func (r *Registry) timeout() time.Duration {
 func (r *Registry) HasCommand(name string) bool {
 	_, ok := r.byCommand[name]
 	return ok
+}
+
+// CommandNames returns the sorted names of all registered plugin commands.
+func (r *Registry) CommandNames() []string {
+	if r == nil || len(r.byCommand) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(r.byCommand))
+	for name := range r.byCommand {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // CallCommand runs a plugin command with the raw args string (the

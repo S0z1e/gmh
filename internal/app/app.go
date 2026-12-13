@@ -1345,6 +1345,17 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		r.Print("Renamed session %s → %s.", old, newID)
 		return false
 	}
+	if line == "/export" || strings.HasPrefix(line, "/export ") {
+		arg := strings.TrimSpace(strings.TrimPrefix(line, "/export"))
+		written, err := r.ExportMarkdown(arg)
+		if err != nil {
+			r.LastErr = err
+			r.Print("[error] %v", err)
+			return false
+		}
+		r.Print("Exported session %s to %s.", r.App.Store.ID, written)
+		return false
+	}
 	if line == "/undo" {
 		paths, err := r.App.Undo.UndoLastTurn()
 		if err != nil {
@@ -1424,6 +1435,12 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		return false
 	}
 	switch line {
+	case "/help":
+		r.printHelp()
+		return false
+	case "/status":
+		r.printStatus()
+		return false
 	case "/quit", "/exit":
 		if err := r.App.Close(); err != nil {
 			r.Print("[error] close session jobs: %v", err)
