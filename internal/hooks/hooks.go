@@ -22,8 +22,27 @@ const (
 	EventStop         = "Stop"
 	EventSessionStart = "SessionStart"
 
-	defaultTimeout = 10 * time.Second
+	defaultTimeout     = 10 * time.Second
+	maxHookOutputBytes = 64 * 1024
 )
+
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	orig := len(p)
+	if rem := l.max - l.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			p = p[:rem]
+		}
+		_, _ = l.buf.Write(p)
+	}
+	return orig, nil
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
 
 // Rule defines one shell hook entry in config.json.
 type Rule struct {
@@ -118,14 +137,21 @@ func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 	if p.Workspace == "" {
 		p.Workspace = r.Workspace
 	}
-	input, err := json.Marshal(p)
-	if err != nil {
-		return "", err
-	}
+	var input []byte
 	var outputs []string
 	for _, rule := range list {
 		if rule.matcher != nil && !rule.matcher.MatchString(p.Tool) {
 			continue
+		}
+		if input == nil {
+			if len(p.Args) > 0 && !json.Valid(p.Args) {
+				p.Args = nil
+			}
+			var err error
+			input, err = json.Marshal(p)
+			if err != nil {
+				return "", err
+			}
 		}
 		hctx, cancel := context.WithTimeout(ctx, rule.timeout)
 		var cmd *exec.Cmd
@@ -138,7 +164,8 @@ func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 			cmd.Dir = r.Workspace
 		}
 		cmd.Stdin = bytes.NewReader(input)
-		var stdout, stderr bytes.Buffer
+		stdout := limitedBuffer{max: maxHookOutputBytes}
+		stderr := limitedBuffer{max: maxHookOutputBytes}
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		runErr := cmd.Run()
