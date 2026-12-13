@@ -57,3 +57,34 @@ func TestRunnerInvalidMatcher(t *testing.T) {
 		t.Fatal("expected invalid regex error")
 	}
 }
+
+func TestRunnerRejectsUnknownEventAndRunsAllNotificationHooks(t *testing.T) {
+	if _, err := NewRunner(t.TempDir(), Config{
+		"OnTypoEvent": {{Command: "true"}},
+	}); err == nil || !strings.Contains(err.Error(), "unknown event") {
+		t.Fatalf("expected unknown event error, got %v", err)
+	}
+	if _, err := NewRunner(t.TempDir(), Config{
+		EventPostToolUse: {{Command: "true", TimeoutSeconds: -1}},
+	}); err == nil {
+		t.Fatal("expected negative timeout error")
+	}
+
+	dir := t.TempDir()
+	r, err := NewRunner(dir, Config{
+		EventPostToolUse: {
+			{Matcher: "^write$", Command: `echo "first failed" >&2; exit 1`},
+			{Matcher: "^write$", Command: `echo "second ran"`},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.Run(context.Background(), Payload{Event: EventPostToolUse, Tool: "write"})
+	if err == nil || !strings.Contains(err.Error(), "first failed") {
+		t.Fatalf("expected joined error from first rule, got %v", err)
+	}
+	if !strings.Contains(out, "second ran") {
+		t.Fatalf("expected second PostToolUse rule to run after first failed, got out=%q", out)
+	}
+}

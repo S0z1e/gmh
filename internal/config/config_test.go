@@ -325,6 +325,14 @@ func TestValidateModelsAndCost(t *testing.T) {
 		`{"defaultProvider": "x", "defaultModel": "ghost", "providers": {"x": {"baseUrl": "https://example.com", "models": [{"id": "m"}]}}}`,
 		// unsupported API has no client.
 		`{"providers": {"x": {"baseUrl": "https://example.com", "api": "bedrock-converse"}}}`,
+		// unknown hook event typo.
+		`{"hooks": {"PreTooluse": [{"command": "true"}]}}`,
+		// invalid hook matcher regex.
+		`{"hooks": {"PreToolUse": [{"matcher": "[unclosed", "command": "true"}]}}`,
+		// unsupported webSearch provider.
+		`{"webSearch": {"provider": "duckduckgo"}}`,
+		// non-http webSearch baseUrl.
+		`{"webSearch": {"provider": "searxng", "baseUrl": "ftp://example.com"}}`,
 	}
 	for _, c := range bad {
 		p := write(t, t.TempDir(), "c.json", c)

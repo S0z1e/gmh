@@ -713,6 +713,29 @@ func Validate(f *File) error {
 			}
 		}
 	}
+	if len(f.Hooks) > 0 {
+		if _, err := hooks.NewRunner("", f.Hooks); err != nil {
+			return err
+		}
+	}
+	if f.WebSearch != nil {
+		if p := strings.ToLower(strings.TrimSpace(f.WebSearch.Provider)); p != "" {
+			switch p {
+			case "brave", "tavily", "searxng":
+			default:
+				return fmt.Errorf("webSearch.provider %q is not supported (use brave, tavily, or searxng)", f.WebSearch.Provider)
+			}
+		}
+		if err := validateAPIKeyForm(f.WebSearch.APIKey); err != nil {
+			return fmt.Errorf("webSearch: %w", err)
+		}
+		if raw := strings.TrimSpace(f.WebSearch.BaseURL); raw != "" {
+			u, err := url.Parse(raw)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("webSearch.baseUrl %q is not an http(s) URL", f.WebSearch.BaseURL)
+			}
+		}
+	}
 	return nil
 }
 

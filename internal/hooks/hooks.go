@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
@@ -92,7 +93,15 @@ func NewRunner(workspace string, cfg Config) (*Runner, error) {
 		rules:     make(map[string][]compiledRule, len(cfg)),
 	}
 	for event, list := range cfg {
+		switch event {
+		case EventPreToolUse, EventPostToolUse, EventStop, EventSessionStart:
+		default:
+			return nil, fmt.Errorf("hooks: unknown event %q (supported: PreToolUse, PostToolUse, Stop, SessionStart)", event)
+		}
 		for _, rule := range list {
+			if rule.TimeoutSeconds < 0 {
+				return nil, fmt.Errorf("hooks.%s timeoutSeconds must be >= 0", event)
+			}
 			cmd := strings.TrimSpace(rule.Command)
 			if cmd == "" {
 				continue
@@ -123,9 +132,9 @@ func NewRunner(workspace string, cfg Config) (*Runner, error) {
 }
 
 // Run executes all matching rules for p.Event in order.
-// For PreToolUse, a non-zero exit code stops execution and returns a blocking
-// error containing the hook's stderr/stdout message.
-// For other events, non-zero exit codes are returned as non-fatal notices.
+// For blocking events (PreToolUse, Stop), a non-zero exit code stops execution
+// immediately and returns the blocking error. For notification events
+// (PostToolUse, SessionStart), all matching rules run and any errors are joined.
 func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 	if r == nil {
 		return "", nil
@@ -137,8 +146,10 @@ func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 	if p.Workspace == "" {
 		p.Workspace = r.Workspace
 	}
+	failFast := p.Event == EventPreToolUse || p.Event == EventStop
 	var input []byte
 	var outputs []string
+	var errs []error
 	for _, rule := range list {
 		if rule.matcher != nil && !rule.matcher.MatchString(p.Tool) {
 			continue
@@ -179,11 +190,16 @@ func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 			if msg == "" {
 				msg = runErr.Error()
 			}
-			return strings.Join(outputs, "\n"), fmt.Errorf("hook %s blocked/failed: %s", p.Event, msg)
+			hookErr := fmt.Errorf("hook %s blocked/failed: %s", p.Event, msg)
+			if failFast {
+				return strings.Join(outputs, "\n"), hookErr
+			}
+			errs = append(errs, hookErr)
+			continue
 		}
 		if out := strings.TrimSpace(stdout.String()); out != "" {
 			outputs = append(outputs, out)
 		}
 	}
-	return strings.Join(outputs, "\n"), nil
+	return strings.Join(outputs, "\n"), errors.Join(errs...)
 }
