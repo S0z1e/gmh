@@ -222,6 +222,9 @@ func (e *Executor) fetchPage(ctx context.Context, u *url.URL, format string, tim
 	// is nothing to pin).
 	if rt := pinFetchTransport(c.Transport, ips, req); rt != nil {
 		c.Transport = rt
+		if tr, ok := rt.(*http.Transport); ok {
+			defer tr.CloseIdleConnections()
+		}
 	}
 	resp, err := c.Do(req)
 	if err != nil {
@@ -310,9 +313,16 @@ func isHTML(ct string, body []byte) bool {
 		return true
 	}
 	if strings.TrimSpace(lower) == "" {
-		trimmed := strings.TrimSpace(string(body))
-		return strings.HasPrefix(strings.ToLower(trimmed), "<!doctype html") ||
-			strings.HasPrefix(strings.ToLower(trimmed), "<html")
+		b := body
+		for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r') {
+			b = b[1:]
+		}
+		if len(b) > 14 {
+			b = b[:14]
+		}
+		head := string(b)
+		return (len(head) >= 14 && strings.EqualFold(head[:14], "<!doctype html")) ||
+			(len(head) >= 5 && strings.EqualFold(head[:5], "<html"))
 	}
 	return false
 }

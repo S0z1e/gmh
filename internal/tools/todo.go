@@ -91,9 +91,15 @@ func formatTodoList(items []TodoItem) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func (e *Executor) TodoWrite(a TodoWriteArgs) (string, error) {
+func (e *Executor) todoStore() *TodoStore {
+	e.auditMu.Lock()
+	defer e.auditMu.Unlock()
 	if e.Todos == nil {
 		e.Todos = &TodoStore{}
 	}
-	return e.Todos.Replace(a.Todos)
+	return e.Todos
+}
+
+func (e *Executor) TodoWrite(a TodoWriteArgs) (string, error) {
+	return e.todoStore().Replace(a.Todos)
 }
