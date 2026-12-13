@@ -322,42 +322,57 @@ func LoadForTrust(root string, trusted bool) (*File, error) {
 	return f, nil
 }
 
+func overrideString(dst *string, src string) {
+	if src != "" {
+		*dst = src
+	}
+}
+
+func overridePtr[T any](dst **T, src *T) {
+	if src != nil {
+		*dst = src
+	}
+}
+
+func mergeMap[K comparable, V any](dst *map[K]V, src map[K]V) {
+	if len(src) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(map[K]V, len(src))
+	}
+	for k, v := range src {
+		(*dst)[k] = v
+	}
+}
+
 // Merge applies src on top of dst, field by field. A source field
 // only wins when it is set; provider entries merge per field too.
 // A source models list replaces the provider's whole list:
 // a baseUrl/headers-only override keeps the destination's models.
 func Merge(dst, src *File) {
 	dst.bindInitialCredentials()
-	if src.Schema != "" {
-		dst.Schema = src.Schema
-	}
-	if src.DefaultProvider != "" {
-		dst.DefaultProvider = src.DefaultProvider
-	}
-	if src.DefaultModel != "" {
-		dst.DefaultModel = src.DefaultModel
-	}
-	if src.BaseURL != "" {
-		dst.BaseURL = src.BaseURL
-	}
-	if src.API != "" {
-		dst.API = src.API
-	}
-	if src.Model != "" {
-		dst.Model = src.Model
-	}
-	if src.Mode != "" {
-		dst.Mode = src.Mode
-	}
-	if src.MaxSteps != nil {
-		dst.MaxSteps = src.MaxSteps
-	}
-	if src.BashTimeoutSeconds != nil {
-		dst.BashTimeoutSeconds = src.BashTimeoutSeconds
-	}
-	if src.ApprovalTimeoutSeconds != nil {
-		dst.ApprovalTimeoutSeconds = src.ApprovalTimeoutSeconds
-	}
+	overrideString(&dst.Schema, src.Schema)
+	overrideString(&dst.DefaultProvider, src.DefaultProvider)
+	overrideString(&dst.DefaultModel, src.DefaultModel)
+	overrideString(&dst.BaseURL, src.BaseURL)
+	overrideString(&dst.API, src.API)
+	overrideString(&dst.Model, src.Model)
+	overrideString(&dst.Mode, src.Mode)
+	overrideString(&dst.TUITheme, src.TUITheme)
+
+	overridePtr(&dst.MaxSteps, src.MaxSteps)
+	overridePtr(&dst.BashTimeoutSeconds, src.BashTimeoutSeconds)
+	overridePtr(&dst.ApprovalTimeoutSeconds, src.ApprovalTimeoutSeconds)
+	overridePtr(&dst.BgThresholdSeconds, src.BgThresholdSeconds)
+	overridePtr(&dst.BackgroundMaxLifetimeSeconds, src.BackgroundMaxLifetimeSeconds)
+	overridePtr(&dst.DenyInsteadOfPrompt, src.DenyInsteadOfPrompt)
+	overridePtr(&dst.Sandbox, src.Sandbox)
+	overridePtr(&dst.ContextLimit, src.ContextLimit)
+	overridePtr(&dst.AnthropicMaxTokens, src.AnthropicMaxTokens)
+	overridePtr(&dst.WebSearch, src.WebSearch)
+	overridePtr(&dst.Plugins, src.Plugins)
+
 	if src.BashEnv != nil {
 		dst.BashEnv = append([]string{}, src.BashEnv...)
 	}
@@ -367,43 +382,8 @@ func Merge(dst, src *File) {
 		policy.Exclude = append([]string(nil), policy.Exclude...)
 		dst.Verification = &policy
 	}
-	if src.BgThresholdSeconds != nil {
-		dst.BgThresholdSeconds = src.BgThresholdSeconds
-	}
-	if src.BackgroundMaxLifetimeSeconds != nil {
-		dst.BackgroundMaxLifetimeSeconds = src.BackgroundMaxLifetimeSeconds
-	}
-	if src.DenyInsteadOfPrompt != nil {
-		dst.DenyInsteadOfPrompt = src.DenyInsteadOfPrompt
-	}
-	if src.Sandbox != nil {
-		dst.Sandbox = src.Sandbox
-	}
-	if src.ContextLimit != nil {
-		dst.ContextLimit = src.ContextLimit
-	}
-	if src.AnthropicMaxTokens != nil {
-		dst.AnthropicMaxTokens = src.AnthropicMaxTokens
-	}
-	if src.TUITheme != "" {
-		dst.TUITheme = src.TUITheme
-	}
-	if len(src.MCPServers) > 0 {
-		if dst.MCPServers == nil {
-			dst.MCPServers = make(map[string]mcp.ServerConfig, len(src.MCPServers))
-		}
-		for name, srv := range src.MCPServers {
-			dst.MCPServers[name] = srv
-		}
-	}
-	if len(src.LSPServers) > 0 {
-		if dst.LSPServers == nil {
-			dst.LSPServers = make(map[string]lsp.ServerConfig, len(src.LSPServers))
-		}
-		for name, srv := range src.LSPServers {
-			dst.LSPServers[name] = srv
-		}
-	}
+	mergeMap(&dst.MCPServers, src.MCPServers)
+	mergeMap(&dst.LSPServers, src.LSPServers)
 	if len(src.Hooks) > 0 {
 		if dst.Hooks == nil {
 			dst.Hooks = make(hooks.Config, len(src.Hooks))
@@ -411,12 +391,6 @@ func Merge(dst, src *File) {
 		for event, rules := range src.Hooks {
 			dst.Hooks[event] = append(dst.Hooks[event], rules...)
 		}
-	}
-	if src.WebSearch != nil {
-		dst.WebSearch = src.WebSearch
-	}
-	if src.Plugins != nil {
-		dst.Plugins = src.Plugins
 	}
 	for name, sp := range src.Providers {
 		if dst.Providers == nil {
@@ -426,21 +400,11 @@ func Merge(dst, src *File) {
 		if dp.credentials == nil {
 			dp.credentials = credentialBindings{}
 		}
-		if sp.BaseURL != "" {
-			dp.BaseURL = sp.BaseURL
-		}
-		if sp.API != "" {
-			dp.API = sp.API
-		}
-		if sp.Model != "" {
-			dp.Model = sp.Model
-		}
-		if sp.InvestigationModel != "" {
-			dp.InvestigationModel = sp.InvestigationModel
-		}
-		if sp.APIKey != "" {
-			dp.APIKey = sp.APIKey
-		}
+		overrideString(&dp.BaseURL, sp.BaseURL)
+		overrideString(&dp.API, sp.API)
+		overrideString(&dp.Model, sp.Model)
+		overrideString(&dp.InvestigationModel, sp.InvestigationModel)
+		overrideString(&dp.APIKey, sp.APIKey)
 		if len(sp.Headers) > 0 {
 			mergedHeaders := map[string]string{}
 			for k, v := range dp.Headers {

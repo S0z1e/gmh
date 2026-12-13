@@ -539,6 +539,16 @@ func evictTierBatch(s *State, maxBytes int, stats *EvictionStats, total int, app
 	return bestEnc, true
 }
 
+func matchingIndices[T any](items []T, match func(T) bool) []int {
+	var idxs []int
+	for i, item := range items {
+		if match(item) {
+			idxs = append(idxs, i)
+		}
+	}
+	return idxs
+}
+
 func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConstraints bool) ([]byte, error) {
 	// Never mask structural validation errors (e.g., duplicate text sources,
 	// invalid digests, bad versions) by evicting historical records.
@@ -550,47 +560,21 @@ func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConst
 	}
 
 	// Tier 1: Artifacts (oldest first).
-	if len(s.Artifacts) > 0 {
-		if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Artifacts),
-			func(base State, k int) State { base.Artifacts = base.Artifacts[k:]; return base },
-			func(e *EvictionStats, k int) { e.Artifacts += k },
-		); ok {
-			return enc, nil
-		}
+	if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Artifacts),
+		func(base State, k int) State { base.Artifacts = base.Artifacts[k:]; return base },
+		func(e *EvictionStats, k int) { e.Artifacts += k },
+	); ok {
+		return enc, nil
 	}
 
-	// Tier 2: Jobs where Status == Done && Delivered (oldest first).
-	deliveredIdxs := make([]int, 0)
-	for i, j := range s.Jobs {
-		if j.Status == Done && j.Delivered {
-			deliveredIdxs = append(deliveredIdxs, i)
-		}
-	}
-	if len(deliveredIdxs) > 0 {
-		if enc, ok := evictTierBatch(s, maxBytes, stats, len(deliveredIdxs),
-			func(base State, k int) State {
-				base.Jobs = dropIndices(base.Jobs, deliveredIdxs[:k])
-				return base
-			},
-			func(e *EvictionStats, k int) { e.Jobs += k },
-		); ok {
-			return enc, nil
-		}
-	}
-
-	// Tier 3: Jobs where Status == Done || Status == Unknown (oldest first).
-	finishedIdxs := make([]int, 0)
-	for i, j := range s.Jobs {
-		if j.Status == Done || j.Status == Unknown {
-			finishedIdxs = append(finishedIdxs, i)
-		}
-	}
-	if len(finishedIdxs) > 0 {
-		if enc, ok := evictTierBatch(s, maxBytes, stats, len(finishedIdxs),
-			func(base State, k int) State {
-				base.Jobs = dropIndices(base.Jobs, finishedIdxs[:k])
-				return base
-			},
+	// Tier 2: Jobs where Status == Done && Delivered; Tier 3: Done || Unknown.
+	for _, pred := range []func(Job) bool{
+		func(j Job) bool { return j.Status == Done && j.Delivered },
+		func(j Job) bool { return j.Status == Done || j.Status == Unknown },
+	} {
+		idxs := matchingIndices(s.Jobs, pred)
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(idxs),
+			func(base State, k int) State { base.Jobs = dropIndices(base.Jobs, idxs[:k]); return base },
 			func(e *EvictionStats, k int) { e.Jobs += k },
 		); ok {
 			return enc, nil
@@ -598,13 +582,11 @@ func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConst
 	}
 
 	// Tier 4: Decisions (oldest first).
-	if len(s.Decisions) > 0 {
-		if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Decisions),
-			func(base State, k int) State { base.Decisions = base.Decisions[k:]; return base },
-			func(e *EvictionStats, k int) { e.Decisions += k },
-		); ok {
-			return enc, nil
-		}
+	if enc, ok := evictTierBatch(s, maxBytes, stats, len(s.Decisions),
+		func(base State, k int) State { base.Decisions = base.Decisions[k:]; return base },
+		func(e *EvictionStats, k int) { e.Decisions += k },
+	); ok {
+		return enc, nil
 	}
 
 	// Tier 5: Compact unresolved failures step-by-step (order & member growth can be non-linear).
@@ -616,23 +598,12 @@ func encodeWithEviction(s *State, maxBytes int, stats *EvictionStats, evictConst
 
 	// Tier 6: Non-active constraints (oldest first), if permitted.
 	if evictConstraints {
-		constraintIdxs := make([]int, 0)
-		for i, c := range s.Constraints {
-			if s.ActiveTask != nil && c == *s.ActiveTask {
-				continue
-			}
-			constraintIdxs = append(constraintIdxs, i)
-		}
-		if len(constraintIdxs) > 0 {
-			if enc, ok := evictTierBatch(s, maxBytes, stats, len(constraintIdxs),
-				func(base State, k int) State {
-					base.Constraints = dropIndices(base.Constraints, constraintIdxs[:k])
-					return base
-				},
-				func(e *EvictionStats, k int) { e.Constraints += k },
-			); ok {
-				return enc, nil
-			}
+		idxs := matchingIndices(s.Constraints, func(c Text) bool { return s.ActiveTask == nil || c != *s.ActiveTask })
+		if enc, ok := evictTierBatch(s, maxBytes, stats, len(idxs),
+			func(base State, k int) State { base.Constraints = dropIndices(base.Constraints, idxs[:k]); return base },
+			func(e *EvictionStats, k int) { e.Constraints += k },
+		); ok {
+			return enc, nil
 		}
 	}
 
