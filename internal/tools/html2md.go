@@ -28,60 +28,49 @@ import (
 
 func htmlToMarkdown(s string) string {
 	c := &mdConv{out: &strings.Builder{}}
-	c.run(mdTokenize(s))
+	c.scan(s)
 	return c.finish()
 }
 
 // ---------------------------------------------------------------------
-// Tokenizer
-
-type mdTokKind int
-
-const (
-	mdText mdTokKind = iota
-	mdStartTag
-	mdEndTag
-)
+// Streaming scanner
 
 type mdToken struct {
-	kind  mdTokKind
 	name  string // lowercased tag name
 	class string
 	href  string
 	src   string
 	alt   string
-	text  string // mdText only
 }
 
-// mdTokenize splits s into tags and text. It is a tolerant scanner,
-// not a parser: it understands quoted attribute values (so a `>`
-// inside quotes does not end the tag), skips comments, and drops
-// <script> and <style> wholesale — those must be skipped here, not
-// in the converter, because their raw content can contain `<` that
-// is not a tag. <head> is dropped the same way, but only when its
-// close tag exists, so a malformed page degrades instead of
-// vanishing. An unclosed <script> or <style> swallows the rest of
-// the document, which is what the HTML spec does too.
-func mdTokenize(s string) []mdToken {
-	var toks []mdToken
+// scan streams tags and text from s directly into c without materializing
+// a token slice. It is a tolerant scanner, not a parser: it understands
+// quoted attribute values (so a `>` inside quotes does not end the tag),
+// skips comments, and drops <script> and <style> wholesale — those must
+// be skipped here because their raw content can contain `<` that is not
+// a tag. <head> is dropped the same way, but only when its close tag
+// exists, so a malformed page degrades instead of vanishing. An unclosed
+// <script> or <style> swallows the rest of the document, which is what
+// the HTML spec does too.
+func (c *mdConv) scan(s string) {
 	i := 0
 	for i < len(s) {
 		lt := strings.IndexByte(s[i:], '<')
 		if lt < 0 {
-			toks = append(toks, mdToken{kind: mdText, text: s[i:]})
+			c.text(s[i:])
 			break
 		}
 		if lt > 0 {
-			toks = append(toks, mdToken{kind: mdText, text: s[i : i+lt]})
+			c.text(s[i : i+lt])
 		}
 		i += lt // s[i] == '<'
 		if i+1 >= len(s) {
-			toks = append(toks, mdToken{kind: mdText, text: "<"})
+			c.text("<")
 			break
 		}
-		c := s[i+1]
+		ch := s[i+1]
 		switch {
-		case c == '!':
+		case ch == '!':
 			if strings.HasPrefix(s[i:], "<!--") {
 				if end := strings.Index(s[i+4:], "-->"); end >= 0 {
 					i += 4 + end + 3
@@ -89,7 +78,7 @@ func mdTokenize(s string) []mdToken {
 				}
 				// Unterminated comment: treat '<' as literal text
 				// rather than swallowing the rest of the page.
-				toks = append(toks, mdToken{kind: mdText, text: "<"})
+				c.text("<")
 				i++
 				continue
 			}
@@ -97,33 +86,37 @@ func mdTokenize(s string) []mdToken {
 				i += end + 1
 				continue
 			}
-			toks = append(toks, mdToken{kind: mdText, text: s[i:]})
+			c.text(s[i:])
 			i = len(s)
-		case c == '/':
+		case ch == '/':
 			name, j := mdReadName(s, i+2)
 			if name == "" {
-				toks = append(toks, mdToken{kind: mdText, text: "<"})
+				c.text("<")
 				i++
 				continue
 			}
 			if end := strings.IndexByte(s[j:], '>'); end >= 0 {
-				toks = append(toks, mdToken{kind: mdEndTag, name: name})
+				c.end(mdToken{name: name})
 				i = j + end + 1
 				continue
 			}
-			toks = append(toks, mdToken{kind: mdText, text: s[i:]})
+			c.text(s[i:])
 			i = len(s)
-		case mdIsLetter(c):
+		case mdIsLetter(ch):
 			tok, j, ok := mdReadTag(s, i)
 			if !ok {
-				toks = append(toks, mdToken{kind: mdText, text: s[i:]})
+				c.text(s[i:])
 				i = len(s)
 				continue
 			}
 			i = j
 			if tok.name == "script" || tok.name == "style" {
+				closeTag := "</script"
+				if tok.name == "style" {
+					closeTag = "</style"
+				}
 				// Raw-text element: skip to the matching close tag.
-				if end := mdIndexFold(s[i:], "</"+tok.name); end >= 0 {
+				if end := mdIndexFold(s[i:], closeTag); end >= 0 {
 					if gt := strings.IndexByte(s[i+end:], '>'); gt >= 0 {
 						i += end + gt + 1
 						continue
@@ -142,14 +135,13 @@ func mdTokenize(s string) []mdToken {
 				// No close tag: fall through and emit the tag; the
 				// converter drops <title>/<meta>/<link> by name.
 			}
-			toks = append(toks, tok)
+			c.start(tok)
 		default:
 			// '<' followed by something that cannot start a tag.
-			toks = append(toks, mdToken{kind: mdText, text: "<"})
+			c.text("<")
 			i++
 		}
 	}
-	return toks
 }
 
 func mdIsLetter(c byte) bool {
@@ -160,13 +152,22 @@ func mdIsLetter(c byte) bool {
 // lowercased with the index just past it.
 func mdReadName(s string, i int) (string, int) {
 	j := i
+	hasUpper := false
 	for j < len(s) {
 		c := s[j]
-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == ':' {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == ':' {
+			j++
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
 			j++
 			continue
 		}
 		break
+	}
+	if !hasUpper {
+		return s[i:j], j
 	}
 	return strings.ToLower(s[i:j]), j
 }
@@ -178,7 +179,7 @@ func mdReadName(s string, i int) (string, int) {
 // tag (the old regex stripper got this wrong).
 func mdReadTag(s string, i int) (mdToken, int, bool) {
 	name, j := mdReadName(s, i+1)
-	tok := mdToken{kind: mdStartTag, name: name}
+	tok := mdToken{name: name}
 	for j < len(s) {
 		for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r') {
 			j++
@@ -357,29 +358,19 @@ func (c *mdConv) blocksOK() bool {
 	return t.kind == mdBufNormal
 }
 
-func (c *mdConv) run(toks []mdToken) {
-	for _, t := range toks {
-		switch t.kind {
-		case mdText:
-			c.text(t.text)
-		case mdStartTag:
-			c.start(t)
-		case mdEndTag:
-			c.end(t)
-		}
-	}
-}
-
 func (c *mdConv) text(s string) {
 	if c.inTitle {
 		return
 	}
+	if strings.IndexByte(s, '&') >= 0 {
+		s = html.UnescapeString(s)
+	}
 	t := c.top()
 	if t.kind == mdBufPre {
-		t.b.WriteString(html.UnescapeString(s))
+		t.b.WriteString(s)
 		return
 	}
-	mdWriteCollapsed(t.b, html.UnescapeString(s))
+	mdWriteCollapsed(t.b, s)
 }
 
 func mdIsSpace(r rune) bool {
@@ -551,7 +542,12 @@ func (c *mdConv) start(t mdToken) {
 			}
 			return
 		}
-		c.top().b.WriteString("![" + alt + "](" + src + ")")
+		b := c.top().b
+		b.WriteString("![")
+		b.WriteString(alt)
+		b.WriteString("](")
+		b.WriteString(src)
+		b.WriteByte(')')
 	case "strong", "b":
 		c.top().b.WriteString("**")
 	case "em", "i":
@@ -645,7 +641,12 @@ func (c *mdConv) end(t mdToken) {
 		if text == "" {
 			return
 		}
-		c.top().b.WriteString("[" + text + "](" + href + ")")
+		b := c.top().b
+		b.WriteByte('[')
+		b.WriteString(text)
+		b.WriteString("](")
+		b.WriteString(href)
+		b.WriteByte(')')
 	case "th", "td":
 		if c.table == nil || len(c.table.rows) == 0 || len(c.stack) == 0 || c.top().kind != mdBufCell {
 			return
@@ -723,7 +724,12 @@ func (c *mdConv) finish() string {
 			continue
 		}
 		if kind == mdBufLink {
-			c.top().b.WriteString("[" + text + "](" + href + ")")
+			b := c.top().b
+		b.WriteByte('[')
+		b.WriteString(text)
+		b.WriteString("](")
+		b.WriteString(href)
+		b.WriteByte(')')
 		} else {
 			c.top().b.WriteString(text)
 		}
