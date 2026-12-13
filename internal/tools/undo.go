@@ -2,13 +2,18 @@ package tools
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 )
 
-const maxUndoTurns = 20
+const (
+	maxUndoTurns      = 20
+	maxUndoFileBytes  = 8 << 20  // 8 MiB per file snapshot
+	maxUndoTotalBytes = 64 << 20 // 64 MiB total across retained turns
+)
 
 type fileSnapshot struct {
 	existed bool
@@ -18,14 +23,16 @@ type fileSnapshot struct {
 
 type turnSnapshot struct {
 	files map[string]fileSnapshot // absPath -> state before first modification in this turn
+	bytes int64
 }
 
 // UndoStack records pre-modification file snapshots grouped by turn so the user
 // can revert the last turn's file changes with /undo.
 type UndoStack struct {
-	mu      sync.Mutex
-	turns   []*turnSnapshot
-	current *turnSnapshot
+	mu         sync.Mutex
+	turns      []*turnSnapshot
+	current    *turnSnapshot
+	totalBytes int64
 }
 
 // BeginTurn starts a new undo turn bucket. Empty turns are discarded when the
@@ -43,15 +50,32 @@ func (u *UndoStack) BeginTurn() {
 func (u *UndoStack) flushCurrentLocked() {
 	if u.current != nil && len(u.current.files) > 0 {
 		u.turns = append(u.turns, u.current)
-		if len(u.turns) > maxUndoTurns {
-			u.turns = u.turns[len(u.turns)-maxUndoTurns:]
-		}
+		u.evictLocked()
+	} else if u.current != nil {
+		u.totalBytes -= u.current.bytes
 	}
 	u.current = nil
 }
 
+func (u *UndoStack) evictLocked() {
+	for len(u.turns) > maxUndoTurns {
+		u.totalBytes -= u.turns[0].bytes
+		u.turns[0] = nil
+		u.turns = u.turns[1:]
+	}
+	for len(u.turns) > 1 && u.totalBytes > maxUndoTotalBytes {
+		u.totalBytes -= u.turns[0].bytes
+		u.turns[0] = nil
+		u.turns = u.turns[1:]
+	}
+	if u.totalBytes < 0 {
+		u.totalBytes = 0
+	}
+}
+
 // RecordBeforeModify captures the file's current state (or absence) if it has
-// not yet been recorded in the active turn.
+// not yet been recorded in the active turn. Symlinks and files exceeding
+// maxUndoFileBytes are skipped to keep snapshots safe and memory-bounded.
 func (u *UndoStack) RecordBeforeModify(absPath string) {
 	if u == nil || absPath == "" {
 		return
@@ -64,18 +88,23 @@ func (u *UndoStack) RecordBeforeModify(absPath string) {
 	if _, seen := u.current.files[absPath]; seen {
 		return
 	}
-	info, err := os.Stat(absPath)
+	info, err := os.Lstat(absPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			u.current.files[absPath] = fileSnapshot{existed: false}
 		}
 		return
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || info.Size() > maxUndoFileBytes {
 		return
 	}
-	data, err := os.ReadFile(absPath)
+	f, err := os.Open(absPath)
 	if err != nil {
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxUndoFileBytes+1))
+	_ = f.Close()
+	if err != nil || int64(len(data)) > maxUndoFileBytes {
 		return
 	}
 	u.current.files[absPath] = fileSnapshot{
@@ -83,6 +112,9 @@ func (u *UndoStack) RecordBeforeModify(absPath string) {
 		mode:    info.Mode().Perm(),
 		data:    data,
 	}
+	u.current.bytes += int64(len(data))
+	u.totalBytes += int64(len(data))
+	u.evictLocked()
 }
 
 // Clear drops all recorded turn snapshots (for example, when switching sessions).
@@ -93,6 +125,7 @@ func (u *UndoStack) Clear() {
 	u.mu.Lock()
 	u.turns = nil
 	u.current = nil
+	u.totalBytes = 0
 	u.mu.Unlock()
 }
 
@@ -123,7 +156,12 @@ func (u *UndoStack) UndoLastTurn() ([]string, error) {
 		return nil, fmt.Errorf("nothing to undo")
 	}
 	last := u.turns[len(u.turns)-1]
+	u.turns[len(u.turns)-1] = nil
 	u.turns = u.turns[:len(u.turns)-1]
+	u.totalBytes -= last.bytes
+	if u.totalBytes < 0 {
+		u.totalBytes = 0
+	}
 	u.mu.Unlock()
 
 	paths := make([]string, 0, len(last.files))
@@ -134,6 +172,9 @@ func (u *UndoStack) UndoLastTurn() ([]string, error) {
 
 	var restored []string
 	for _, p := range paths {
+		if info, lerr := os.Lstat(p); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return restored, fmt.Errorf("refusing to undo through symlink %s", p)
+		}
 		snap := last.files[p]
 		if !snap.existed {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
