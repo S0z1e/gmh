@@ -13,6 +13,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -424,39 +425,70 @@ func EncodeForSummaryStats(s State, maxBytes int) ([]byte, EvictionStats, error)
 	return b, stats, err
 }
 
-func encodeWithinLimit(s *State, maxBytes int) ([]byte, error) {
-	if err := s.validateLimits(); err != nil {
-		return nil, err
-	}
-	b, err := json.Marshal(*s)
-	if err != nil {
-		return nil, err
-	}
-	if len(b) > maxBytes {
-		return nil, fmt.Errorf("checkpoint exceeds %d bytes", maxBytes)
-	}
-	return b, nil
+var encodeBufPool = sync.Pool{
+	New: func() any { return bytes.NewBuffer(make([]byte, 0, 16*1024)) },
 }
 
-// evictTierBatch uses binary search to find the minimal count k in [1, total]
-// of evictions within a strictly monotonic drop tier so the encoded checkpoint
-// fits within maxBytes and MaxEntries/MaxBytes text bounds. This produces the
-// exact same state and EvictionStats as calling evictOneOldest one by one, in
-// O(log N) Encode calls instead of O(N).
+func encodeToScratch(s *State, maxBytes int, dst *[]byte) (int, error) {
+	if err := s.validateLimits(); err != nil {
+		return 0, err
+	}
+	buf := encodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 512*1024 {
+			encodeBufPool.Put(buf)
+		}
+	}()
+	if err := json.NewEncoder(buf).Encode(*s); err != nil {
+		return 0, err
+	}
+	raw := buf.Bytes()
+	if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+		raw = raw[:len(raw)-1]
+	}
+	n := len(raw)
+	if n > maxBytes {
+		return n, fmt.Errorf("checkpoint exceeds %d bytes", maxBytes)
+	}
+	if dst != nil {
+		*dst = append((*dst)[:0], raw...)
+	}
+	return n, nil
+}
+
+func encodeWithinLimit(s *State, maxBytes int) ([]byte, error) {
+	var out []byte
+	if _, err := encodeToScratch(s, maxBytes, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// evictTierBatch uses interpolation-seeded binary search to find the minimal
+// count k in [1, total] of evictions within a strictly monotonic drop tier so
+// the encoded checkpoint fits within maxBytes and MaxEntries/MaxBytes bounds.
+// Produces the exact same state and EvictionStats as calling evictOneOldest
+// one by one, in O(log N) worst-case (and typically ~3) marshals.
 func evictTierBatch(s *State, maxBytes int, stats *EvictionStats, total int, apply func(base State, k int) State, record func(*EvictionStats, int)) ([]byte, bool) {
 	if total <= 0 {
 		return nil, false
 	}
-	// First check whether dropping all items in this tier is sufficient.
-	full := apply(*s, total)
-	if full.Evictions == nil {
-		full.Evictions = &EvictionStats{}
-	} else {
-		cp := *full.Evictions
-		full.Evictions = &cp
+	buildCand := func(k int) State {
+		cand := apply(*s, k)
+		if cand.Evictions == nil {
+			cand.Evictions = &EvictionStats{}
+		} else {
+			cp := *cand.Evictions
+			cand.Evictions = &cp
+		}
+		record(cand.Evictions, k)
+		return cand
 	}
-	record(full.Evictions, total)
-	fullEnc, err := encodeWithinLimit(&full, maxBytes)
+	// First check whether dropping all items in this tier is sufficient.
+	full := buildCand(total)
+	var bestEnc []byte
+	fullBytes, err := encodeToScratch(&full, maxBytes, &bestEnc)
 	if err != nil {
 		// Still doesn't fit even after dropping the whole tier; commit all drops.
 		*s = full
@@ -470,30 +502,34 @@ func evictTierBatch(s *State, maxBytes int, stats *EvictionStats, total int, app
 		if stats != nil {
 			record(stats, 1)
 		}
-		return fullEnc, true
+		return bestEnc, true
 	}
-	// Binary search the smallest k in [1, total] that fits.
+	// Binary search the smallest k in [1, total] that fits, using secant
+	// interpolation whenever byte sizes are available and reusing bestEnc.
 	lo, hi := 1, total
-	bestEnc := fullEnc
 	bestState := full
 	bestK := total
+	loBytes, hiBytes := 0, fullBytes
+	iter := 0
 	for lo < hi {
 		mid := lo + (hi-lo)/2
-		cand := apply(*s, mid)
-		if cand.Evictions == nil {
-			cand.Evictions = &EvictionStats{}
-		} else {
-			cp := *cand.Evictions
-			cand.Evictions = &cp
+		if iter%2 == 1 && loBytes > maxBytes && hiBytes > 0 && loBytes > hiBytes {
+			span := hi - lo
+			est := lo + int(int64(loBytes-maxBytes)*int64(span)/int64(loBytes-hiBytes))
+			if est > lo && est < hi {
+				mid = est
+			}
 		}
-		record(cand.Evictions, mid)
-		if enc, e := encodeWithinLimit(&cand, maxBytes); e == nil {
-			bestEnc = enc
+		iter++
+		cand := buildCand(mid)
+		if n, e := encodeToScratch(&cand, maxBytes, &bestEnc); e == nil {
 			bestState = cand
 			bestK = mid
 			hi = mid
+			hiBytes = n
 		} else {
 			lo = mid + 1
+			loBytes = n
 		}
 	}
 	*s = bestState
@@ -1586,13 +1622,14 @@ func (s State) validateStructure() error {
 			return fmt.Errorf("active task is not a preserved instruction source")
 		}
 	}
-	seen := make(map[string]struct{})
+	type seenKey struct{ kind, key string }
+	seen := make(map[seenKey]struct{}, len(s.Verification)+len(s.Failures)+len(s.Pending)+len(s.Jobs))
 	unique := func(kind, key string) error {
-		key = kind + "\x00" + key
-		if _, ok := seen[key]; ok {
+		k := seenKey{kind: kind, key: key}
+		if _, ok := seen[k]; ok {
 			return fmt.Errorf("duplicate checkpoint %s key", kind)
 		}
-		seen[key] = struct{}{}
+		seen[k] = struct{}{}
 		return nil
 	}
 	for _, e := range s.Verification {
