@@ -129,6 +129,46 @@ func TestHelperMockLSPServer(t *testing.T) {
 					},
 				},
 			})
+		case "textDocument/documentSymbol":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": []map[string]any{
+					{
+						"name":   "Server",
+						"kind":   23,
+						"detail": "struct",
+						"range":  lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 10, Character: 1}},
+						"children": []map[string]any{
+							{
+								"name":  "Greet",
+								"kind":  6,
+								"range": lsp.Range{Start: lsp.Position{Line: 2, Character: 0}, End: lsp.Position{Line: 4, Character: 1}},
+							},
+						},
+					},
+				},
+			})
+		case "workspace/symbol":
+			var p struct {
+				Query string `json:"query"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": []map[string]any{
+					{
+						"name":          "Greet",
+						"kind":          12,
+						"containerName": "Server",
+						"location": map[string]any{
+							"uri":   lsp.PathToURI(os.Getenv("VELORAX_MOCK_LSP_SAMPLE")),
+							"range": lsp.Range{Start: lsp.Position{Line: 0, Character: 5}},
+						},
+					},
+				},
+			})
 		case "shutdown":
 			write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": nil})
 		case "exit":
@@ -154,7 +194,7 @@ func TestLSPManagerAndToolDispatchEndToEnd(t *testing.T) {
 			Args:       []string{"-test.run=^TestHelperMockLSPServer$"},
 			Extensions: []string{".mock"},
 			LanguageID: "mock",
-			Env:        map[string]string{"VELORAX_MOCK_LSP_SERVER": "1"},
+			Env:        map[string]string{"VELORAX_MOCK_LSP_SERVER": "1", "VELORAX_MOCK_LSP_SAMPLE": sample},
 		},
 	})
 	defer mgr.Close()
@@ -198,7 +238,25 @@ func TestLSPManagerAndToolDispatchEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected hover output: %q", res.Text)
 	}
 
-	// 5. Workspace jail rejects path traversal
+	// 5. Document symbols (hierarchical)
+	res, err = exec.Dispatch(ctx, tools.LSPTool, `{"action":"document_symbols","path":"main.mock"}`)
+	if err != nil {
+		t.Fatalf("document_symbols failed: %v", err)
+	}
+	if !strings.Contains(res.Text, "[Struct] Server (L1-11)") || !strings.Contains(res.Text, "  [Method] Greet (L3-5)") {
+		t.Fatalf("unexpected document_symbols output: %q", res.Text)
+	}
+
+	// 6. Workspace symbols
+	res, err = exec.Dispatch(ctx, tools.LSPTool, `{"action":"workspace_symbols","path":"main.mock","query":"Greet"}`)
+	if err != nil {
+		t.Fatalf("workspace_symbols failed: %v", err)
+	}
+	if !strings.Contains(res.Text, "main.mock:1 [Function] Server.Greet") {
+		t.Fatalf("unexpected workspace_symbols output: %q", res.Text)
+	}
+
+	// 7. Workspace jail rejects path traversal
 	if _, err := exec.Dispatch(ctx, tools.LSPTool, `{"action":"diagnostics","path":"../escape.mock"}`); err == nil {
 		t.Fatal("expected workspace escape error")
 	}

@@ -167,9 +167,10 @@ func (m *Manager) clientFor(ctx context.Context, absPath string) (*Client, strin
 	return c, langID, nil
 }
 
-// Query executes one LSP action ("diagnostics", "definition", "references", "hover")
-// on absPath (line and character are 1-based).
-func (m *Manager) Query(ctx context.Context, action, absPath string, line, character int) (string, error) {
+// Query executes one LSP action ("diagnostics", "definition", "references",
+// "hover", "document_symbols", "workspace_symbols") on absPath (line and
+// character are 1-based; query filters workspace_symbols).
+func (m *Manager) Query(ctx context.Context, action, absPath string, line, character int, query string) (string, error) {
 	if real, err := filepath.EvalSymlinks(absPath); err == nil {
 		absPath = real
 	}
@@ -240,9 +241,88 @@ func (m *Manager) Query(ctx context.Context, action, absPath string, line, chara
 		}
 		return text, nil
 
+	case "document_symbols":
+		syms, err := client.DocumentSymbols(ctx, absPath, langID)
+		if err != nil {
+			return "", err
+		}
+		if len(syms) == 0 {
+			return fmt.Sprintf("No symbols found in %s.", m.relPath(absPath)), nil
+		}
+		return formatDocumentSymbols(syms, 100), nil
+
+	case "workspace_symbols":
+		syms, err := client.WorkspaceSymbols(ctx, query)
+		if err != nil {
+			return "", err
+		}
+		if len(syms) == 0 {
+			return fmt.Sprintf("No workspace symbols matching %q.", query), nil
+		}
+		return m.formatWorkspaceSymbols(syms, 50), nil
+
 	default:
 		return "", fmt.Errorf("unsupported lsp action %q", action)
 	}
+}
+
+func formatDocumentSymbols(syms []Symbol, limit int) string {
+	var b strings.Builder
+	count := 0
+	truncated := false
+	var walk func(list []Symbol, depth int)
+	walk = func(list []Symbol, depth int) {
+		for _, s := range list {
+			if count >= limit {
+				truncated = true
+				return
+			}
+			count++
+			if depth > 0 {
+				b.WriteString(strings.Repeat("  ", depth))
+			}
+			startLine := s.Range.Start.Line + 1
+			endLine := s.Range.End.Line + 1
+			detail := ""
+			if strings.TrimSpace(s.Detail) != "" {
+				detail = " — " + strings.TrimSpace(s.Detail)
+			}
+			if endLine > startLine {
+				fmt.Fprintf(&b, "[%s] %s (L%d-%d)%s\n", symbolKindName(s.Kind), s.Name, startLine, endLine, detail)
+			} else {
+				fmt.Fprintf(&b, "[%s] %s (L%d)%s\n", symbolKindName(s.Kind), s.Name, startLine, detail)
+			}
+			if len(s.Children) > 0 {
+				walk(s.Children, depth+1)
+			}
+		}
+	}
+	walk(syms, 0)
+	if truncated {
+		fmt.Fprintf(&b, "... (truncated at %d symbols)", limit)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (m *Manager) formatWorkspaceSymbols(syms []Symbol, limit int) string {
+	var b strings.Builder
+	shown := min(len(syms), limit)
+	for i := 0; i < shown; i++ {
+		s := syms[i]
+		name := s.Name
+		if s.ContainerName != "" {
+			name = s.ContainerName + "." + name
+		}
+		loc := ""
+		if s.URI != "" {
+			loc = fmt.Sprintf("%s:%d ", m.relPath(URIToPath(s.URI)), s.Range.Start.Line+1)
+		}
+		fmt.Fprintf(&b, "%s[%s] %s\n", loc, symbolKindName(s.Kind), name)
+	}
+	if len(syms) > limit {
+		fmt.Fprintf(&b, "... and %d more symbols", len(syms)-limit)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (m *Manager) relPath(absPath string) string {

@@ -514,6 +514,43 @@ func (c *Client) Hover(ctx context.Context, absPath, languageID string, line1, c
 	return decodeHover(raw), nil
 }
 
+// Symbol represents a normalized LSP DocumentSymbol or SymbolInformation.
+type Symbol struct {
+	Name          string
+	Kind          int
+	Detail        string
+	ContainerName string
+	URI           string
+	Range         Range
+	Children      []Symbol
+}
+
+// DocumentSymbols returns the outline of symbols defined in absPath.
+func (c *Client) DocumentSymbols(ctx context.Context, absPath, languageID string) ([]Symbol, error) {
+	uri, _, err := c.SyncFile(absPath, languageID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := c.call(ctx, "textDocument/documentSymbol", map[string]any{
+		"textDocument": map[string]string{"uri": uri},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeSymbols(raw, uri), nil
+}
+
+// WorkspaceSymbols searches workspace-wide symbols matching query.
+func (c *Client) WorkspaceSymbols(ctx context.Context, query string) ([]Symbol, error) {
+	raw, err := c.call(ctx, "workspace/symbol", map[string]any{
+		"query": query,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeSymbols(raw, ""), nil
+}
+
 // Close shuts down the language server cleanly.
 // Alive reports whether the language server subprocess is still running.
 func (c *Client) Alive() bool {
@@ -551,6 +588,76 @@ func (c *Client) Close() error {
 		_ = c.cmd.Wait()
 	})
 	return nil
+}
+
+type rawSymbol struct {
+	Name           string      `json:"name"`
+	Kind           int         `json:"kind"`
+	Detail         string      `json:"detail"`
+	ContainerName  string      `json:"containerName"`
+	Range          Range       `json:"range"`
+	SelectionRange Range       `json:"selectionRange"`
+	Location       *Location   `json:"location"`
+	Children       []rawSymbol `json:"children"`
+}
+
+func decodeSymbols(raw json.RawMessage, defaultURI string) []Symbol {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var items []rawSymbol
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	return convertRawSymbols(items, defaultURI)
+}
+
+func convertRawSymbols(items []rawSymbol, defaultURI string) []Symbol {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]Symbol, 0, len(items))
+	for _, it := range items {
+		if it.Name == "" {
+			continue
+		}
+		uri := defaultURI
+		rng := it.Range
+		if it.Location != nil {
+			if it.Location.URI != "" {
+				uri = it.Location.URI
+			}
+			rng = it.Location.Range
+		} else if rng == (Range{}) {
+			rng = it.SelectionRange
+		}
+		out = append(out, Symbol{
+			Name:          it.Name,
+			Kind:          it.Kind,
+			Detail:        it.Detail,
+			ContainerName: it.ContainerName,
+			URI:           uri,
+			Range:         rng,
+			Children:      convertRawSymbols(it.Children, defaultURI),
+		})
+	}
+	return out
+}
+
+func symbolKindName(kind int) string {
+	names := [...]string{
+		1: "File", 2: "Module", 3: "Namespace", 4: "Package", 5: "Class",
+		6: "Method", 7: "Property", 8: "Field", 9: "Constructor", 10: "Enum",
+		11: "Interface", 12: "Function", 13: "Variable", 14: "Constant", 15: "String",
+		16: "Number", 17: "Boolean", 18: "Array", 19: "Object", 20: "Key",
+		21: "Null", 22: "EnumMember", 23: "Struct", 24: "Event", 25: "Operator",
+		26: "TypeParameter",
+	}
+	if kind >= 1 && kind < len(names) && names[kind] != "" {
+		return names[kind]
+	}
+	return "Symbol"
 }
 
 func decodeLocations(raw json.RawMessage) ([]Location, error) {

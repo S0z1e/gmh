@@ -739,7 +739,7 @@ type MemoryArgs struct {
 
 // LSPRunner queries language servers for semantic code intelligence.
 type LSPRunner interface {
-	Query(ctx context.Context, action, absPath string, line, character int) (string, error)
+	Query(ctx context.Context, action, absPath string, line, character int, query string) (string, error)
 }
 
 // LSPArgs are the arguments for the lsp tool.
@@ -748,6 +748,7 @@ type LSPArgs struct {
 	Path      string `json:"path"`
 	Line      int    `json:"line,omitempty"`
 	Character int    `json:"character,omitempty"`
+	Query     string `json:"query,omitempty"`
 }
 
 // MCPRunner executes tools provided by connected MCP servers.
@@ -947,7 +948,7 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		if err != nil {
 			return ToolResult{}, err
 		}
-		out, err := e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character)
+		out, err := e.LSP.Query(ctx, a.Action, absPath, a.Line, a.Character, a.Query)
 		return ToolResult{Text: out}, err
 	case MemoryTool:
 		a, err := decodeToolArgs[MemoryArgs](name, argsJSON)
