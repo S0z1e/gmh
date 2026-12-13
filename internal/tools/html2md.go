@@ -728,26 +728,34 @@ func (c *mdConv) finish() string {
 			c.top().b.WriteString(text)
 		}
 	}
-	var lines []string
-	for _, l := range strings.Split(c.out.String(), "\n") {
-		lines = append(lines, strings.TrimRight(l, " \t"))
-	}
-	// Collapse runs of blank lines to one.
-	var out []string
+	raw := c.out.String()
+	var res strings.Builder
+	res.Grow(len(raw))
 	blank := false
-	for _, l := range lines {
-		if strings.TrimSpace(l) == "" {
-			if !blank && len(out) > 0 {
-				out = append(out, "")
+	hasContent := false
+	for len(raw) > 0 {
+		var line string
+		if nl := strings.IndexByte(raw, '\n'); nl >= 0 {
+			line, raw = raw[:nl], raw[nl+1:]
+		} else {
+			line, raw = raw, ""
+		}
+		line = strings.TrimRight(line, " \t")
+		if strings.TrimSpace(line) == "" {
+			if hasContent {
+				blank = true
 			}
-			blank = true
 			continue
 		}
+		if hasContent {
+			res.WriteByte('\n')
+			if blank {
+				res.WriteByte('\n')
+			}
+		}
+		res.WriteString(line)
+		hasContent = true
 		blank = false
-		out = append(out, l)
 	}
-	for len(out) > 0 && out[len(out)-1] == "" {
-		out = out[:len(out)-1]
-	}
-	return strings.Join(out, "\n")
+	return res.String()
 }
