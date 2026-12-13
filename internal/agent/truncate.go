@@ -18,13 +18,17 @@ const prunedToolResultPlaceholder = "[earlier tool output pruned to save context
 func truncateToolResults(msgs []llm.Message, maxChars int) []llm.Message {
 	out := make([]llm.Message, len(msgs))
 	copy(out, msgs)
-	for i, m := range msgs {
-		if m.Role != "tool" {
+	truncateToolResultsInPlace(out, maxChars)
+	return out
+}
+
+func truncateToolResultsInPlace(msgs []llm.Message, maxChars int) {
+	for i := range msgs {
+		if msgs[i].Role != "tool" {
 			continue
 		}
-		out[i].Content = capText(m.Content, maxChars)
+		msgs[i].Content = capText(msgs[i].Content, maxChars)
 	}
-	return out
 }
 
 // capText bounds s to max chars, keeping head + tail with a marker.

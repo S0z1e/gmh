@@ -310,7 +310,17 @@ func estimatePromptTokens(msgs []llm.Message, defs []llm.ToolDef) int {
 }
 
 func (c *Config) promptView(msgs []llm.Message) []llm.Message {
-	out := truncateToolResults(stoppedResultsView(session.RepairToolBatches(msgs)), toolResultMaxChars)
+	out := stoppedResultsView(session.RepairToolBatches(msgs))
+	truncateToolResultsInPlace(out, toolResultMaxChars)
+	return c.decoratePromptView(out)
+}
+
+func (c *Config) promptViewRepaired(repaired []llm.Message) []llm.Message {
+	out := truncateToolResults(stoppedResultsView(repaired), toolResultMaxChars)
+	return c.decoratePromptView(out)
+}
+
+func (c *Config) decoratePromptView(out []llm.Message) []llm.Message {
 	for i := range out {
 		switch out[i].Kind {
 		case "checkpoint":
@@ -435,16 +445,15 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	if err != nil {
 		return nil, false
 	}
-	view := truncateToolResults(out, toolResultMaxChars)
 	newestBatch := -1
-	for i := len(view) - 1; i >= 0; i-- {
-		if view[i].Role == "assistant" && len(view[i].ToolCalls) > 0 {
+	for i := len(out) - 1; i >= 0; i-- {
+		if out[i].Role == "assistant" && len(out[i].ToolCalls) > 0 {
 			newestBatch = i
 			break
 		}
 	}
 	target := c.contextBudget() * 3 / 5
-	pv := c.promptView(out)
+	pv := c.promptViewRepaired(out)
 	totalBytes, totalImages := estimatePromptStats(pv, defs)
 	tokensFor := func(nBytes int) int {
 		estimated := (nBytes+2)/3 + totalImages*2048
@@ -457,26 +466,25 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 	fits := receiptsChanged && tokensFor(totalBytes) <= target
 	callNames := make(map[string]string)
 	for i := 0; !fits && i < newestBatch; i++ {
-		for _, call := range view[i].ToolCalls {
+		for _, call := range out[i].ToolCalls {
 			callNames[call.ID] = call.Function.Name
 		}
 		stoppedFailure := false
-		for _, completed := range view[i].Observation.JobCompletions() {
+		for _, completed := range out[i].Observation.JobCompletions() {
 			stoppedFailure = stoppedFailure || completed.Failure != nil || completed.Job.Error != ""
 		}
-		if view[i].Role != "tool" || view[i].ToolError || view[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[view[i].ToolCallID] == "ask_user" || len(view[i].Content) <= len(prunedToolResultPlaceholder) {
+		if out[i].Role != "tool" || out[i].ToolError || out[i].Kind == session.SubtaskResultKind || stoppedFailure || callNames[out[i].ToolCallID] == "ask_user" || len(out[i].Content) <= len(prunedToolResultPlaceholder) {
 			continue
 		}
-		view[i].Content = prunedToolResultPlaceholder
 		out[i].Content = prunedToolResultPlaceholder
-		if i < len(pv) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID {
+		if len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID {
 			totalBytes += len(prunedToolResultPlaceholder) - len(pv[i].Content)
 			pv[i].Content = prunedToolResultPlaceholder
 			if tokensFor(totalBytes) <= target {
-				fits = c.contextTokens(c.promptView(out), defs) <= target
+				fits = c.contextTokens(pv, defs) <= target
 			}
 		} else {
-			fits = c.contextTokens(c.promptView(out), defs) <= target
+			fits = c.contextTokens(c.promptViewRepaired(out), defs) <= target
 		}
 	}
 	if !fits || c.Session != nil && !session.CheckpointFits(out) {
