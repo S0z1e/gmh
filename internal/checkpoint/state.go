@@ -272,21 +272,28 @@ func MergeUnbounded(previous State, d Delta) (State, error) {
 	return mergeValidatedWithStats(previous, d, false, true, nil)
 }
 
+// MergeUnboundedInPlace mutates s directly with d without enforcing
+// checkpoint-wide entry or byte bounds. Callers must own s exclusively
+// (or clone it first when retaining a prior snapshot).
+func MergeUnboundedInPlace(s *State, d Delta) error {
+	if s.Version == 0 {
+		if s.ActiveTask != nil || len(s.Constraints)+len(s.Decisions)+len(s.Verification)+len(s.Failures)+len(s.Pending)+len(s.Jobs)+len(s.Artifacts) != 0 {
+			return fmt.Errorf("unversioned checkpoint contains state")
+		}
+		s.Version = Version
+	}
+	if err := d.validate(false); err != nil {
+		return err
+	}
+	return applyDeltaInPlace(s, d)
+}
+
 // MergeUnboundedBatch applies a slice of deltas onto previous in a single clone,
 // avoiding O(N^2) intermediate slice copies when folding many deltas.
 func MergeUnboundedBatch(previous State, deltas []Delta) (State, error) {
-	if previous.Version == 0 {
-		if previous.ActiveTask != nil || len(previous.Constraints)+len(previous.Decisions)+len(previous.Verification)+len(previous.Failures)+len(previous.Pending)+len(previous.Jobs)+len(previous.Artifacts) != 0 {
-			return State{}, fmt.Errorf("unversioned checkpoint contains state")
-		}
-		previous.Version = Version
-	}
 	out := Clone(previous)
 	for _, d := range deltas {
-		if err := d.validate(false); err != nil {
-			return State{}, err
-		}
-		if err := applyDeltaInPlace(&out, d); err != nil {
+		if err := MergeUnboundedInPlace(&out, d); err != nil {
 			return State{}, err
 		}
 	}

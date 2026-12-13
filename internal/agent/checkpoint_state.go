@@ -320,8 +320,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 				}
 				// Fold completion order before the stop acknowledgement. A
 				// prior success must not resolve a later job's failure.
-				state, err = checkpoint.MergeUnbounded(state, outcome)
-				if err != nil {
+				if err = checkpoint.MergeUnboundedInPlace(&state, outcome); err != nil {
 					return
 				}
 			}
@@ -378,8 +377,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 				}
 			}
 		}
-		state, err = checkpoint.MergeUnbounded(state, d)
-		if err != nil {
+		if err = checkpoint.MergeUnboundedInPlace(&state, d); err != nil {
 			return
 		}
 	}
@@ -401,8 +399,7 @@ func (c *Config) compactStateWithStats(history []llm.Message) (state, beforeTask
 			jobs = append(jobs, current)
 		}
 	}
-	state, err = checkpoint.MergeUnbounded(state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true})
-	if err != nil {
+	if err = checkpoint.MergeUnboundedInPlace(&state, checkpoint.Delta{Jobs: jobs, RefreshJobs: true}); err != nil {
 		return
 	}
 	if hasCheckpointFacts(beforeTask) {
