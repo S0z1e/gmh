@@ -214,9 +214,17 @@ func (c *Client) readLoop() {
 	}
 }
 
+const (
+	maxLSPFrameBytes  = 32 << 20
+	maxLSPHeaderLines = 64
+)
+
 func readFrame(r *bufio.Reader) ([]byte, error) {
 	contentLen := -1
-	for {
+	for lines := 0; ; lines++ {
+		if lines > maxLSPHeaderLines {
+			return nil, fmt.Errorf("too many LSP headers (max %d)", maxLSPHeaderLines)
+		}
 		line, err := r.ReadString('\n')
 		if err != nil {
 			return nil, err
@@ -227,7 +235,7 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 		}
 		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Content-Length") {
 			n, err := strconv.Atoi(strings.TrimSpace(v))
-			if err != nil || n < 0 {
+			if err != nil || n < 0 || n > maxLSPFrameBytes {
 				return nil, fmt.Errorf("invalid Content-Length %q", v)
 			}
 			contentLen = n

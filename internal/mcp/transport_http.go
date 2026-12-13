@@ -105,11 +105,29 @@ func (t *HTTPTransport) Send(ctx context.Context, req jsonRPCRequest) (jsonRPCRe
 	return rpcResp, nil
 }
 
+const maxMCPHTTPBytes = 16 << 20
+
+var mcpSSEBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
 func parseSSEResponse(r io.Reader, wantID int64) (jsonRPCResponse, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64<<10), 16<<20)
+	bp := mcpSSEBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bp) <= 256<<10 {
+			*bp = (*bp)[:cap(*bp)]
+			mcpSSEBufPool.Put(bp)
+		}
+	}()
+	limited := io.LimitReader(r, maxMCPHTTPBytes+1)
+	sc := bufio.NewScanner(limited)
+	sc.Buffer(*bp, maxMCPHTTPBytes)
 	var dataLines []string
 	var fallback *jsonRPCResponse
+	var totalBytes int64
 
 	flush := func() (*jsonRPCResponse, bool) {
 		if len(dataLines) == 0 {
@@ -133,6 +151,10 @@ func parseSSEResponse(r io.Reader, wantID int64) (jsonRPCResponse, error) {
 
 	for sc.Scan() {
 		line := sc.Text()
+		totalBytes += int64(len(line)) + 1
+		if totalBytes > maxMCPHTTPBytes {
+			return jsonRPCResponse{}, fmt.Errorf("mcp sse response exceeds %d bytes", maxMCPHTTPBytes)
+		}
 		if line == "" {
 			if matched, ok := flush(); ok {
 				return *matched, nil
