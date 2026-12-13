@@ -1,4 +1,9 @@
 .env
 /harness
+/velorax
+/velorax-eval
+/velorax-package
+*.test
+*.prof
 /tmp/
 .agents/plugins/*/data/
