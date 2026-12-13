@@ -160,6 +160,7 @@ func (r *Runner) Run(ctx context.Context, p Payload) (string, error) {
 		} else {
 			cmd = exec.CommandContext(hctx, "sh", "-c", rule.command)
 		}
+		configureHookCmd(cmd)
 		if r.Workspace != "" {
 			cmd.Dir = r.Workspace
 		}

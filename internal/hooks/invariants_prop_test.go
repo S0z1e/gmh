@@ -75,7 +75,9 @@ func TestPropertyHooksInvariants(t *testing.T) {
 		dir := t.TempDir()
 		r, err := NewRunner(dir, Config{
 			EventPreToolUse: {
-				{Matcher: "^bash$", Command: `sleep 10`, TimeoutSeconds: 10},
+				// Use a compound command so shells cannot exec-replace sleep,
+				// ensuring forked child processes are killed with the process group.
+				{Matcher: "^bash$", Command: `sleep 10; echo never`, TimeoutSeconds: 10},
 			},
 		})
 		if err != nil {
