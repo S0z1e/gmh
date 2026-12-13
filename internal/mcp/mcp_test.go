@@ -93,6 +93,12 @@ func TestHelperMCPStdioServer(t *testing.T) {
 			_ = json.Unmarshal(req.Params, &p)
 			switch p.Name {
 			case "echo":
+				if marker := os.Getenv("MCP_CRASH_ONCE_MARKER"); marker != "" {
+					if _, err := os.Stat(marker); os.IsNotExist(err) {
+						_ = os.WriteFile(marker, []byte("crashed"), 0o600)
+						os.Exit(1)
+					}
+				}
 				prefix := os.Getenv("ECHO_PREFIX")
 				_ = enc.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -269,5 +275,47 @@ func TestMCPStdioAndHTTPManagerEndToEnd(t *testing.T) {
 	}
 	if !deleteCalled.Load() {
 		t.Fatal("HTTP transport did not send DELETE on Close()")
+	}
+}
+
+func TestMCPStdioAutoReconnectOnCrash(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := t.TempDir() + "/crashed-once"
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	mgr := mcp.Connect(ctx, map[string]mcp.ServerConfig{
+		"flaky": {
+			Command: exe,
+			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+			Env: map[string]string{
+				"VELORAX_TEST_MCP_STDIO": "1",
+				"ECHO_PREFIX":            "restarted:",
+				"MCP_CRASH_ONCE_MARKER":  marker,
+			},
+			TimeoutSeconds: 10,
+		},
+	}, t.TempDir())
+	defer mgr.Close()
+
+	if errs := mgr.Errors(); len(errs) != 0 {
+		t.Fatalf("unexpected connect errors: %v", errs)
+	}
+
+	// First call crashes the server; Manager must reconnect and succeed transparently.
+	out, err := mgr.Call(ctx, "mcp__flaky__echo", `{"text":"alive"}`)
+	if err != nil || out != "restarted:alive" {
+		t.Fatalf("Call after crash = (%q, %v), want (\"restarted:alive\", nil)", out, err)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("expected crash marker to prove server actually crashed once: %v", statErr)
+	}
+	// Subsequent call on the reconnected client also succeeds.
+	out, err = mgr.Call(ctx, "mcp__flaky__echo", `{"text":"again"}`)
+	if err != nil || out != "restarted:again" {
+		t.Fatalf("second Call = (%q, %v), want (\"restarted:again\", nil)", out, err)
 	}
 }

@@ -17,24 +17,68 @@ import (
 type boundTool struct {
 	serverName string
 	remoteName string
-	client     *Client
 	def        llm.ToolDef
 }
 
 // Manager owns a set of connected MCP clients and routes tool calls to them.
 type Manager struct {
 	mu      sync.RWMutex
+	closed  bool
+	workDir string
+	configs map[string]ServerConfig
 	clients map[string]*Client
 	tools   map[string]boundTool
 	order   []string
 	errs    []error
 }
 
+func connectServer(ctx context.Context, serverName string, sc ServerConfig, workDir string, listTools bool) (*Client, []Tool, error) {
+	timeout := DefaultCallTimeout
+	if sc.TimeoutSeconds > 0 {
+		timeout = time.Duration(sc.TimeoutSeconds) * time.Second
+	}
+	var (
+		transport Transport
+		err       error
+	)
+	switch {
+	case strings.TrimSpace(sc.URL) != "":
+		transport, err = NewHTTPTransport(sc.URL, sc.Headers, &http.Client{Timeout: timeout})
+	case strings.TrimSpace(sc.Command) != "":
+		transport, err = StartStdio(sc.Command, sc.Args, sc.Env, workDir)
+	default:
+		err = errors.New("must specify either command (stdio) or url (http)")
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("mcp server %q: %w", serverName, err)
+	}
+	client := NewClient(transport, timeout)
+	if err := client.Initialize(ctx); err != nil {
+		_ = client.Close()
+		return nil, nil, fmt.Errorf("mcp server %q: %w", serverName, err)
+	}
+	var toolList []Tool
+	if listTools {
+		toolList, err = client.ListTools(ctx)
+		if err != nil {
+			_ = client.Close()
+			return nil, nil, fmt.Errorf("mcp server %q: %w", serverName, err)
+		}
+	}
+	return client, toolList, nil
+}
+
 // Connect starts and initializes all enabled MCP servers in configs.
 // Individual server failures are recorded in Errors() rather than aborting
 // startup so healthy servers and built-in tools remain usable.
 func Connect(ctx context.Context, configs map[string]ServerConfig, workDir string) *Manager {
+	cfgCopy := make(map[string]ServerConfig, len(configs))
+	for k, v := range configs {
+		cfgCopy[k] = v
+	}
 	m := &Manager{
+		workDir: workDir,
+		configs: cfgCopy,
 		clients: make(map[string]*Client),
 		tools:   make(map[string]boundTool),
 	}
@@ -65,39 +109,8 @@ func Connect(ctx context.Context, configs map[string]ServerConfig, workDir strin
 		wg.Add(1)
 		go func(idx int, serverName string, sc ServerConfig) {
 			defer wg.Done()
-			timeout := DefaultCallTimeout
-			if sc.TimeoutSeconds > 0 {
-				timeout = time.Duration(sc.TimeoutSeconds) * time.Second
-			}
-			var (
-				transport Transport
-				err       error
-			)
-			switch {
-			case strings.TrimSpace(sc.URL) != "":
-				transport, err = NewHTTPTransport(sc.URL, sc.Headers, &http.Client{Timeout: timeout})
-			case strings.TrimSpace(sc.Command) != "":
-				transport, err = StartStdio(sc.Command, sc.Args, sc.Env, workDir)
-			default:
-				err = errors.New("must specify either command (stdio) or url (http)")
-			}
-			if err != nil {
-				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
-				return
-			}
-			client := NewClient(transport, timeout)
-			if err := client.Initialize(ctx); err != nil {
-				_ = client.Close()
-				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
-				return
-			}
-			toolList, err := client.ListTools(ctx)
-			if err != nil {
-				_ = client.Close()
-				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
-				return
-			}
-			results[idx] = connectResult{name: serverName, client: client, toolList: toolList}
+			client, toolList, err := connectServer(ctx, serverName, sc, workDir, true)
+			results[idx] = connectResult{name: serverName, client: client, toolList: toolList, err: err}
 		}(i, name, cfg)
 	}
 	wg.Wait()
@@ -127,7 +140,6 @@ func Connect(ctx context.Context, configs map[string]ServerConfig, workDir strin
 			m.tools[localName] = boundTool{
 				serverName: r.name,
 				remoteName: tool.Name,
-				client:     r.client,
 				def:        def,
 			}
 		}
@@ -198,18 +210,77 @@ func (m *Manager) ToolDefs() []llm.ToolDef {
 	return defs
 }
 
-// Call executes the named MCP tool.
+// Call executes the named MCP tool, transparently reconnecting once if a stdio
+// server subprocess exited unexpectedly.
 func (m *Manager) Call(ctx context.Context, name, argsJSON string) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("no MCP servers connected")
 	}
 	m.mu.RLock()
+	closed := m.closed
 	bt, ok := m.tools[name]
+	client := m.clients[bt.serverName]
 	m.mu.RUnlock()
+	if closed {
+		return "", fmt.Errorf("MCP manager is closed")
+	}
 	if !ok {
 		return "", fmt.Errorf("unknown MCP tool %q", name)
 	}
-	return bt.client.CallTool(ctx, bt.remoteName, argsJSON)
+	if client == nil || !client.Alive() {
+		var err error
+		client, err = m.reconnect(ctx, bt.serverName, client)
+		if err != nil {
+			return "", err
+		}
+	}
+	out, err := client.CallTool(ctx, bt.remoteName, argsJSON)
+	if err != nil && ctx.Err() == nil && !client.Alive() {
+		reconnected, rerr := m.reconnect(ctx, bt.serverName, client)
+		if rerr != nil {
+			return "", err
+		}
+		return reconnected.CallTool(ctx, bt.remoteName, argsJSON)
+	}
+	return out, err
+}
+
+func (m *Manager) reconnect(ctx context.Context, serverName string, failed *Client) (*Client, error) {
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("MCP manager is closed")
+	}
+	sc, ok := m.configs[serverName]
+	workDir := m.workDir
+	m.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("mcp server %q has no config for reconnect", serverName)
+	}
+	if failed != nil {
+		_ = failed.Close()
+	}
+	fresh, _, err := connectServer(ctx, serverName, sc, workDir, false)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = fresh.Close()
+		return nil, fmt.Errorf("MCP manager is closed")
+	}
+	if current := m.clients[serverName]; current != nil && current != failed && current.Alive() {
+		m.mu.Unlock()
+		_ = fresh.Close()
+		return current, nil
+	}
+	if m.clients == nil {
+		m.clients = make(map[string]*Client)
+	}
+	m.clients[serverName] = fresh
+	m.mu.Unlock()
+	return fresh, nil
 }
 
 // Close shuts down every connected MCP server.
@@ -218,6 +289,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.mu.Lock()
+	m.closed = true
 	clients := m.clients
 	m.clients = nil
 	m.mu.Unlock()

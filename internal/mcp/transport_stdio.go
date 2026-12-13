@@ -191,6 +191,17 @@ func (t *StdioTransport) Notify(_ context.Context, method string, params any) er
 	})
 }
 
+// Alive reports whether the stdio subprocess transport is still open.
+func (t *StdioTransport) Alive() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	alive := !t.closed
+	t.mu.Unlock()
+	return alive
+}
+
 func (t *StdioTransport) Close() error {
 	t.closeOnce.Do(func() {
 		t.mu.Lock()

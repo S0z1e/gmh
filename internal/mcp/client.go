@@ -84,6 +84,17 @@ func NewClient(transport Transport, timeout time.Duration) *Client {
 	return &Client{transport: transport, timeout: timeout}
 }
 
+// Alive reports whether the underlying transport is still healthy.
+func (c *Client) Alive() bool {
+	if c == nil || c.transport == nil {
+		return false
+	}
+	if probe, ok := c.transport.(interface{ Alive() bool }); ok {
+		return probe.Alive()
+	}
+	return true
+}
+
 func (c *Client) call(ctx context.Context, method string, params any, out any) error {
 	callCtx := ctx
 	var cancel context.CancelFunc
