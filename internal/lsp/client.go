@@ -88,6 +88,7 @@ type Client struct {
 	closed    bool
 	closeErr  error
 	doneCh    chan struct{}
+	closeOnce sync.Once
 
 	docsMu sync.Mutex
 	docs   map[string]*openDoc
@@ -514,21 +515,41 @@ func (c *Client) Hover(ctx context.Context, absPath, languageID string, line1, c
 }
 
 // Close shuts down the language server cleanly.
-func (c *Client) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = c.call(ctx, "shutdown", nil)
-	_ = c.notify("exit", nil)
-	_ = c.stdin.Close()
+// Alive reports whether the language server subprocess is still running.
+func (c *Client) Alive() bool {
+	if c == nil {
+		return false
+	}
 	select {
 	case <-c.doneCh:
-	case <-time.After(1 * time.Second):
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
-		}
-		<-c.doneCh
+		return false
+	default:
+		return true
 	}
-	_ = c.cmd.Wait()
+}
+
+func (c *Client) Close() error {
+	if c == nil {
+		return nil
+	}
+	c.closeOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.call(ctx, "shutdown", nil)
+		_ = c.notify("exit", nil)
+		c.writeMu.Lock()
+		_ = c.stdin.Close()
+		c.writeMu.Unlock()
+		select {
+		case <-c.doneCh:
+		case <-time.After(1 * time.Second):
+			if c.cmd.Process != nil {
+				_ = c.cmd.Process.Kill()
+			}
+			<-c.doneCh
+		}
+		_ = c.cmd.Wait()
+	})
 	return nil
 }
 

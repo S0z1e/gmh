@@ -22,11 +22,12 @@ type StdioTransport struct {
 
 	writeMu sync.Mutex
 
-	mu      sync.Mutex
-	pending map[int64]chan jsonRPCResponse
-	closed  bool
-	readErr error
-	done    chan struct{}
+	mu        sync.Mutex
+	pending   map[int64]chan jsonRPCResponse
+	closed    bool
+	readErr   error
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // StartStdio spawns command with args and extraEnv (expanding $VAR references
@@ -191,17 +192,20 @@ func (t *StdioTransport) Notify(_ context.Context, method string, params any) er
 }
 
 func (t *StdioTransport) Close() error {
-	t.mu.Lock()
-	already := t.closed
-	t.closed = true
-	t.mu.Unlock()
-	_ = t.stdin.Close()
-	if !already && t.cmd != nil && t.cmd.Process != nil {
-		_ = t.cmd.Process.Kill()
-	}
-	if t.cmd != nil {
-		_ = t.cmd.Wait()
-	}
-	<-t.done
+	t.closeOnce.Do(func() {
+		t.mu.Lock()
+		t.closed = true
+		t.mu.Unlock()
+		t.writeMu.Lock()
+		_ = t.stdin.Close()
+		t.writeMu.Unlock()
+		if t.cmd != nil && t.cmd.Process != nil {
+			_ = t.cmd.Process.Kill()
+		}
+		if t.cmd != nil {
+			_ = t.cmd.Wait()
+		}
+		<-t.done
+	})
 	return nil
 }

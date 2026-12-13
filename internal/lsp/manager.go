@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -41,6 +42,7 @@ type Manager struct {
 	custom map[string]ServerConfig
 
 	mu      sync.Mutex
+	closed  bool
 	clients map[string]*Client // server key -> running client
 }
 
@@ -70,8 +72,14 @@ func (m *Manager) resolveServer(absPath string) (key string, cfg ServerConfig, l
 		return "", ServerConfig{}, "", fmt.Errorf("cannot determine language for %q (no file extension)", filepath.Base(absPath))
 	}
 
-	// Custom config takes precedence over built-ins.
-	for name, sc := range m.custom {
+	// Custom config takes precedence over built-ins (sorted for deterministic tie-breaking).
+	customNames := make([]string, 0, len(m.custom))
+	for name := range m.custom {
+		customNames = append(customNames, name)
+	}
+	sort.Strings(customNames)
+	for _, name := range customNames {
+		sc := m.custom[name]
 		if sc.Disabled {
 			continue
 		}
@@ -122,11 +130,21 @@ func (m *Manager) clientFor(ctx context.Context, absPath string) (*Client, strin
 		return nil, "", err
 	}
 	m.mu.Lock()
-	if c := m.clients[key]; c != nil {
+	if m.closed {
 		m.mu.Unlock()
-		return c, langID, nil
+		return nil, "", fmt.Errorf("LSP manager is closed")
 	}
-	m.mu.Unlock()
+	if c := m.clients[key]; c != nil {
+		if c.Alive() {
+			m.mu.Unlock()
+			return c, langID, nil
+		}
+		delete(m.clients, key)
+		m.mu.Unlock()
+		_ = c.Close()
+	} else {
+		m.mu.Unlock()
+	}
 
 	c, err := Start(ctx, cfg.Command, cfg.Args, m.root, cfg.Env)
 	if err != nil {
@@ -134,7 +152,12 @@ func (m *Manager) clientFor(ctx context.Context, absPath string) (*Client, strin
 	}
 
 	m.mu.Lock()
-	if existing := m.clients[key]; existing != nil {
+	if m.closed {
+		m.mu.Unlock()
+		_ = c.Close()
+		return nil, "", fmt.Errorf("LSP manager is closed")
+	}
+	if existing := m.clients[key]; existing != nil && existing.Alive() {
 		m.mu.Unlock()
 		_ = c.Close()
 		return existing, langID, nil
@@ -264,6 +287,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.mu.Lock()
+	m.closed = true
 	clients := make([]*Client, 0, len(m.clients))
 	for k, c := range m.clients {
 		clients = append(clients, c)
