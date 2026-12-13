@@ -16,7 +16,7 @@ It supports:
 You need Go and an API key. Set the key in an environment variable or in your provider's `apiKey` config field.
 
 ```bash
-go build -o harness ./cmd/velorax
+go build -o velorax ./cmd/velorax
 ```
 
 Copy the example config into place (see [docs/configuration.md](docs/configuration.md) for the full format):
@@ -28,19 +28,22 @@ cp config.example.json ~/.velorax/config.json
 Then run it in the project you want it to work in:
 
 ```bash
-./harness -root /path/to/project
+./velorax -root /path/to/project
 
 # One task, headless, then exit:
-./harness -root /path/to/project -p "look at this project and add a test"
+./velorax -root /path/to/project -p "look at this project and add a test"
 
 # Resume a session:
-./harness --resume <session-id> -root /path/to/project
+./velorax --resume <session-id> -root /path/to/project
 
 # Drive from a GUI over JSONL stdio:
-./harness --rpc -root /path/to/project
+./velorax --rpc -root /path/to/project
+
+# Print version:
+./velorax -version
 ```
 
-Flags and env vars override the config file (flag > env > model > project file > global file > default). Three API shapes are supported: `-api chat`, `-api responses`, `-api anthropic`.
+Flags and env vars override the config file (flag > env > model > project file > global file > default). Four API shapes are supported: `-api chat`, `-api responses`, `-api anthropic`, and `-api gemini` (`google-generative-ai`).
 
 ## Safety
 
@@ -85,5 +88,5 @@ go run ./cmd/velorax-package -targets darwin/arm64 -version dev -out dist
 ### Fixed scenario baseline
 
 ```bash
-go run ./cmd/velorax-eval > /tmp/harness-scenario-baseline.json
+go run ./cmd/velorax-eval > /tmp/velorax-scenario-baseline.json
 ```

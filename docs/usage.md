@@ -5,25 +5,30 @@
   `OPENAI_API_KEY`; project providers must declare the reference explicitly.
 - `OPENAI_BASE_URL` may be given with or without a trailing `/v1`;
   the client normalises it.
-- Three API shapes: `-api chat` (`POST /v1/chat/completions`,
+- Four API shapes: `-api chat` (`POST /v1/chat/completions`,
   messages, `tool_calls[]`); `-api responses` (`POST /v1/responses`,
   instructions + input items, `function_call` /
   `function_call_output`, `store: false` — stateless, JSONL is the
   store; not every provider/model supports it, and a rejection is
   returned verbatim); `-api anthropic` (`POST /v1/messages`, system
-  string + messages with `tool_use` / `tool_result` blocks). Auth is
+  string + messages with `tool_use` / `tool_result` blocks); and `-api gemini`
+  (`google-generative-ai`, `POST /v1beta/models/<model>:streamGenerateContent?alt=sse`,
+  `x-goog-api-key` auth header, `systemInstruction` + `contents` with
+  `functionCall` / `functionResponse` parts, `inlineData` images, and
+  `thought` parts for reasoning). Auth for Anthropic is
   picked by host: `api.anthropic.com` gets `x-api-key` only; every
   other host gets Bearer only — sending both breaks a host that
   expects `x-api-key` instead. History is translated at call time, so
   sessions stay in the shared format and replay across modes;
-  consecutive same-role messages merge into one (Anthropic requires
-  strict user/assistant alternation), an empty tool result replays as
+  consecutive same-role messages merge into one (Anthropic and Gemini require
+  strict role alternation), an empty tool result replays as
   `(no output)`, and Anthropic thinking blocks (including opaque signatures) are
   persisted and replayed in their original order. `max_tokens` defaults to 16384,
   or `ANTHROPIC_MAX_TOKENS`.
 - Stream integrity: a chat stream that ends without `[DONE]`, a
-  Responses stream without `response.completed`, or an Anthropic
-  stream without `message_stop`, is an error, not a silently
+  Responses stream without `response.completed`, an Anthropic
+  stream without `message_stop`, or a Gemini stream without `finishReason`,
+  is an error, not a silently
   truncated reply. A Responses `response.completed` that lists only
   some of the calls the stream carried no longer drops the rest: the
   missing ones are merged from the accumulated fragments. Chat
@@ -544,43 +549,13 @@
   a spewing command cannot fill the disk.
 - Events: the agent loop emits an event stream (`text_delta`,
   `step_usage`, `tool_start`, `tool_end`, `done`, `error`); the CLI
-  is one renderer of it, the TUI and the RPC server are two more. The
-  loop never imports UI code.
-- UI selection (`--ui auto|plain|tui`, default `auto`): precedence is
-  flag > `NO_COLOR` (non-empty) > `TERM=dumb` > TTY. On a terminal,
-  `auto` opens the TUI; piped, `NO_COLOR`, or `TERM=dumb` means plain.
-  `-p` is always plain and ignores `--ui`. `harness --ui tui` without
-  a terminal falls back to plain with a warning. The TUI is a separate
-  binary (`harness-tui` next to `harness`); `harness` re-execs it
-  when the TUI is selected, so `-p` / the plain CLI never import
-  Bubble Tea.
-
-## TUI
-
-Inline (no alt-screen, so shell scrollback still works), opencode-style:
-dark palette with peach `#fab283` and purple `#9d7cd8` accents; user
-turns are raised panels with a peach `┃` left border; assistant text
-is markdown-rendered and indented; tool rows are muted
-(`✓ Read t.txt`, `✗ Write u.txt`); bash shows a raised block with the
-command in the top border (`┤ $ <cmd> ├`) and an output tail (≤10
-lines). Write and edit show what actually landed in a raised block
-below the row — the written content for write, a red/green `-`/`+`
-diff of the replaced lines for edit (first 20 lines). Grep and glob
-report their count on the row (`Grep "TODO" in . (3 matches)`);
-the count comes from the tool, never invented. While working, a braille spinner shows the pending tool label
-in plain words (`Reading src/foo.ts…`), or `Thinking…` — but only
-after the turn has run 300 ms with no text, so short turns never
-flash a spinner. When the model streams thinking, the first thinking
-delta replaces that row with the accumulating thinking text, dim and
-italic, above the live answer; it stays in the scrollback after the
-turn, ahead of the reply. Thinking is separate from the answer. Anthropic replay blocks are saved in
-the session; token totals remain provider-reported. Usage lines stay in the timeline with thousands
-separators. The approval dialog is a full-width panel:
-`△ Approval required`, the tool summary, `[y] Allow once` on a solid
-blue background, `[n] Deny`, `esc = deny` (single key, Esc = deny).
-The composer is a `┃` input line with a meta line: left is the mode
-chip · model · api, right is the workspace git branch and the session
-totals (`3 turns · 12,345 tokens`). Themes:
-`VELORAX_TUI_THEME=default|terminal|catppuccin-mocha`; `terminal`
-paints no raised background, `catppuccin-mocha` is the Catppuccin
-Mocha palette.
+  and the `--rpc` JSONL server both consume it. The loop never imports
+  UI code.
+- Interactive REPL commands include `/attach`, `/image`, `/model`,
+  `/permissions`, `/sessions`, `/resume`, `/rename`, `/skill:<name>`,
+  `/usage`, `/jobs`, `/todo`, `/prune-artifacts`, `/clear`, `/compact`,
+  `/undo` (reverts file edits from the last turn), `/rollback [N]`
+  (drops the last N transcript turns with an archive backup), and `/quit`.
+- Use `velorax -version` to print the build version, `velorax -p "<task>"`
+  for headless single-task execution, or `velorax --rpc` for GUI integration
+  (see [docs/rpc.md](rpc.md)).

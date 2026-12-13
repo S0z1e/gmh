@@ -8,8 +8,8 @@ Two files, merged field by field after the workspace is explicitly trusted
 - global: `~/.velorax/config.json`
 - project: `<root>/.velorax.json`
 
-Workspaces start untrusted. Run `harness --workspace-trust trust` (or the
-same flag with `harness-tui`) to save trust for this canonical directory.
+Workspaces start untrusted. Run `velorax --workspace-trust trust` to save
+trust for this canonical directory.
 Future runs reuse the decision. `--workspace-trust untrust` revokes it.
 Decisions live under `~/.velorax/trust/`, bind the directory identity,
 including creation time, and do not apply to child or replacement directories.
@@ -67,10 +67,9 @@ optional, with defaults: `contextWindow` 128000 (drives the
 compact trigger), `maxTokens` 16384, `reasoning` false,
 `input` `["text"]`. The rest has no default: `name`, `api` and
 `baseUrl` (override the provider's), `effort`, `samplingParams`, `headers`.
-`api` accepts the long spellings and the harness short names:
+`api` accepts the long spellings and the short names:
 `openai-completions` = `chat`, `openai-responses` = `responses`,
-`anthropic-messages` = `anthropic`; `google-generative-ai` is
-rejected — the harness has no client for it.
+`anthropic-messages` = `anthropic`, and `google-generative-ai` = `gemini`.
 
 `apiKey` accepts a literal key or a `"$NAME"` / `"${NAME}"` environment
 reference. An unset referenced variable is an error; `!command` is not supported.
@@ -192,11 +191,11 @@ With that file in place, `harness` needs nothing but the keys — no
 Switch providers without editing the file:
 `harness -provider example-chat`. Switch models:
 `harness -model example-chat-model-2`. Point at one file
-explicitly: `harness -config /path/to/config.json`.
+explicitly: `velorax -config /path/to/config.json`.
 
 ## Per-turn step limit
 
-The CLI and TUI accept Go integer syntax for `-max-steps`. For example,
+The CLI accepts Go integer syntax for `-max-steps`. For example,
 `-max-steps 50` allows 50 steps, `-max-steps 050` allows 40 (octal), and
 `-max-steps 0x10` allows 16 (hexadecimal). The flag also accepts `0b`
 for binary, `0o` for octal, and underscores between digits. In a JSON
@@ -215,3 +214,50 @@ An explicit `-max-steps 0` or `"maxSteps": 0` disables the step cap.
 In Go, constructing an `agent.Config` with `MaxSteps` set to zero selects
 the default of 50. A positive value sets the cap and a negative value
 disables it.
+
+## Declarative Shell Hooks
+
+Configure zero-code shell hooks under `hooks` for lifecycle events:
+`PreToolUse`, `PostToolUse`, `Stop`, and `SessionStart`. Project hooks in
+`<root>/.velorax.json` only run after the workspace is explicitly trusted.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {"matcher": "^bash$", "command": "jq -r '.args.command' | grep -vq 'rm -rf'", "timeoutSeconds": 5}
+    ],
+    "PostToolUse": [
+      {"matcher": "^(write|edit|apply_patch)$", "command": "gofmt -w . 2>/dev/null || true"}
+    ],
+    "Stop": [
+      {"command": "go test ./..."}
+    ],
+    "SessionStart": [
+      {"command": "echo session started >&2"}
+    ]
+  }
+}
+```
+
+Each hook receives a JSON payload on stdin (`event`, `session_id`, `tool`,
+`args`, `output`, `is_error`, `workspace`). For `PreToolUse` and `Stop`, a
+non-zero exit code blocks the tool call or vetoes turn completion with the
+hook's stderr/stdout message.
+
+## Web Search (`webSearch`)
+
+Enable the `websearch` tool by configuring a provider (`brave`, `tavily`, or
+`searxng`):
+
+```json
+{
+  "webSearch": {
+    "provider": "brave",
+    "apiKey": "$BRAVE_API_KEY"
+  }
+}
+```
+
+For `searxng`, set `"baseUrl": "https://your-searxng.example"` (no API key
+required).
