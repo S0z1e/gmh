@@ -423,16 +423,14 @@ func editNoMatchDiag(content, oldText string) string {
 // whitespace ignored on both sides) occurring contiguously in the
 // file, and shows that region with line numbers.
 func editClosestRegion(content, oldText string) string {
-	trim := func(lines []string) []string {
-		out := make([]string, len(lines))
-		for i, l := range lines {
-			out[i] = strings.TrimLeft(l, " \t")
-		}
-		return out
+	oldLines := strings.Split(oldText, "\n")
+	for i, l := range oldLines {
+		oldLines[i] = strings.TrimLeft(l, " \t")
 	}
-	raw, n := splitFileLines(content)
-	fileLines := trim(raw[:n])
-	oldLines := trim(strings.Split(oldText, "\n"))
+	if content == "" {
+		return "no line of oldText matches any line in the file (0 lines total)"
+	}
+	body := strings.TrimSuffix(content, "\n")
 	// Longest contiguous run of oldText's lines (at any offset in
 	// oldText) occurring in the file: the region the caller almost
 	// wrote. A run must start at oldLines[j], not only at oldLines[0]
@@ -441,24 +439,48 @@ func editClosestRegion(content, oldText string) string {
 	for j, line := range oldLines {
 		oldIndex[line] = append(oldIndex[line], j)
 	}
+	prev := make([]int, len(oldLines))
+	curr := make([]int, len(oldLines))
+	var prevTouched, currTouched []int
 	bestStart, bestRun := -1, 0
-	for i := 0; i < len(fileLines); i++ {
-		js, ok := oldIndex[fileLines[i]]
-		if !ok {
-			continue
+	n := 0
+	rem := body
+	for {
+		var line string
+		nl := strings.IndexByte(rem, '\n')
+		if nl >= 0 {
+			line, rem = rem[:nl], rem[nl+1:]
+		} else {
+			line = rem
 		}
-		for _, j := range js {
-			// Skip interior positions of an already-evaluated diagonal run.
-			if i > 0 && j > 0 && fileLines[i-1] == oldLines[j-1] {
-				continue
+		trimmed := strings.TrimLeft(line, " \t")
+		if js, ok := oldIndex[trimmed]; ok {
+			for _, j := range js {
+				run := 1
+				if j > 0 {
+					run = prev[j-1] + 1
+				}
+				curr[j] = run
+				currTouched = append(currTouched, j)
+				if run > bestRun {
+					bestRun, bestStart = run, n-run+1
+				}
 			}
-			run := 1
-			for j+run < len(oldLines) && i+run < len(fileLines) && fileLines[i+run] == oldLines[j+run] {
-				run++
+			for _, j := range prevTouched {
+				prev[j] = 0
 			}
-			if run > bestRun {
-				bestRun, bestStart = run, i
+			prevTouched = prevTouched[:0]
+			prev, curr = curr, prev
+			prevTouched, currTouched = currTouched, prevTouched
+		} else if len(prevTouched) > 0 {
+			for _, j := range prevTouched {
+				prev[j] = 0
 			}
+			prevTouched = prevTouched[:0]
+		}
+		n++
+		if nl < 0 {
+			break
 		}
 	}
 	if bestRun == 0 {
@@ -477,8 +499,18 @@ func editClosestRegion(content, oldText string) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "closest match (%d of %d lines) around line %d:\n", bestRun, len(oldLines), bestStart+1)
-	for i := lo; i < hi; i++ {
-		line := raw[i]
+	rem = body
+	for i := 0; i < hi; i++ {
+		var line string
+		nl := strings.IndexByte(rem, '\n')
+		if nl >= 0 {
+			line, rem = rem[:nl], rem[nl+1:]
+		} else {
+			line = rem
+		}
+		if i < lo {
+			continue
+		}
 		if len(line) > 120 {
 			line = line[:120] + "…"
 		}
