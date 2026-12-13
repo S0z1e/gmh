@@ -80,7 +80,8 @@ func (e *Executor) globWalk(dir, pattern string, limit int) (string, int, error)
 }
 
 func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limit int) (ToolResult, error) {
-	for _, segment := range strings.Split(pattern, "/") {
+	pSegs := strings.Split(pattern, "/")
+	for _, segment := range pSegs {
 		if _, err := filepath.Match(segment, ""); err != nil {
 			return ToolResult{}, &InputError{Err: fmt.Errorf("glob: %w", err)}
 		}
@@ -113,8 +114,9 @@ func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limi
 			return err
 		}
 		if !info.IsDir() {
-			if matchGlob(pattern, filepath.ToSlash(path)) {
-				paths.add(filepath.ToSlash(path))
+			slash := filepath.ToSlash(path)
+			if matchGlobSegs(pSegs, slash) {
+				paths.add(slash)
 			}
 			return nil
 		}
@@ -144,8 +146,11 @@ func (e *Executor) globWalkResult(ctx context.Context, dir, pattern string, limi
 					if truncated {
 						return nil
 					}
-				} else if matchGlob(pattern, filepath.ToSlash(child)) {
-					paths.add(filepath.ToSlash(child))
+				} else {
+					slash := filepath.ToSlash(child)
+					if matchGlobSegs(pSegs, slash) {
+						paths.add(slash)
+					}
 				}
 			}
 			if err == io.EOF {

@@ -61,31 +61,63 @@ func (e *Executor) ReadContext(ctx context.Context, a ReadArgs) (string, error) 
 	if info.IsDir() {
 		return readDirectory(ctx, f, a)
 	}
+	var readerSrc io.Reader = readContextReader{ctx, f}
 	if base == e.Root {
 		e.invalidateSnapshot(a.Path)
 		if info.Size() <= maxReadSnapshotBytes {
-			h := sha256.New()
-			n, err := io.Copy(h, io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
-			if err != nil {
-				return "", err
-			}
-			if n <= maxReadSnapshotBytes {
-				var digest [32]byte
-				copy(digest[:], h.Sum(nil))
-				e.rememberSnapshot(a.Path, digest)
-			}
-			if _, err := f.Seek(0, 0); err != nil {
-				return "", err
+			if info.Size() <= 256*1024 {
+				// Fast path for typical source files: single read computes both
+				// snapshot digest and serves line scanning without Seek + reread.
+				buf, err := io.ReadAll(io.LimitReader(readContextReader{ctx, f}, 256*1024+1))
+				if err != nil {
+					return "", err
+				}
+				if int64(len(buf)) <= 256*1024 {
+					e.rememberSnapshot(a.Path, sha256.Sum256(buf))
+					readerSrc = bytes.NewReader(buf)
+				} else {
+					if _, err := f.Seek(0, 0); err != nil {
+						return "", err
+					}
+					h := sha256.New()
+					n, err := io.Copy(h, io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
+					if err != nil {
+						return "", err
+					}
+					if n <= maxReadSnapshotBytes {
+						var digest [32]byte
+						copy(digest[:], h.Sum(nil))
+						e.rememberSnapshot(a.Path, digest)
+					}
+					if _, err := f.Seek(0, 0); err != nil {
+						return "", err
+					}
+				}
+			} else {
+				h := sha256.New()
+				n, err := io.Copy(h, io.LimitReader(readContextReader{ctx, f}, maxReadSnapshotBytes+1))
+				if err != nil {
+					return "", err
+				}
+				if n <= maxReadSnapshotBytes {
+					var digest [32]byte
+					copy(digest[:], h.Sum(nil))
+					e.rememberSnapshot(a.Path, digest)
+				}
+				if _, err := f.Seek(0, 0); err != nil {
+					return "", err
+				}
 			}
 		}
 	}
 	start := max(a.Offset-1, 0)
 	remaining := int64(maxReadScanBytes)
-	lr := &io.LimitedReader{R: readContextReader{ctx, f}, N: remaining + 1}
+	lr := &io.LimitedReader{R: readerSrc, N: remaining + 1}
 	reader := bufio.NewReader(lr)
 	var out strings.Builder
+	var data []byte
 	for line := 0; ; line++ {
-		var data []byte
+		data = data[:0]
 		eof, clipped := false, false
 		for {
 			part, err := reader.ReadSlice('\n')
