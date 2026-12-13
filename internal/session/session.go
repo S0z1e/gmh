@@ -7,25 +7,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"velorax/internal/privatefile"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"velorax/internal/privatefile"
 
 	"velorax/internal/llm"
 )
 
 type Store struct {
-	ID                string
-	Path              string
-	file              *os.File // read/write: appends seek to EOF under the transcript lock
-	rollbackTo        *int64   // prefix to restore if undoing a failed append also failed
+	ID           string
+	Path         string
+	file         *os.File // read/write: appends seek to EOF under the transcript lock
+	rollbackTo   *int64   // prefix to restore if undoing a failed append also failed
 	writer       *os.File // lifetime lease, independent of rewritten transcript inode
 	outputWriter *os.File // output identity lease, independent of session name
-	header            *Header
-	auditFile         *os.File // lazily opened sidecar for audit records
+	header       *Header
+	auditFile    *os.File // lazily opened sidecar for audit records
 	// mu guards Append and Audit: a background job's completion audit
 	// can land on its own goroutine while the loop appends or audits
 	// on the main one.

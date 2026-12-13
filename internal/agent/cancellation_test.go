@@ -2,12 +2,12 @@ package agent
 
 import (
 	"context"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 func TestForegroundBashCancellation(t *testing.T) {

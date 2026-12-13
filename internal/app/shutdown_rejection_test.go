@@ -2,10 +2,10 @@ package app
 
 import (
 	"context"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 	"os"
 	"testing"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestRejectedBashAuditRetainsLease(t *testing.T) {

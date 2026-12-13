@@ -253,9 +253,9 @@ type App struct {
 	// switch and persisted by the next runOnce with that snapshot.
 	pendingReminder string
 	// Writers with undelivered jobs remain owned across session switches.
-	retainedStores    map[*session.Store]struct{}
-	orphansMu         sync.Mutex
-	noticesMu         sync.Mutex
+	retainedStores map[*session.Store]struct{}
+	orphansMu      sync.Mutex
+	noticesMu      sync.Mutex
 	onEventFn      func(agent.Event)
 }
 

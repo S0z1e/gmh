@@ -7,11 +7,11 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"velorax/internal/eval"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"time"
+	"velorax/internal/eval"
 )
 
 func main() { os.Exit(run()) }

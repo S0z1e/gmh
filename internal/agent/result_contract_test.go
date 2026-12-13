@@ -3,14 +3,14 @@ package agent
 import (
 	"context"
 	"fmt"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestBashFailureHasTypedError(t *testing.T) {

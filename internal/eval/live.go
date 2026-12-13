@@ -11,12 +11,6 @@ import (
 	"image/png"
 	"io"
 	"math"
-	"velorax/internal/agent"
-	"velorax/internal/app"
-	"velorax/internal/fileguard"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,6 +19,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"velorax/internal/agent"
+	"velorax/internal/app"
+	"velorax/internal/fileguard"
+	"velorax/internal/session"
+	"velorax/internal/tools"
+	"velorax/internal/verification"
 )
 
 // LiveOptions is deliberately opt-in. Limits cover the whole ten-task run;

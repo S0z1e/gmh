@@ -1,8 +1,8 @@
 package config
 
 import (
-	"velorax/internal/verification"
 	"testing"
+	"velorax/internal/verification"
 )
 
 func TestVerificationConfigMergeAndValidation(t *testing.T) {

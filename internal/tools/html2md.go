@@ -725,11 +725,11 @@ func (c *mdConv) finish() string {
 		}
 		if kind == mdBufLink {
 			b := c.top().b
-		b.WriteByte('[')
-		b.WriteString(text)
-		b.WriteString("](")
-		b.WriteString(href)
-		b.WriteByte(')')
+			b.WriteByte('[')
+			b.WriteString(text)
+			b.WriteString("](")
+			b.WriteString(href)
+			b.WriteByte(')')
 		} else {
 			c.top().b.WriteString(text)
 		}

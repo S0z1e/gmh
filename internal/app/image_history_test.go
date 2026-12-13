@@ -1,11 +1,11 @@
 package app
 
 import (
-	"velorax/internal/llm"
-	"velorax/internal/session"
 	"os"
 	"path/filepath"
 	"testing"
+	"velorax/internal/llm"
+	"velorax/internal/session"
 )
 
 func TestImageHistoryDoesNotReloadItsOrigin(t *testing.T) {

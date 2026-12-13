@@ -3,12 +3,12 @@ package session
 import (
 	"errors"
 	"fmt"
-	"velorax/internal/privatefile"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"velorax/internal/privatefile"
 )
 
 // Info is one row of the session list: the id, how many messages a

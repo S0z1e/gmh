@@ -5,11 +5,11 @@ package verification
 
 import (
 	"fmt"
-	"velorax/internal/workdir"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"velorax/internal/workdir"
 )
 
 type Check struct {

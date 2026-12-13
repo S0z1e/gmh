@@ -2,10 +2,10 @@ package app
 
 import (
 	"context"
-	"velorax/internal/agent"
 	"os"
 	"strings"
 	"testing"
+	"velorax/internal/agent"
 )
 
 func TestReloadFailureIsReportedAndPreventsStaleContinuation(t *testing.T) {

@@ -2,11 +2,11 @@ package app
 
 import (
 	"context"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 	"os"
 	"path/filepath"
 	"testing"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestRetainedAliasRenamePreservesJobOwnership(t *testing.T) {

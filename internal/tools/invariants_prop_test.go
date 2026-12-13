@@ -281,10 +281,10 @@ func FuzzResolvePathSandbox(f *testing.F) {
 }
 
 // TestPropertyApplyPatchAtomicAndUndo verifies two critical apply_patch invariants:
-// 1. Atomicity on failure: if any hunk in a multi-file patch fails validation/staging,
-//    NO file in the workspace is modified, added, or deleted.
-// 2. Undo round-trip: a valid multi-file patch (Add + Update + Delete + Move)
-//    restores the workspace byte-for-byte on UndoLastTurn().
+//  1. Atomicity on failure: if any hunk in a multi-file patch fails validation/staging,
+//     NO file in the workspace is modified, added, or deleted.
+//  2. Undo round-trip: a valid multi-file patch (Add + Update + Delete + Move)
+//     restores the workspace byte-for-byte on UndoLastTurn().
 func TestPropertyApplyPatchAtomicAndUndo(t *testing.T) {
 	rng := rand.New(rand.NewSource(777))
 

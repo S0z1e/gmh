@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +12,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"velorax/internal/llm"
+	"velorax/internal/session"
+	"velorax/internal/tools"
 )
 
 func TestCompactsInsideToolLoop(t *testing.T) {

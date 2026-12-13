@@ -3,12 +3,12 @@ package agent
 import (
 	"context"
 	"fmt"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"velorax/internal/llm"
+	"velorax/internal/tools"
 )
 
 func TestEmptyAndRefusalAreExplicitFailures(t *testing.T) {

@@ -3,13 +3,13 @@ package rpc
 import (
 	"fmt"
 	"io"
-	"velorax/internal/llm"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
+	"velorax/internal/llm"
 )
 
 func TestConcurrentQueriesUsePublishedState(t *testing.T) {

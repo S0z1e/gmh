@@ -4,11 +4,11 @@ package verification
 
 import (
 	"context"
-	"velorax/internal/workspace"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"velorax/internal/workspace"
 )
 
 func TestCaptureNeverReadsFIFOAndTracksPermissions(t *testing.T) {

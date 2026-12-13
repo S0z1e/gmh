@@ -215,7 +215,7 @@ func TestMCPStdioAndHTTPManagerEndToEnd(t *testing.T) {
 			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
 			Env: map[string]string{
 				"VELORAX_TEST_MCP_STDIO": "1",
-				"ECHO_PREFIX":        "hi:",
+				"ECHO_PREFIX":            "hi:",
 			},
 		},
 		"remote": {

@@ -5,11 +5,11 @@ package skills
 import (
 	"fmt"
 	"io"
-	"velorax/internal/fileguard"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"velorax/internal/fileguard"
 )
 
 const (

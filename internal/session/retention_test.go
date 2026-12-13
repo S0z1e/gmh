@@ -3,13 +3,13 @@ package session
 import (
 	"context"
 	"encoding/base64"
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"velorax/internal/checkpoint"
+	"velorax/internal/llm"
 )
 
 func TestArtifactRetentionPreservesArchiveReferences(t *testing.T) {

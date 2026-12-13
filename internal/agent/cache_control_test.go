@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"velorax/internal/config"
-	"velorax/internal/llm"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"velorax/internal/config"
+	"velorax/internal/llm"
 )
 
 // Explicit opt-in, synthetic input only; no tool is executed.
