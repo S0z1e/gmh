@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"velorax/internal/fileguard"
 	"velorax/internal/workspace"
@@ -42,6 +43,13 @@ type contentRecord struct {
 	path string
 	mode os.FileMode
 	sum  [32]byte
+}
+
+var captureCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
 }
 
 // Capture hashes regular workspace files and executable bits, ignoring .git and
@@ -107,7 +115,12 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 		}
 		return false
 	}
-	copyBuf := make([]byte, 32*1024)
+	copyBufPtr := captureCopyBufPool.Get().(*[]byte)
+	copyBuf := *copyBufPtr
+	defer captureCopyBufPool.Put(copyBufPtr)
+	fileHash := sha256.New()
+	var sumBuf [32]byte
+	var limitReader io.LimitedReader
 	handle, err := openSnapshotRoot(identity)
 	if err != nil {
 		return result, err
@@ -200,8 +213,10 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 					input.Close()
 					return err
 				}
-				hash := sha256.New()
-				n, readErr := io.CopyBuffer(hash, io.LimitReader(input, MaxFileBytes+1), copyBuf)
+				fileHash.Reset()
+				limitReader.R = input
+				limitReader.N = MaxFileBytes + 1
+				n, readErr := io.CopyBuffer(fileHash, &limitReader, copyBuf)
 				after, statErr := input.Stat()
 				var afterChange int64
 				if statErr == nil {
@@ -223,9 +238,8 @@ func Capture(ctx context.Context, root string, exclude []string) (Snapshot, erro
 				if n != before.Size() || change != afterChange || !sameFingerprint(before, after) {
 					return fmt.Errorf("verification input %q changed during capture", path)
 				}
-				var sum [32]byte
-				copy(sum[:], hash.Sum(nil))
-				records = append(records, contentRecord{path, before.Mode(), sum})
+				fileHash.Sum(sumBuf[:0])
+				records = append(records, contentRecord{path, before.Mode(), sumBuf})
 				fingerprints = append(fingerprints, fingerprint{path, before, change})
 				result.Files++
 				result.Bytes += n
