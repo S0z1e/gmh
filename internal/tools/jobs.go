@@ -131,6 +131,14 @@ func (j *Job) Snapshot() JobSnapshot {
 
 func (j *Job) FailureKey() string { return j.failureKey }
 
+// ProcessID returns the OS process ID of the background job once started, or 0
+// before launch or if launch failed.
+func (j *Job) ProcessID() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.PID
+}
+
 func (j *Job) Status() JobStatus {
 	j.mu.Lock()
 	defer j.mu.Unlock()

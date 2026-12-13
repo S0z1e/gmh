@@ -104,6 +104,21 @@ func TestRPCAbortCancelsRunningBackgroundJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer job.Cancel()
+	// Wait for the background process to spawn before issuing RPC abort so we
+	// test terminating a live OS process rather than racing pre-spawn cancellation.
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for job.ProcessID() == 0 && time.Now().Before(waitDeadline) {
+		select {
+		case <-job.Done():
+			t.Fatal("background job exited before RPC abort")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	pid := job.ProcessID()
+	if pid <= 0 {
+		t.Fatal("background job never recorded a PID before RPC abort")
+	}
 
 	d := startDriver(t, a, runner)
 	defer d.quit(t)
@@ -125,8 +140,8 @@ func TestRPCAbortCancelsRunningBackgroundJobs(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("RPC abort did not cancel the running background job")
 	}
-	if syscall.Kill(job.PID, 0) == nil {
-		t.Fatalf("background job PID %d still alive after RPC abort", job.PID)
+	if syscall.Kill(pid, 0) == nil {
+		t.Fatalf("background job PID %d still alive after RPC abort", pid)
 	}
 
 	// Also verify RPC abort between turns cancels a running background job.
