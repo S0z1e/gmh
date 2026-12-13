@@ -17,7 +17,7 @@ func TestPrintModeProcessHelper(t *testing.T) {
 	if os.Getenv("VELORAX_PRINT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"harness"}, flag.Args()...)
+	os.Args = append([]string{"velorax"}, flag.Args()...)
 	main()
 }
 

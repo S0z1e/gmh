@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -96,7 +97,10 @@ func TestPackageContract(t *testing.T) {
 			if target.OS == "windows" {
 				ext = ".exe"
 			}
-			for _, name := range []string{"harness" + ext} {
+			if !strings.HasPrefix(filepath.Base(path), "velorax-v1.2.3-") {
+				t.Fatalf("unexpected archive name: %s", path)
+			}
+			for _, name := range []string{"velorax" + ext} {
 				b, ok := files[name]
 				if !ok {
 					t.Fatalf("missing sibling %s", name)

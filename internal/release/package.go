@@ -37,7 +37,23 @@ type Manifest struct {
 type Build func(context.Context, Target, string, string) error
 
 func BuildGo(ctx context.Context, t Target, pkg, dest string) error {
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", dest, pkg)
+	return buildGoWithVersion(ctx, t, pkg, dest, "")
+}
+
+// BuildGoVersion returns a Build function that injects main.version into the
+// compiled binary via -ldflags while keeping the build trimmed and reproducible.
+func BuildGoVersion(version string) Build {
+	return func(ctx context.Context, t Target, pkg, dest string) error {
+		return buildGoWithVersion(ctx, t, pkg, dest, version)
+	}
+}
+
+func buildGoWithVersion(ctx context.Context, t Target, pkg, dest, version string) error {
+	ldflags := "-s -w"
+	if version != "" {
+		ldflags += " -X main.version=" + version
+	}
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags="+ldflags, "-o", dest, pkg)
 	for _, v := range os.Environ() {
 		if !strings.HasPrefix(v, "GOOS=") && !strings.HasPrefix(v, "GOARCH=") && !strings.HasPrefix(v, "CGO_ENABLED=") {
 			cmd.Env = append(cmd.Env, v)
@@ -61,7 +77,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 		}
 	}
 	if build == nil {
-		build = BuildGo
+		build = BuildGoVersion(version)
 	}
 	if err := os.MkdirAll(out, 0755); err != nil {
 		return "", err
@@ -76,7 +92,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 	if t.OS == "windows" {
 		ext = ".exe"
 	}
-	names := []string{"harness" + ext}
+	names := []string{"velorax" + ext}
 	for _, name := range names {
 		path := filepath.Join(staging, name)
 		if err := build(ctx, t, "./cmd/"+strings.TrimSuffix(name, ext), path); err != nil {
@@ -109,7 +125,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 	if t.OS == "windows" {
 		suffix = ".zip"
 	}
-	final := filepath.Join(out, "harness-"+version+"-"+t.OS+"-"+t.Arch+suffix)
+	final := filepath.Join(out, "velorax-"+version+"-"+t.OS+"-"+t.Arch+suffix)
 	f, err := os.CreateTemp(out, ".archive-*")
 	if err != nil {
 		return "", err

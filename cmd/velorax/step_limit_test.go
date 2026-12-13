@@ -18,7 +18,7 @@ func TestPrintStepLimitProcessHelper(t *testing.T) {
 	if os.Getenv("VELORAX_STEP_LIMIT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"harness"}, strings.Split(os.Getenv("VELORAX_STEP_LIMIT_ARGS"), "|")...)
+	os.Args = append([]string{"velorax"}, strings.Split(os.Getenv("VELORAX_STEP_LIMIT_ARGS"), "|")...)
 	main()
 }
 

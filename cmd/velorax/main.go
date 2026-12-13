@@ -1,4 +1,4 @@
-// Command harness is the CLI & RPC agent engine: -p print mode, interactive REPL,
+// Command velorax is the CLI & RPC agent engine: -p print mode, interactive REPL,
 // --resume, and --rpc JSONL server.
 package main
 
@@ -20,17 +20,25 @@ import (
 	"velorax/internal/session"
 )
 
+// version is set at release build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 func main() {
 	var (
 		printMode     = flag.String("p", "", "print mode: run one task and exit")
 		viewSessionID = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
 		rpcMode       = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
+		showVersion   = flag.Bool("version", false, "print version and exit")
 	)
 	cf := app.RegisterCommonFlags(flag.CommandLine)
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("velorax %s\n", version)
+		return
+	}
 	if flag.NArg() > 0 {
 		if *printMode != "" {
-			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: harness -root /path/to/project -p \"your task\"", flag.Arg(0)))
+			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: velorax -root /path/to/project -p \"your task\"", flag.Arg(0)))
 		}
 	}
 	if *viewSessionID != "" {
@@ -300,12 +308,12 @@ func askQuestionFromScanner(scanner *input.Lines) func(agent.QuestionRequest) (a
 
 func startupBanner(a *app.App) string {
 	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
-	return fmt.Sprintf("harness v1  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
-		a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
+	return fmt.Sprintf("velorax %s  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
+		version, a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
 }
 
 func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "harness:", err)
+	fmt.Fprintln(os.Stderr, "velorax:", err)
 	os.Exit(1)
 }
 
