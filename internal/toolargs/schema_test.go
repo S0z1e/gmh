@@ -54,3 +54,27 @@ func TestNumericExponentExpansionIsBounded(t *testing.T) {
 		t.Fatalf("zero exponent should not expand: %v", err)
 	}
 }
+
+func TestTrailingAndMalformedJSONRejected(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`)
+	for _, bad := range []string{"", "   ", `{"x":"a"} {"x":"b"}`, `{"x":"a"} garbage`, `{"x":"a",}`} {
+		if err := Validate(schema, bad); err == nil {
+			t.Fatalf("malformed args accepted: %q", bad)
+		}
+	}
+}
+
+func BenchmarkValidateCached(b *testing.B) {
+	schema := json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"start_line":{"type":"integer","minimum":1}},"required":["path","old_text","new_text"],"additionalProperties":false}`)
+	args := `{"path":"internal/agent/loop.go","old_text":"foo","new_text":"bar","start_line":42}`
+	if err := Validate(schema, args); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := Validate(schema, args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

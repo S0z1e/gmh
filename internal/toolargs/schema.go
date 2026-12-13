@@ -6,12 +6,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -59,16 +60,17 @@ type cachedSchema struct {
 }
 
 var (
-	schemaCache      sync.Map
-	schemaCacheCount atomic.Int64
+	schemaCacheMu sync.RWMutex
+	schemaCache   = map[string]cachedSchema{}
 )
 
 const maxSchemaCacheEntries = 1024
 
 func compileCached(raw json.RawMessage) (*compiledSchema, error) {
-	key := string(raw)
-	if v, ok := schemaCache.Load(key); ok {
-		entry := v.(cachedSchema)
+	schemaCacheMu.RLock()
+	entry, ok := schemaCache[string(raw)]
+	schemaCacheMu.RUnlock()
+	if ok {
 		return entry.compiled, entry.err
 	}
 	var schema any
@@ -78,13 +80,13 @@ func compileCached(raw json.RawMessage) (*compiledSchema, error) {
 	}
 	cs, err := compileSchema(schema, 0)
 	if err == nil {
-		if schemaCacheCount.Load() >= maxSchemaCacheEntries {
-			schemaCache.Clear()
-			schemaCacheCount.Store(0)
+		key := string(raw)
+		schemaCacheMu.Lock()
+		if len(schemaCache) >= maxSchemaCacheEntries {
+			clear(schemaCache)
 		}
-		if _, loaded := schemaCache.LoadOrStore(key, cachedSchema{compiled: cs}); !loaded {
-			schemaCacheCount.Add(1)
-		}
+		schemaCache[key] = cachedSchema{compiled: cs}
+		schemaCacheMu.Unlock()
 	}
 	return cs, err
 }
@@ -104,7 +106,7 @@ func Validate(raw json.RawMessage, args string) error {
 		return err
 	}
 	var value any
-	if err := decodeJSON([]byte(args), &value); err != nil {
+	if err := decodeJSONString(args, &value); err != nil {
 		return fmt.Errorf("invalid tool arguments: %w", err)
 	}
 	return cs.validate(value, "arguments", 0)
@@ -470,13 +472,22 @@ func number(value any) (*big.Rat, bool) {
 }
 
 func decodeJSON(raw []byte, out *any) error {
-	if !json.Valid(raw) {
-		return fmt.Errorf("malformed JSON")
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	return decodeJSONReader(bytes.NewReader(raw), out)
+}
+
+func decodeJSONString(raw string, out *any) error {
+	return decodeJSONReader(strings.NewReader(raw), out)
+}
+
+func decodeJSONReader(r io.Reader, out *any) error {
+	dec := json.NewDecoder(r)
 	dec.UseNumber()
 	if err := dec.Decode(out); err != nil {
-		return err
+		return fmt.Errorf("malformed JSON: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("malformed JSON")
 	}
 	var check func(any) error
 	check = func(v any) error {
