@@ -1289,6 +1289,10 @@ func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, han
 	case "/sessions":
 		if arg == "" {
 			r.printSessions()
+		} else if q, ok := strings.CutPrefix(arg, "search "); ok {
+			r.printSessionSearch(strings.TrimSpace(q))
+		} else if arg == "search" {
+			r.Print("Usage: /sessions search <query>")
 		} else {
 			return false, false
 		}

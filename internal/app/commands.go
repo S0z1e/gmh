@@ -19,7 +19,7 @@ func (r *Runner) printHelp() {
 	b.WriteString("  /permissions [mode]    Show or change approval mode\n")
 	b.WriteString("  /attach [path]         Attach a UTF-8 text file (or list pending attachments)\n")
 	b.WriteString("  /image <path>          Attach an image to the next turn\n")
-	b.WriteString("  /sessions              List saved sessions\n")
+	b.WriteString("  /sessions [search <q>] List saved sessions or search transcripts by keyword\n")
 	b.WriteString("  /resume <id>           Switch to an existing session\n")
 	b.WriteString("  /rename <old> <new>    Rename a session\n")
 	b.WriteString("  /skill:<name>          Load a discovered skill into the session\n")
@@ -130,4 +130,24 @@ func (r *Runner) ExportMarkdown(relPath string) (string, error) {
 		return "", fmt.Errorf("export close %q: %w", relPath, cerr)
 	}
 	return filepath.Join(r.App.Root, target.Path), nil
+}
+
+func (r *Runner) printSessionSearch(query string) {
+	if query == "" {
+		r.Print("Usage: /sessions search <query>")
+		return
+	}
+	matches, err := session.Search(query, 20)
+	if err != nil {
+		r.Print("[error] %v", err)
+		return
+	}
+	if len(matches) == 0 {
+		r.Print("No sessions matching %q.", query)
+		return
+	}
+	r.Print("Sessions matching %q (%d):", query, len(matches))
+	for _, m := range matches {
+		r.Print("  %s (%s, %d msgs) — %s", m.SessionID, m.Role, m.Messages, m.Snippet)
+	}
 }

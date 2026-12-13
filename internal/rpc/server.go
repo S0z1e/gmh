@@ -336,7 +336,7 @@ func (s *Server) handleLine(line string) {
 			return
 		}
 		s.respond(req, map[string]any{"cancelled": s.app.Cfg.CancelSubtask(req.InvocationID)}, nil)
-	case "get_state", "usage", "jobs", "todos", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
+	case "get_state", "usage", "jobs", "todos", "list_sessions", "search_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
 	case "prompt":
 		s.handlePrompt(req)
@@ -404,7 +404,10 @@ func (s *Server) handlePrompt(req Request) {
 				ctrl = Request{ID: req.ID, Type: typ, Name: parts[0], New: parts[1]}
 			}
 		}
-		if typ == "usage" || typ == "jobs" || typ == "todos" || typ == "list_sessions" || typ == "list_plugins" || typ == "get_state" {
+		if typ == "search_sessions" {
+			ctrl = Request{ID: req.ID, Type: typ, Query: arg}
+		}
+		if typ == "usage" || typ == "jobs" || typ == "todos" || typ == "list_sessions" || typ == "search_sessions" || typ == "list_plugins" || typ == "get_state" {
 			// Read-only: answer at once, like the request of the same name.
 			s.handleQuery(ctrl)
 			return
@@ -464,6 +467,8 @@ func slashRequest(line string) (typ, arg string) {
 		return "set_approval_mode", strings.TrimSpace(strings.TrimPrefix(line, "/permissions"))
 	case line == "/sessions":
 		return "list_sessions", ""
+	case strings.HasPrefix(line, "/sessions search "):
+		return "search_sessions", strings.TrimSpace(strings.TrimPrefix(line, "/sessions search "))
 	case line == "/plugins":
 		return "list_plugins", ""
 	case line == "/resume" || strings.HasPrefix(line, "/resume "):
@@ -698,6 +703,21 @@ func (s *Server) handleQuery(req Request) {
 			})
 		}
 		s.respond(req, map[string]any{"sessions": rows}, nil)
+	case "search_sessions":
+		matches, err := session.Search(req.Query, req.Count)
+		if err != nil {
+			s.respond(req, nil, err)
+			return
+		}
+		rows := make([]map[string]any, 0, len(matches))
+		for _, m := range matches {
+			rows = append(rows, map[string]any{
+				"session": m.SessionID, "role": m.Role, "snippet": m.Snippet,
+				"messages": m.Messages, "modified": m.Modified.Format(time.RFC3339),
+				"current": m.SessionID == st.sessionID,
+			})
+		}
+		s.respond(req, map[string]any{"matches": rows}, nil)
 	case "list_plugins":
 		s.respond(req, map[string]any{"plugins": s.pluginsList()}, nil)
 	case "list_models":

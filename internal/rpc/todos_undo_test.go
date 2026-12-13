@@ -87,4 +87,10 @@ func TestRPCTodosAndUndoSessionIsolation(t *testing.T) {
 	if got, _ := state["undo_turns"].(float64); got != 0 {
 		t.Fatalf("undo_turns after new_session = %v, want 0", state["undo_turns"])
 	}
+
+	// search_sessions finds the earlier session by prompt text.
+	search := d.query(t, "sr1", "search_sessions", map[string]any{"query": "create note"})
+	if matches, ok := search["matches"].([]any); !ok || len(matches) != 1 {
+		t.Fatalf("search_sessions = %#v, want 1 match", search)
+	}
 }

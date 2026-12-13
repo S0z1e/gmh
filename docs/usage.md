@@ -552,12 +552,14 @@
   and the `--rpc` JSONL server both consume it. The loop never imports
   UI code.
 - Interactive REPL commands include `/help`, `/status`, `/attach`, `/image`,
-  `/model`, `/permissions`, `/sessions`, `/resume`, `/rename`, `/skill:<name>`,
-  `/plugins`, `/usage`, `/jobs`, `/todo`, `/prune-artifacts`, `/export [path]`
-  (exports current session transcript to Markdown inside the workspace),
-  `/clear`, `/compact`, `/undo` (reverts file edits from the last turn),
-  `/rollback [N]` (drops the last N transcript turns with an archive backup),
-  and `/quit`.
+  `/model`, `/permissions`, `/sessions [search <query>]`, `/resume`, `/rename`,
+  `/skill:<name>`, `/plugins`, `/usage`, `/jobs`, `/todo`, `/prune-artifacts`,
+  `/export [path]` (exports current session transcript to Markdown inside the
+  workspace), `/clear`, `/compact`, `/undo` (reverts file edits from the last
+  turn), `/rollback [N]` (drops the last N transcript turns with an archive
+  backup), and `/quit`. Pressing `Ctrl+C` during an active turn cancels only
+  that turn and returns to the prompt; pressing `Ctrl+C` while idle exits
+  cleanly.
 - Headless & diagnostic CLI flags:
   - `velorax -p "<task>"` runs one task and exits; piped stdin is automatically
     appended as context (`git diff | velorax -p "review this"`), and

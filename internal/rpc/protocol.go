@@ -73,8 +73,10 @@ type Request struct {
 	// continuation_response, when the GUI let the user edit the
 	// repeated call's input.
 	UpdatedArgs string `json:"updated_args,omitempty"`
-	// Count is the turn count for rollback (default 1 when omitted).
+	// Count is the turn count for rollback (default 1 when omitted) or limit for search_sessions.
 	Count int `json:"count,omitempty"`
+	// Query is the search string for search_sessions.
+	Query string `json:"query,omitempty"`
 	// QuestionID names the question_request being answered, for
 	// question_response (the ask_user tool's structured questions).
 	QuestionID string `json:"question_id,omitempty"`
