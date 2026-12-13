@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"velorax/internal/llm"
 	"velorax/internal/privatefile"
@@ -19,9 +20,23 @@ import (
 // corrupt records are errors, including records before a clear/checkpoint.
 // end is the end of the valid prefix; newline reports a valid final record
 // that needs its delimiter restored before appending.
+var scanBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
 func scanRecords(f io.Reader, visit func([]byte, llm.Message)) (end int64, newline, torn bool, err error) {
+	bp := scanBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bp) <= 256*1024 {
+			*bp = (*bp)[:cap(*bp)]
+			scanBufPool.Put(bp)
+		}
+	}()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), maxRecordBytes)
+	sc.Buffer(*bp, maxRecordBytes)
 	var advance int
 	var terminated bool
 	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
