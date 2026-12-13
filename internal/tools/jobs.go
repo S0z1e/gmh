@@ -379,6 +379,13 @@ func (e *Executor) ForgetJob(job *Job) {
 	reg.mu.Unlock()
 }
 
+// currentSessionID returns the active session ID under jobsMu.
+func (e *Executor) currentSessionID() string {
+	e.jobsMu.Lock()
+	defer e.jobsMu.Unlock()
+	return e.sessionID
+}
+
 // SwitchSession selects the job registry for session id and clears read snapshots.
 func (e *Executor) SwitchSession(id string) {
 	e.editMu.Lock()

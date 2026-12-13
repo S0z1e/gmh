@@ -813,8 +813,10 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		}
 	}
 	if e.Hooks != nil {
+		sessionID := e.currentSessionID()
 		if _, err := e.Hooks.Run(ctx, hooks.Payload{
 			Event:     hooks.EventPreToolUse,
+			SessionID: sessionID,
 			Tool:      name,
 			Args:      json.RawMessage(argsJSON),
 			Workspace: e.Root,
@@ -824,6 +826,7 @@ func (e *Executor) Dispatch(ctx context.Context, name, argsJSON string) (result 
 		defer func() {
 			_, _ = e.Hooks.Run(ctx, hooks.Payload{
 				Event:     hooks.EventPostToolUse,
+				SessionID: sessionID,
 				Tool:      name,
 				Args:      json.RawMessage(argsJSON),
 				Output:    result.Text,

@@ -18,6 +18,7 @@ import (
 	"velorax/internal/approvalmode"
 	"velorax/internal/checkpoint"
 	"velorax/internal/failureguard"
+	"velorax/internal/hooks"
 	"velorax/internal/llm"
 	"velorax/internal/session"
 	"velorax/internal/textutil"
@@ -1152,13 +1153,27 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				// model as a user message and the turn continues,
 				// up to MaxStopBlocks feedback rounds. A further veto stops
 				// with an incomplete outcome, never a successful end_turn.
-				if ctx.Err() == nil && c.Exec != nil && c.Exec.Plugins != nil {
+				if ctx.Err() == nil && c.Exec != nil && (c.Exec.Plugins != nil || c.Exec.Hooks != nil) {
 					c.verificationTouch(ctx)
 					sessionID := ""
 					if c.Session != nil {
 						sessionID = c.Session.ID
 					}
-					if reason := c.Exec.Plugins.RunStopHooks(ctx, sessionID, lastText); reason != "" {
+					reason := ""
+					if c.Exec.Plugins != nil {
+						reason = c.Exec.Plugins.RunStopHooks(ctx, sessionID, lastText)
+					}
+					if reason == "" && c.Exec.Hooks != nil {
+						if _, err := c.Exec.Hooks.Run(ctx, hooks.Payload{
+							Event:     hooks.EventStop,
+							SessionID: sessionID,
+							Output:    lastText,
+							Workspace: c.Exec.Root,
+						}); err != nil {
+							reason = err.Error()
+						}
+					}
+					if reason != "" {
 						if stopBlocks >= MaxStopBlocks {
 							err := fmt.Errorf("stop hook veto cap reached (%d); task incomplete: %s", MaxStopBlocks, reason)
 							c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: "[harness task outcome]\nTask incomplete: the stop hook veto limit was reached. Outstanding issue: " + reason})

@@ -630,6 +630,15 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, a.Close())
 	}
+	if a.Hooks != nil {
+		if _, err := a.Hooks.Run(ctx, hooks.Payload{
+			Event:     hooks.EventSessionStart,
+			SessionID: store.ID,
+			Workspace: absRoot,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: hook SessionStart: %v\n", err)
+		}
+	}
 	return a, nil
 }
 
@@ -935,13 +944,21 @@ func (a *App) sessionID() string {
 // Setup fires nothing — plugins are not loaded yet when it is
 // created, and Setup builds it directly, not through NewSession.)
 func (a *App) fireSessionEvents(oldID, newID string) {
-	if a.Plugins == nil {
-		return
-	}
 	ctx := context.Background()
-	a.Plugins.RunSessionStartHooks(ctx, newID)
-	if oldID != "" && oldID != newID {
-		a.Plugins.RunSessionSwitchHooks(ctx, newID, oldID)
+	if a.Plugins != nil {
+		a.Plugins.RunSessionStartHooks(ctx, newID)
+		if oldID != "" && oldID != newID {
+			a.Plugins.RunSessionSwitchHooks(ctx, newID, oldID)
+		}
+	}
+	if a.Hooks != nil {
+		if _, err := a.Hooks.Run(ctx, hooks.Payload{
+			Event:     hooks.EventSessionStart,
+			SessionID: newID,
+			Workspace: a.Root,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: hook SessionStart: %v\n", err)
+		}
 	}
 }
 

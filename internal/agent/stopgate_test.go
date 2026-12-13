@@ -7,10 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"velorax/internal/hooks"
 	"velorax/internal/llm"
 	"velorax/internal/tools"
 )
@@ -184,5 +186,56 @@ func TestSuccessfulReadCanPrecedeFinalResponseAfterOneFailure(t *testing.T) {
 	// The turn survived past the second (successful) step: no blocked error.
 	if calls != 3 {
 		t.Fatalf("LLM calls = %d, want 3 (fail, success, done)", calls)
+	}
+}
+
+func TestShellStopHookBlocksOnceThenEnds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell stop hook test")
+	}
+	root := t.TempDir()
+	marker := filepath.Join(root, "stop-seen")
+	runner, err := hooks.NewRunner(root, hooks.Config{
+		hooks.EventStop: {
+			{Command: `if [ ! -f "` + marker + `" ]; then touch "` + marker + `"; echo "run tests first" >&2; exit 1; fi`},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if atomic.AddInt32(&calls, 1) == 1 {
+			fmt.Fprint(w, textSSE("first answer"))
+			return
+		}
+		fmt.Fprint(w, textSSE("verified answer"))
+	}))
+	defer srv.Close()
+	cfg := &Config{
+		Client: &llm.Client{APIKey: "test-key", Model: "test-model", API: "chat", BaseURL: srv.URL},
+		Exec:   &tools.Executor{Root: root, Hooks: runner},
+		Tools:  ToolDefs(),
+		System: "test system",
+	}
+	var blocked []string
+	cfg.OnEvent = func(e Event) {
+		if e.Kind == EventStopBlocked {
+			blocked = append(blocked, e.Text)
+		}
+	}
+	text, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Content: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text != "verified answer" {
+		t.Fatalf("final text = %q, want verified answer", text)
+	}
+	if calls != 2 {
+		t.Fatalf("LLM calls = %d, want 2", calls)
+	}
+	if len(blocked) != 1 || !strings.Contains(blocked[0], "run tests first") {
+		t.Fatalf("blocked events = %v, want 1 containing 'run tests first'", blocked)
 	}
 }
