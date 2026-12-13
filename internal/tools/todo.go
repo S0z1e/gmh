@@ -68,6 +68,25 @@ func (s *TodoStore) List() []TodoItem {
 	return out
 }
 
+// Clear drops all stored todos for the current session.
+func (s *TodoStore) Clear() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.items = nil
+	s.mu.Unlock()
+}
+
+// Format returns a human-readable checklist of the current session's todos.
+func (s *TodoStore) Format() string {
+	items := s.List()
+	if len(items) == 0 {
+		return "No todos in this session."
+	}
+	return formatTodoList(items)
+}
+
 func formatTodoList(items []TodoItem) string {
 	if len(items) == 0 {
 		return "Todo list cleared (0 items)."
@@ -102,4 +121,37 @@ func (e *Executor) todoStore() *TodoStore {
 
 func (e *Executor) TodoWrite(a TodoWriteArgs) (string, error) {
 	return e.todoStore().Replace(a.Todos)
+}
+
+// ListTodos safely returns the current session's todos without racing lazy init.
+func (e *Executor) ListTodos() []TodoItem {
+	if e == nil {
+		return nil
+	}
+	e.auditMu.Lock()
+	todos := e.Todos
+	e.auditMu.Unlock()
+	return todos.List()
+}
+
+// FormatTodos safely returns the formatted checklist for the current session.
+func (e *Executor) FormatTodos() string {
+	if e == nil {
+		return "No todos in this session."
+	}
+	e.auditMu.Lock()
+	todos := e.Todos
+	e.auditMu.Unlock()
+	return todos.Format()
+}
+
+// ClearTodos safely clears the current session's todos.
+func (e *Executor) ClearTodos() {
+	if e == nil {
+		return
+	}
+	e.auditMu.Lock()
+	todos := e.Todos
+	e.auditMu.Unlock()
+	todos.Clear()
 }

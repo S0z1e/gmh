@@ -337,7 +337,7 @@ func (s *Server) handleLine(line string) {
 			return
 		}
 		s.respond(req, map[string]any{"cancelled": s.app.Cfg.CancelSubtask(req.InvocationID)}, nil)
-	case "get_state", "usage", "jobs", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
+	case "get_state", "usage", "jobs", "todos", "list_sessions", "list_plugins", "list_models", "list_skills", "history":
 		s.handleQuery(req)
 	case "prompt":
 		s.handlePrompt(req)
@@ -405,7 +405,7 @@ func (s *Server) handlePrompt(req Request) {
 				ctrl = Request{ID: req.ID, Type: typ, Name: parts[0], New: parts[1]}
 			}
 		}
-		if typ == "usage" || typ == "jobs" || typ == "list_sessions" || typ == "list_plugins" || typ == "get_state" {
+		if typ == "usage" || typ == "jobs" || typ == "todos" || typ == "list_sessions" || typ == "list_plugins" || typ == "get_state" {
 			// Read-only: answer at once, like the request of the same name.
 			s.handleQuery(ctrl)
 			return
@@ -443,6 +443,8 @@ func slashRequest(line string) (typ, arg string) {
 		return "usage", ""
 	case line == "/jobs":
 		return "jobs", ""
+	case line == "/todo" || line == "/todos":
+		return "todos", ""
 	case line == "/clear":
 		return "clear", ""
 	case line == "/compact":
@@ -650,6 +652,10 @@ func (s *Server) handleQuery(req Request) {
 		s.workMu.Lock()
 		queued := len(s.work)
 		s.workMu.Unlock()
+		undoTurns := 0
+		if s.app != nil && s.app.Undo != nil {
+			undoTurns = s.app.Undo.Len()
+		}
 		data := map[string]any{
 			"session": st.sessionID, "model": st.model, "api": st.api,
 			"mode": st.mode, "tool_mode": st.toolMode, "root": st.root, "streaming": st.streaming,
@@ -657,7 +663,7 @@ func (s *Server) handleQuery(req Request) {
 			"queued":            queued, "messages": st.messages, "turns": st.turns,
 			"total_tokens":   st.sessionUsage.TotalTokens,
 			"context_window": st.contextWindow, "max_tokens": st.maxTokens,
-			"max_steps": st.maxSteps,
+			"max_steps": st.maxSteps, "undo_turns": undoTurns,
 		}
 		s.respond(req, data, nil)
 	case "usage":
@@ -669,6 +675,15 @@ func (s *Server) handleQuery(req Request) {
 		s.respond(req, data, nil)
 	case "jobs":
 		s.respond(req, map[string]any{"jobs": s.jobsList()}, nil)
+	case "todos":
+		var items []tools.TodoItem
+		if s.app != nil && s.app.Cfg != nil && s.app.Cfg.Exec != nil {
+			items = s.app.Cfg.Exec.ListTodos()
+		}
+		if items == nil {
+			items = []tools.TodoItem{}
+		}
+		s.respond(req, map[string]any{"todos": items}, nil)
 	case "list_sessions":
 		list, err := session.List()
 		if err != nil {

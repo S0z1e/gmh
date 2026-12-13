@@ -1249,6 +1249,9 @@ func (r *Runner) ClearHistory() error {
 		return fmt.Errorf("save clear marker: %w", err)
 	}
 	r.App.History = nil
+	if r.App.Cfg != nil && r.App.Cfg.Exec != nil {
+		r.App.Cfg.Exec.ClearTodos()
+	}
 	return nil
 }
 
@@ -1440,6 +1443,13 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 		return false
 	case "/jobs":
 		r.printJobs()
+		return false
+	case "/todo", "/todos":
+		if r.App.Cfg != nil && r.App.Cfg.Exec != nil {
+			r.Print("%s", r.App.Cfg.Exec.FormatTodos())
+		} else {
+			r.Print("No todos in this session.")
+		}
 		return false
 	case "/clear":
 		r.LastErr = r.ClearHistory()

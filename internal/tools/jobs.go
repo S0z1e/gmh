@@ -386,14 +386,15 @@ func (e *Executor) currentSessionID() string {
 	return e.sessionID
 }
 
-// SwitchSession selects the job registry for session id and clears read snapshots.
+// SwitchSession selects the job registry for session id and clears per-session
+// transient state (read snapshots, todos, and file undo history when changing sessions).
 func (e *Executor) SwitchSession(id string) {
 	e.editMu.Lock()
 	e.snapshots = nil
 	e.editMu.Unlock()
 
 	e.jobsMu.Lock()
-	defer e.jobsMu.Unlock()
+	changed := e.sessionID != "" && e.sessionID != id
 	if e.sessionJobs == nil {
 		e.sessionJobs = make(map[string]*JobRegistry)
 	}
@@ -408,6 +409,16 @@ func (e *Executor) SwitchSession(id string) {
 		if id != "" {
 			e.sessionJobs[id] = e.jobs
 		}
+	}
+	e.jobsMu.Unlock()
+
+	if changed {
+		e.auditMu.Lock()
+		todos := e.Todos
+		undo := e.Undo
+		e.auditMu.Unlock()
+		todos.Clear()
+		undo.Clear()
 	}
 }
 

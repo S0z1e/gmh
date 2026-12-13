@@ -85,6 +85,31 @@ func (u *UndoStack) RecordBeforeModify(absPath string) {
 	}
 }
 
+// Clear drops all recorded turn snapshots (for example, when switching sessions).
+func (u *UndoStack) Clear() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.turns = nil
+	u.current = nil
+	u.mu.Unlock()
+}
+
+// Len returns the number of undoable turns currently recorded.
+func (u *UndoStack) Len() int {
+	if u == nil {
+		return 0
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	n := len(u.turns)
+	if u.current != nil && len(u.current.files) > 0 {
+		n++
+	}
+	return n
+}
+
 // UndoLastTurn restores all files modified in the most recent non-empty turn
 // and returns the list of restored/removed absolute paths.
 func (u *UndoStack) UndoLastTurn() ([]string, error) {
