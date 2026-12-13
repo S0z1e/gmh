@@ -287,6 +287,150 @@ func Setup(p Params) (*App, error) {
 	return SetupContext(context.Background(), p)
 }
 
+type resolvedProvider struct {
+	key     string
+	name    string
+	model   config.Model
+	apiMode string
+	baseURL string
+	apiKey  string
+	headers map[string]string
+	mode    string
+}
+
+func resolveBoolSetting(flagVal bool, envKey string, cfgVal *bool) bool {
+	if v := os.Getenv(envKey); v == "1" || strings.EqualFold(v, "true") {
+		flagVal = true
+	}
+	if cfgVal != nil && *cfgVal {
+		flagVal = true
+	}
+	return flagVal
+}
+
+func resolveProviderSettings(p Params, cfg *config.File) (resolvedProvider, error) {
+	prov, ok := cfg.Select(p.Provider)
+	if !ok {
+		return resolvedProvider{}, fmt.Errorf("unknown provider %q (configured: %s)", p.Provider, strings.Join(cfg.ProviderNames(), ", "))
+	}
+	providerKey := cfg.SelectedName(p.Provider)
+	provName := providerKey
+	if provName == "" {
+		provName = "default"
+	}
+	if !cfg.HasProviders() {
+		global, _ := config.GlobalPath()
+		return resolvedProvider{}, fmt.Errorf("no providers configured: add a provider to %s; project config requires a trusted workspace (--workspace-trust trust)", global)
+	}
+	modelID := p.Model
+	if modelID == "" {
+		modelID = os.Getenv("OPENAI_MODEL")
+	}
+	if modelID == "" && (p.Provider == "" || p.Provider == cfg.DefaultProvider) {
+		modelID = cfg.DefaultModel
+	}
+	mdl, ok := prov.ResolveModel(modelID)
+	if !ok {
+		return resolvedProvider{}, fmt.Errorf("unknown model %q for provider %q (models: %s)", modelID, provName, modelIDs(prov))
+	}
+	if mdl.ID == "" {
+		return resolvedProvider{}, fmt.Errorf("provider %q: no model configured (set \"model\" or add a \"models\" entry)", provName)
+	}
+	rawAPI := p.API
+	if rawAPI == "" {
+		rawAPI = os.Getenv("OPENAI_API_MODE")
+	}
+	if rawAPI == "" {
+		rawAPI = mdl.API
+	}
+	if rawAPI == "" {
+		return resolvedProvider{}, fmt.Errorf("provider %q: api is required (chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai)", provName)
+	}
+	apiMode, err := config.NormalizeAPI(rawAPI)
+	if err != nil {
+		return resolvedProvider{}, fmt.Errorf("invalid -api: %w", err)
+	}
+	baseURL := os.Getenv("OPENAI_BASE_URL")
+	if baseURL == "" {
+		baseURL = mdl.BaseURL
+	}
+	if baseURL == "" {
+		return resolvedProvider{}, fmt.Errorf("provider %q: baseUrl is required", provName)
+	}
+	apiKey, headers, err := prov.ResolveCredentials(mdl, baseURL, os.Getenv("OPENAI_BASE_URL") != "")
+	if err != nil {
+		return resolvedProvider{}, fmt.Errorf("provider %q: %w", provName, err)
+	}
+	mode := p.Mode
+	if mode == "" {
+		mode = cfg.Mode
+	}
+	if mode == "" {
+		mode = approvalmode.Suggest
+	}
+	if err := approvalmode.Validate(mode); err != nil {
+		return resolvedProvider{}, err
+	}
+	return resolvedProvider{
+		key: providerKey, name: provName, model: mdl, apiMode: apiMode,
+		baseURL: baseURL, apiKey: apiKey, headers: headers, mode: mode,
+	}, nil
+}
+
+func configureExecutor(a *App, p Params, cfg *config.File, identity workspace.Identity, trusted bool, mdl config.Model, store *session.Store, pluginReg *plugins.Registry, memStore *memory.Store) (*tools.Executor, error) {
+	absRoot := identity.Path
+	hookRunner, err := hooks.NewRunner(absRoot, cfg.Hooks)
+	if err != nil {
+		return nil, fmt.Errorf("compile hooks: %w", err)
+	}
+	a.Hooks = hookRunner
+	undoStack := &tools.UndoStack{}
+	a.Undo = undoStack
+	executor := &tools.Executor{
+		Root: absRoot, UntrustedWorkspace: !trusted,
+		ImageInput: slices.Contains(mdl.Input, "image"),
+		Plugins:    pluginReg, Hooks: hookRunner, Memory: memStore,
+		WebSearchConfig: cfg.WebSearch, Undo: undoStack,
+		BashEnv: cfg.BashEnv, OutputDir: store.OutputDir(), OutputID: store.OutputID(),
+	}
+	if trusted {
+		executor.Guidance = guidance.ForWorkspace(identity)
+	}
+	executor.SwitchSession(store.ID)
+	if p.BashTimeoutSeconds > 0 {
+		executor.BashTimeout = time.Duration(p.BashTimeoutSeconds) * time.Second
+	} else if v := os.Getenv("OPENAI_BASH_TIMEOUT_SECONDS"); v != "" {
+		var secs int
+		if _, err := fmt.Sscanf(v, "%d", &secs); err == nil && secs > 0 {
+			executor.BashTimeout = time.Duration(secs) * time.Second
+		}
+	} else if cfg.BashTimeoutSeconds != nil {
+		executor.BashTimeout = time.Duration(*cfg.BashTimeoutSeconds) * time.Second
+	}
+	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
+
+	bgThreshold := resolveSecondsSetting(p.BackgroundThresholdSeconds, true, "OPENAI_BG_THRESHOLD_SECONDS", cfg.BgThresholdSeconds, tools.DefaultBackgroundThreshold, 0)
+	if p.DisableBackground {
+		bgThreshold = 0
+	}
+	executor.BackgroundThreshold = bgThreshold
+	executor.BackgroundMaxLifetime = resolveSecondsSetting(p.BackgroundMaxLifetimeSeconds, false, "OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS", cfg.BackgroundMaxLifetimeSeconds, 0, -1)
+
+	if resolveBoolSetting(p.Sandbox, "VELORAX_SANDBOX", cfg.Sandbox) {
+		sandboxBin, err := tools.LocateAndProbeSandbox()
+		if err != nil {
+			return nil, err
+		}
+		executor.Sandbox = true
+		executor.BwrapPath = sandboxBin
+	}
+	if trusted {
+		a.LSP = lsp.NewManager(absRoot, cfg.LSPServers)
+		executor.LSP = a.LSP
+	}
+	return executor, nil
+}
+
 // SetupContext uses the caller's context for plugin discovery. Cancelling
 // startup releases the session writer and returns the caller's error.
 func SetupContext(ctx context.Context, p Params) (*App, error) {
@@ -311,96 +455,17 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		return nil, err
 	}
 
-	// Config: flag > env > project file > global file > built-in
-	// default. A bad config file fails fast, before any session
-	// is created.
 	var cfg *config.File
 	if p.ConfigPath != "" {
-		var err error
 		cfg, err = config.LoadExplicit(p.ConfigPath)
-		if err != nil {
-			return nil, err
-		}
 	} else {
-		var err error
 		cfg, err = config.LoadForTrust(absRoot, trusted)
-		if err != nil {
-			return nil, err
-		}
 	}
-	prov, ok := cfg.Select(p.Provider)
-	if !ok {
-		return nil, fmt.Errorf("unknown provider %q (configured: %s)", p.Provider, strings.Join(cfg.ProviderNames(), ", "))
-	}
-	// providerKey is the Select argument that produced this client. An omitted
-	// --provider still records the provider chosen now, so a later default
-	// cannot retarget an investigation onto another provider.
-	providerKey := cfg.SelectedName(p.Provider)
-	provName := providerKey
-	if provName == "" {
-		provName = "default"
-	}
-
-	// A provider must be configured by the user: there is no
-	// built-in default provider any more.
-	if !cfg.HasProviders() {
-		global, _ := config.GlobalPath()
-		return nil, fmt.Errorf("no providers configured: add a provider to %s; project config requires a trusted workspace (--workspace-trust trust)", global)
-	}
-
-	// Model: flag > env > defaultModel (when the selected provider
-	// is the default one) > provider default > first models entry.
-	modelID := p.Model
-	if modelID == "" {
-		modelID = os.Getenv("OPENAI_MODEL")
-	}
-	if modelID == "" && (p.Provider == "" || p.Provider == cfg.DefaultProvider) {
-		modelID = cfg.DefaultModel
-	}
-	mdl, ok := prov.ResolveModel(modelID)
-	if !ok {
-		return nil, fmt.Errorf("unknown model %q for provider %q (models: %s)", modelID, provName, modelIDs(prov))
-	}
-	if mdl.ID == "" {
-		return nil, fmt.Errorf("provider %q: no model configured (set \"model\" or add a \"models\" entry)", provName)
-	}
-
-	// API shape: flag > env > model/provider. A provider needs an
-	// api at provider or model level; there is no silent default.
-	rawAPI := p.API
-	if rawAPI == "" {
-		rawAPI = os.Getenv("OPENAI_API_MODE")
-	}
-	if rawAPI == "" {
-		rawAPI = mdl.API
-	}
-	if rawAPI == "" {
-		return nil, fmt.Errorf("provider %q: api is required (chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai)", provName)
-	}
-	apiMode, err := config.NormalizeAPI(rawAPI)
 	if err != nil {
-		return nil, fmt.Errorf("invalid -api: %w", err)
+		return nil, err
 	}
-
-	baseURL := os.Getenv("OPENAI_BASE_URL")
-	if baseURL == "" {
-		baseURL = mdl.BaseURL
-	}
-	if baseURL == "" {
-		return nil, fmt.Errorf("provider %q: baseUrl is required", provName)
-	}
-	apiKey, headers, err := prov.ResolveCredentials(mdl, baseURL, os.Getenv("OPENAI_BASE_URL") != "")
+	rp, err := resolveProviderSettings(p, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("provider %q: %w", provName, err)
-	}
-	mode := p.Mode
-	if mode == "" {
-		mode = cfg.Mode
-	}
-	if mode == "" {
-		mode = approvalmode.Suggest
-	}
-	if err := approvalmode.Validate(mode); err != nil {
 		return nil, err
 	}
 
@@ -418,7 +483,6 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		}
 		return nil, err
 	}
-
 	setupComplete := false
 	defer func() {
 		if !setupComplete {
@@ -438,17 +502,13 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 
 	skillList := skills.DiscoverForTrust(absRoot, trusted)
 	a.Skills = skillList
-	system := agent.SystemPrompt
-	system += skills.Listing(skillList)
+	system := agent.SystemPrompt + skills.Listing(skillList)
 	memStore := memory.Open(absRoot)
 	a.Memory = memStore
 	if idx := memStore.PromptIndex(4096); idx != "" {
 		system += "\n\n" + idx
 	}
 
-	// Plugins: a bad plugin is skipped with a warning on stderr; it
-	// never fails Setup. Disabled with VELORAX_PLUGINS=0, or one by
-	// one in the config file (plugins.disabled).
 	disabled := []string{}
 	if cfg.Plugins != nil {
 		disabled = cfg.Plugins.Disabled
@@ -461,107 +521,15 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		return nil, err
 	}
 	a.Plugins = pluginReg
-	pluginTools := pluginReg.ToolDefs()
-	// The mode callbacks: a plugin command (e.g. /plan) switches
-	// the tool mode through the registry, and getMode reads it back.
-	// Wired here, after Load; they only run at runtime, once Setup
-	// has built the agent config below.
 	pluginReg.ModeSetter = func(name string) error { return a.SetToolMode(agent.ToolMode(name)) }
 	pluginReg.ModeGetter = func() string { return string(a.ToolMode()) }
 	pluginReg.SessionGetter = a.sessionID
 
-	hookRunner, err := hooks.NewRunner(absRoot, cfg.Hooks)
+	executor, err := configureExecutor(a, p, cfg, identity, trusted, rp.model, store, pluginReg, memStore)
 	if err != nil {
-		return nil, fmt.Errorf("compile hooks: %w", err)
-	}
-	a.Hooks = hookRunner
-	undoStack := &tools.UndoStack{}
-	a.Undo = undoStack
-	executor := &tools.Executor{Root: absRoot, UntrustedWorkspace: !trusted, ImageInput: slices.Contains(mdl.Input, "image"), Plugins: pluginReg, Hooks: hookRunner, Memory: memStore, WebSearchConfig: cfg.WebSearch, Undo: undoStack}
-	if trusted {
-		executor.Guidance = guidance.ForWorkspace(identity)
-	}
-	executor.BashEnv = cfg.BashEnv
-	// Bash output files live in this session's directory (never in
-	// the project tree): the loop's read tool can pull them, and a
-	// new session / resume re-points the executor (see newSession
-	// and LoadSession, which reset it alongside the audit hook).
-	executor.OutputDir = store.OutputDir()
-	executor.OutputID = store.OutputID()
-	executor.SwitchSession(store.ID)
-	if p.BashTimeoutSeconds > 0 {
-		executor.BashTimeout = time.Duration(p.BashTimeoutSeconds) * time.Second
-	} else if v := os.Getenv("OPENAI_BASH_TIMEOUT_SECONDS"); v != "" {
-		var secs int
-		if _, err := fmt.Sscanf(v, "%d", &secs); err == nil && secs > 0 {
-			executor.BashTimeout = time.Duration(secs) * time.Second
-		}
-	} else if cfg.BashTimeoutSeconds != nil {
-		executor.BashTimeout = time.Duration(*cfg.BashTimeoutSeconds) * time.Second
-	}
-	executor.SetAudit(func(e tools.AuditEntry) { _ = store.Audit(e) })
-
-	// Background threshold: flag wins, else env, else config, else 120s default.
-	// 0 disables backgrounding; -p disables it outright.
-	bgThreshold := resolveSecondsSetting(
-		p.BackgroundThresholdSeconds,
-		true,
-		"OPENAI_BG_THRESHOLD_SECONDS",
-		cfg.BgThresholdSeconds,
-		tools.DefaultBackgroundThreshold,
-		0,
-	)
-	if p.DisableBackground {
-		bgThreshold = 0
-	}
-	executor.BackgroundThreshold = bgThreshold
-
-	// Background max lifetime: flag wins, else env, else config, else 2h default.
-	// 0 in env/config (or <0 in Params) disables the cap.
-	executor.BackgroundMaxLifetime = resolveSecondsSetting(
-		p.BackgroundMaxLifetimeSeconds,
-		false,
-		"OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS",
-		cfg.BackgroundMaxLifetimeSeconds,
-		0,
-		-1,
-	)
-
-	// Sandbox: flag wins, else env, else config. bwrap is located and
-	// probed now so a broken sandbox fails at startup, not on the
-	// first bash call.
-	sandbox := p.Sandbox
-	if v := os.Getenv("VELORAX_SANDBOX"); v == "1" || strings.EqualFold(v, "true") {
-		sandbox = true
-	}
-	if cfg.Sandbox != nil && *cfg.Sandbox {
-		sandbox = true
-	}
-	if sandbox {
-		sandboxBin, err := tools.LocateAndProbeSandbox()
-		if err != nil {
-			return nil, err
-		}
-		executor.Sandbox = true
-		executor.BwrapPath = sandboxBin
+		return nil, err
 	}
 
-	deny := p.DenyInsteadOfPrompt
-	if v := os.Getenv("OPENAI_DENY_INSTEAD_OF_PROMPT"); v == "1" || strings.EqualFold(v, "true") {
-		deny = true
-	}
-	if cfg.DenyInsteadOfPrompt != nil && *cfg.DenyInsteadOfPrompt {
-		deny = true
-	}
-
-	maxTokens := resolveMaxTokens(mdl, cfg)
-
-	if trusted {
-		a.LSP = lsp.NewManager(absRoot, cfg.LSPServers)
-		executor.LSP = a.LSP
-	}
-
-	// MCP servers: connect configured servers and expose their tools.
 	var mcpTools []llm.ToolDef
 	if len(cfg.MCPServers) > 0 {
 		mgr := mcp.Connect(ctx, cfg.MCPServers, absRoot)
@@ -573,51 +541,45 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		mcpTools = mgr.ToolDefs()
 	}
 
-	a.Model = mdl
+	a.Model = rp.model
 	a.Config = cfg
-	a.Provider = provName
-	// The tool mode starts at default, with the full tool list.
+	a.Provider = rp.name
 	a.toolMode = agent.ToolModeDefault
-	a.allTools = append(append(agent.ToolDefs(), pluginTools...), mcpTools...)
+	a.allTools = append(append(agent.ToolDefs(), pluginReg.ToolDefs()...), mcpTools...)
 	if !trusted {
 		a.allTools = slices.DeleteFunc(a.allTools, func(d llm.ToolDef) bool {
 			return d.Function.Name == tools.GuidanceTool || d.Function.Name == tools.GitStatusTool || d.Function.Name == tools.LSPTool
 		})
 	}
-	timeout, idle := clientTimeouts(mdl)
+	timeout, idle := clientTimeouts(rp.model)
+	contextLimit := resolveContextLimit(p.ContextLimit, rp.model, cfg)
+	a.ContextLimit = contextLimit
 	a.Cfg = &agent.Config{
-		Client:              &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
-		ProviderName:        providerKey,
+		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
+		ProviderName:        rp.key,
 		ConfigPath:          p.ConfigPath,
 		Exec:                executor,
 		Tools:               a.allTools,
 		System:              system,
 		TraceRequests:       true,
-		Mode:                mode,
+		Mode:                rp.mode,
 		MaxSteps:            resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
 		Session:             store,
 		Verification:        cfg.Verification,
-		DenyInsteadOfPrompt: deny,
+		DenyInsteadOfPrompt: resolveBoolSetting(p.DenyInsteadOfPrompt, "OPENAI_DENY_INSTEAD_OF_PROMPT", cfg.DenyInsteadOfPrompt),
 		Headless:            p.Headless,
+		ContextLimit:        contextLimit,
 	}
-
-	contextLimit := resolveContextLimit(p.ContextLimit, mdl, cfg)
-	a.ContextLimit = contextLimit
-	a.Cfg.ContextLimit = contextLimit
-
 	a.TUITheme = os.Getenv("VELORAX_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme
 	}
 
-	// Images stored in a resumed session carry only paths; re-read
-	// their bytes now, while the executor exists.
 	a.hydrateImages(a.History)
-	// -image attachments fail the run when a file cannot be loaded.
-	for _, p := range p.Images {
-		if _, err := a.AttachImage(p); err != nil {
+	for _, imgPath := range p.Images {
+		if _, err := a.AttachImage(imgPath); err != nil {
 			store.Close()
-			return nil, fmt.Errorf("-image %s: %w", p, err)
+			return nil, fmt.Errorf("-image %s: %w", imgPath, err)
 		}
 	}
 	for _, path := range p.Files {
@@ -632,9 +594,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 	if a.Hooks != nil {
 		if _, err := a.Hooks.Run(ctx, hooks.Payload{
-			Event:     hooks.EventSessionStart,
-			SessionID: store.ID,
-			Workspace: absRoot,
+			Event: hooks.EventSessionStart, SessionID: store.ID, Workspace: absRoot,
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "warning: hook SessionStart: %v\n", err)
 		}
@@ -1284,228 +1244,233 @@ func (r *Runner) Handle(ctx context.Context, line string) bool {
 	if line == "" {
 		return false
 	}
-	if line == "/attach" || strings.HasPrefix(line, "/attach ") {
-		r.handleAttach(strings.TrimSpace(strings.TrimPrefix(line, "/attach")))
+	if arg, matched := ParseJobsStopArg(line); matched {
+		r.handleJobsStop(arg)
 		return false
 	}
-	if line == "/image" || strings.HasPrefix(line, "/image ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(line, "/image"))
+	if strings.HasPrefix(line, "/") {
+		if quit, handled := r.handleSlashCommand(ctx, line); handled {
+			return quit
+		}
+	}
+	r.runOnce(ctx, line)
+	return false
+}
+
+func (r *Runner) handleJobsStop(arg string) {
+	if arg == "" {
+		r.Print("Usage: /jobs stop <job-id>")
+		return
+	}
+	res, err := r.App.Cfg.Exec.StopJob(arg)
+	if r.App.Store != nil {
+		if saved, saveErr := agent.SaveJobResultsMessages(r.App.Store, r.App.Cfg.Exec.Jobs()); saveErr == nil && len(saved) > 0 {
+			r.App.History = append(r.App.History, saved...)
+		}
+	}
+	if err != nil {
+		r.Print("[error] %v", err)
+		if res.Text != "" {
+			r.Print("%s", res.Text)
+		}
+		return
+	}
+	r.Print("%s", res.Text)
+}
+
+func (r *Runner) handleSlashCommand(ctx context.Context, line string) (quit, handled bool) {
+	cmd, rawArg, _ := strings.Cut(line, " ")
+	arg := strings.TrimSpace(rawArg)
+	switch cmd {
+	case "/attach":
+		r.handleAttach(arg)
+	case "/image":
+		r.handleImage(arg)
+	case "/sessions":
 		if arg == "" {
-			if len(r.App.PendingImages) == 0 {
-				r.Print("No images attached. Usage: /image <path> (png, jpg, gif, webp).")
-				return false
-			}
-			for _, img := range r.App.PendingImages {
-				r.Print("Attached: %s", img.Describe())
-			}
-			return false
+			r.printSessions()
+		} else {
+			return false, false
 		}
-		img, err := r.App.AttachImage(arg)
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
+	case "/plugins":
+		if arg == "" {
+			r.printPlugins()
+		} else {
+			return false, false
 		}
-		r.Print("Attached %s — will be sent with your next message.", img.Describe())
-		return false
-	}
-	if line == "/sessions" {
-		r.printSessions()
-		return false
-	}
-	if line == "/plugins" {
-		r.printPlugins()
-		return false
-	}
-	if line == "/resume" || strings.HasPrefix(line, "/resume ") {
-		id := strings.TrimSpace(strings.TrimPrefix(line, "/resume"))
-		if id == "" {
+	case "/resume":
+		if arg == "" {
 			r.Print("Usage: /resume <id> (see /sessions).")
-			return false
-		}
-		n, err := r.ResumeSession(id)
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.printResumed(id, n)
-		return false
-	}
-	if line == "/rename" || strings.HasPrefix(line, "/rename ") {
-		args := strings.Fields(strings.TrimSpace(strings.TrimPrefix(line, "/rename")))
-		if len(args) != 2 {
-			r.Print("Usage: /rename <old> <new>.")
-			return false
-		}
-		old, newID := args[0], args[1]
-		err := r.App.RenameSession(old, newID)
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("Renamed session %s → %s.", old, newID)
-		return false
-	}
-	if line == "/export" || strings.HasPrefix(line, "/export ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(line, "/export"))
-		written, err := r.ExportMarkdown(arg)
-		if err != nil {
-			r.LastErr = err
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("Exported session %s to %s.", r.App.Store.ID, written)
-		return false
-	}
-	if line == "/undo" {
-		paths, err := r.App.Undo.UndoLastTurn()
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("Undid last turn (%d file(s) restored):", len(paths))
-		for _, p := range paths {
-			r.Print("  %s", p)
-		}
-		return false
-	}
-	if line == "/rollback" || strings.HasPrefix(line, "/rollback ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(line, "/rollback"))
-		n := 1
-		if arg != "" {
-			if v, err := strconv.Atoi(arg); err != nil || v <= 0 {
-				r.Print("Usage: /rollback [N] (drop the last N turns, default 1).")
-				return false
-			} else {
-				n = v
-			}
-		}
-		dropped, archive, err := r.Rollback(n)
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("Rolled back %d turn(s) (%d messages dropped). Pre-rollback transcript saved to %s.", n, dropped, archive)
-		return false
-	}
-	if line == "/model" || strings.HasPrefix(line, "/model ") {
-		arg := strings.TrimSpace(strings.TrimPrefix(line, "/model"))
-		if arg == "" {
-			r.printModels()
-			return false
-		}
-		provider, model := SplitModelArg(arg)
-		provName, modelID, api, err := r.App.SwitchModel(provider, model)
-		if err != nil {
-			r.Print("[error] %v", err)
-			return false
-		}
-		r.Print("Switched to %s/%s (%s). Context window %d tokens; history replays through the new API.", provName, modelID, api, r.App.ContextLimit)
-		return false
-	}
-	if line == "/permissions" || strings.HasPrefix(line, "/permissions ") {
-		mode := strings.TrimSpace(strings.TrimPrefix(line, "/permissions"))
-		if mode == "" {
-			r.Print("Approval mode is %s. Use /permissions with %s.", r.App.Cfg.ApprovalMode(), approvalmode.Choices)
-		} else if err := r.App.SetApprovalMode(mode); err != nil {
+		} else if n, err := r.ResumeSession(arg); err != nil {
 			r.Print("[error] %v", err)
 		} else {
-			r.Print("Approval mode set to %s.", mode)
+			r.printResumed(arg, n)
 		}
-		return false
-	}
-	if arg, matched := ParseJobsStopArg(line); matched {
-		if arg == "" {
-			r.Print("Usage: /jobs stop <job-id>")
-			return false
-		}
-		res, err := r.App.Cfg.Exec.StopJob(arg)
-		if r.App.Store != nil {
-			if saved, saveErr := agent.SaveJobResultsMessages(r.App.Store, r.App.Cfg.Exec.Jobs()); saveErr == nil && len(saved) > 0 {
-				r.App.History = append(r.App.History, saved...)
-			}
-		}
-		if err != nil {
+	case "/rename":
+		args := strings.Fields(arg)
+		if len(args) != 2 {
+			r.Print("Usage: /rename <old> <new>.")
+		} else if err := r.App.RenameSession(args[0], args[1]); err != nil {
 			r.Print("[error] %v", err)
-			if res.Text != "" {
-				r.Print("%s", res.Text)
-			}
-			return false
+		} else {
+			r.Print("Renamed session %s → %s.", args[0], args[1])
 		}
-		r.Print("%s", res.Text)
-		return false
-	}
-	switch line {
+	case "/export":
+		if written, err := r.ExportMarkdown(arg); err != nil {
+			r.LastErr = err
+			r.Print("[error] %v", err)
+		} else {
+			r.Print("Exported session %s to %s.", r.App.Store.ID, written)
+		}
+	case "/undo":
+		if arg != "" {
+			return false, false
+		}
+		if paths, err := r.App.Undo.UndoLastTurn(); err != nil {
+			r.Print("[error] %v", err)
+		} else {
+			r.Print("Undid last turn (%d file(s) restored):", len(paths))
+			for _, p := range paths {
+				r.Print("  %s", p)
+			}
+		}
+	case "/rollback":
+		n := 1
+		if arg != "" {
+			v, err := strconv.Atoi(arg)
+			if err != nil || v <= 0 {
+				r.Print("Usage: /rollback [N] (drop the last N turns, default 1).")
+				return false, true
+			}
+			n = v
+		}
+		if dropped, archive, err := r.Rollback(n); err != nil {
+			r.Print("[error] %v", err)
+		} else {
+			r.Print("Rolled back %d turn(s) (%d messages dropped). Pre-rollback transcript saved to %s.", n, dropped, archive)
+		}
+	case "/model":
+		if arg == "" {
+			r.printModels()
+		} else {
+			provider, model := SplitModelArg(arg)
+			if provName, modelID, api, err := r.App.SwitchModel(provider, model); err != nil {
+				r.Print("[error] %v", err)
+			} else {
+				r.Print("Switched to %s/%s (%s). Context window %d tokens; history replays through the new API.", provName, modelID, api, r.App.ContextLimit)
+			}
+		}
+	case "/permissions":
+		if arg == "" {
+			r.Print("Approval mode is %s. Use /permissions with %s.", r.App.Cfg.ApprovalMode(), approvalmode.Choices)
+		} else if err := r.App.SetApprovalMode(arg); err != nil {
+			r.Print("[error] %v", err)
+		} else {
+			r.Print("Approval mode set to %s.", arg)
+		}
 	case "/help":
+		if arg != "" {
+			return false, false
+		}
 		r.printHelp()
-		return false
 	case "/status":
+		if arg != "" {
+			return false, false
+		}
 		r.printStatus()
-		return false
 	case "/quit", "/exit":
+		if arg != "" {
+			return false, false
+		}
 		if err := r.App.Close(); err != nil {
 			r.Print("[error] close session jobs: %v", err)
-			return false
+			return false, true
 		}
-		return true
+		return true, true
 	case "/usage":
+		if arg != "" {
+			return false, false
+		}
 		r.Print("[usage] session: %s\n[usage] current run: %s", r.SessionUsage, r.RunUsage)
-		return false
 	case "/prune-artifacts":
+		if arg != "" {
+			return false, false
+		}
 		report, err := session.PruneArtifacts(ctx, time.Now())
 		r.Print("[retention] removed %d unreferenced image blobs (%d bytes)", report.DeletedBlobs, report.ReclaimedBytes)
 		if err != nil {
 			r.LastErr = err
 			r.Print("[error] %v", err)
 		}
-		return false
 	case "/jobs":
+		if arg != "" {
+			return false, false
+		}
 		r.printJobs()
-		return false
 	case "/todo", "/todos":
+		if arg != "" {
+			return false, false
+		}
 		if r.App.Cfg != nil && r.App.Cfg.Exec != nil {
 			r.Print("%s", r.App.Cfg.Exec.FormatTodos())
 		} else {
 			r.Print("No todos in this session.")
 		}
-		return false
 	case "/clear":
-		r.LastErr = r.ClearHistory()
-		if r.LastErr != nil {
-			r.Print("[error] %v", r.LastErr)
-			return false
+		if arg != "" {
+			return false, false
 		}
-		r.Print("Context cleared. Cleared messages stay in %s but won't reload on --resume (it starts from the clear point).", r.App.Store.Path)
-		return false
+		if r.LastErr = r.ClearHistory(); r.LastErr != nil {
+			r.Print("[error] %v", r.LastErr)
+		} else {
+			r.Print("Context cleared. Cleared messages stay in %s but won't reload on --resume (it starts from the clear point).", r.App.Store.Path)
+		}
 	case "/compact":
+		if arg != "" {
+			return false, false
+		}
 		r.doCompact(ctx)
-		return false
-	}
-	// Plugin commands (/plan, /execute, ...): after the built-ins,
-	// before an unknown slash line falls through to the model as a
-	// task. A command is user-invoked, so it needs no approval.
-	if name, args, ok := ParsePluginCommand(line); ok {
-		if r.App.Plugins != nil && r.App.Plugins.HasCommand(name) {
-			out, err := r.RunCommand(ctx, name, args)
-			if err != nil {
+	default:
+		if name, args, ok := ParsePluginCommand(line); ok && r.App.Plugins != nil && r.App.Plugins.HasCommand(name) {
+			if out, err := r.RunCommand(ctx, name, args); err != nil {
 				r.Print("[error] %v", err)
 			} else {
 				r.Print("%s", out)
 			}
-			return false
+			return false, true
 		}
-	}
-	if name, ok := strings.CutPrefix(line, "/skill:"); ok {
-		n, err := r.LoadSkill(name)
-		r.LastErr = err
-		if err != nil {
-			r.Print("[error] %v", err)
-		} else {
-			r.Print("Loaded skill %s (%d bytes).", name, n)
+		if name, ok := strings.CutPrefix(line, "/skill:"); ok {
+			n, err := r.LoadSkill(name)
+			r.LastErr = err
+			if err != nil {
+				r.Print("[error] %v", err)
+			} else {
+				r.Print("Loaded skill %s (%d bytes).", name, n)
+			}
+			return false, true
 		}
-		return false
+		return false, false
 	}
-	r.runOnce(ctx, line)
-	return false
+	return false, true
+}
+
+func (r *Runner) handleImage(arg string) {
+	if arg == "" {
+		if len(r.App.PendingImages) == 0 {
+			r.Print("No images attached. Usage: /image <path> (png, jpg, gif, webp).")
+			return
+		}
+		for _, img := range r.App.PendingImages {
+			r.Print("Attached: %s", img.Describe())
+		}
+		return
+	}
+	img, err := r.App.AttachImage(arg)
+	if err != nil {
+		r.Print("[error] %v", err)
+		return
+	}
+	r.Print("Attached %s — will be sent with your next message.", img.Describe())
 }
 
 // printSessions lists the sessions, newest first, current marked *.
