@@ -22,6 +22,9 @@ func TestStreamProviderErrors(t *testing.T) {
 		{"responses", `{"type":"error","error":{"message":"bad input","code":"context_length_exceeded"}}`, "context_length_exceeded", false},
 		{"anthropic", `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`, "overloaded_error", true},
 		{"anthropic", `{"type":"error","error":{"type":"invalid_request_error","message":"bad thinking"}}`, "invalid_request_error", false},
+		{"gemini", `{"error":{"status":"RESOURCE_EXHAUSTED","code":429,"message":"quota exceeded"}}`, "RESOURCE_EXHAUSTED", true},
+		{"gemini", `{"error":{"status":"UNAVAILABLE","message":"backend overloaded"}}`, "UNAVAILABLE", true},
+		{"gemini", `{"error":{"status":"INVALID_ARGUMENT","code":400,"message":"missing thought_signature"}}`, "INVALID_ARGUMENT", false},
 	} {
 		t.Run(tc.api+tc.code, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "data: %s\n\n", tc.payload) }))

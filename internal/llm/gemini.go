@@ -43,6 +43,7 @@ type geminiFunctionResponse struct {
 type geminiPart struct {
 	Text             string                  `json:"text,omitempty"`
 	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
 	InlineData       *geminiInlineData       `json:"inlineData,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
@@ -171,6 +172,7 @@ func toGeminiContents(messages []Message) (*geminiContent, []geminiContent) {
 					args = json.RawMessage("{}")
 				}
 				appendPart("model", geminiPart{
+					ThoughtSignature: m.GeminiThoughtSignatures[tc.ID],
 					FunctionCall: &geminiFunctionCall{
 						ID:   tc.ID,
 						Name: tc.Function.Name,
@@ -425,6 +427,12 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 							Arguments: args,
 						},
 					})
+					if part.ThoughtSignature != "" {
+						if msg.GeminiThoughtSignatures == nil {
+							msg.GeminiThoughtSignatures = make(map[string]string)
+						}
+						msg.GeminiThoughtSignatures[id] = part.ThoughtSignature
+					}
 				}
 			}
 		}

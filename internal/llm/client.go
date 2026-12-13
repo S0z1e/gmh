@@ -1,11 +1,12 @@
-// Package llm is a tiny OpenAI-compatible client, stdlib only.
-// Three API modes, selected with Client.API ("chat", "responses" or
-// "anthropic"):
+// Package llm is a tiny LLM client, stdlib only.
+// Four API modes, selected with Client.API ("chat", "responses", "anthropic"
+// or "gemini"):
 //   - chat:      POST /v1/chat/completions, messages[], choices[0].message
 //   - responses: POST /v1/responses, instructions + input[], output[]
 //   - anthropic: POST /v1/messages, system + messages[], content blocks
+//   - gemini:    POST /v1beta/models/<model>:streamGenerateContent?alt=sse
 //
-// All three support SSE streaming and accumulate partial tool-call
+// All four support SSE streaming and accumulate partial tool-call
 // arguments, which is the part a non-streaming client gets wrong.
 // The agent loop only sees the shared Message / ToolCall types; the
 // translation to either wire format lives here.
@@ -53,6 +54,10 @@ type Message struct {
 	Files  []TextAttachment `json:"files,omitempty"`
 	// AnthropicContent preserves provider blocks and signatures for exact replay.
 	AnthropicContent []AnthropicContentBlock `json:"anthropic_content,omitempty"`
+	// GeminiThoughtSignatures preserves opaque Gemini 2.5/3.0 thoughtSignature
+	// tokens keyed by ToolCall.ID so multi-turn functionCall replay stays valid.
+	// Never sent to OpenAI or Anthropic wire endpoints.
+	GeminiThoughtSignatures map[string]string `json:"gemini_thought_signatures,omitempty"`
 }
 
 // GuidanceCursor identifies an exact continuation the harness showed to the model.

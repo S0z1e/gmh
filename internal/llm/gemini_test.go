@@ -217,13 +217,62 @@ func TestGeminiStreamErrorsAndTruncation(t *testing.T) {
 	t.Run("mid_stream_error_payload", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprint(w, `data: {"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}`+"\n\n")
+			fmt.Fprint(w, `data: {"error":{"status":"RESOURCE_EXHAUSTED","code":429,"message":"quota exceeded"}}`+"\n\n")
 		}))
 		defer srv.Close()
 		c := &Client{BaseURL: srv.URL, APIKey: "k", Model: "gemini-2.5-pro", API: "gemini"}
 		err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, nil, nil)
-		if err == nil || !strings.Contains(err.Error(), "quota exceeded") {
-			t.Fatalf("err = %v, want quota exceeded", err)
+		var se *StreamError
+		if !errors.As(err, &se) || se.Type != "RESOURCE_EXHAUSTED" || se.StatusCode != 429 || !IsRetryable(err) {
+			t.Fatalf("err = %#v (%v), want retryable RESOURCE_EXHAUSTED StreamError", se, err)
 		}
 	})
+}
+
+func TestGeminiThoughtSignatureCaptureReplayAndNoLeak(t *testing.T) {
+	var turn int
+	var secondReq geminiRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		turn++
+		raw, _ := io.ReadAll(r.Body)
+		if turn == 2 {
+			_ = json.Unmarshal(raw, &secondReq)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		if turn == 1 {
+			fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"fc1","name":"read","args":{"path":"a.go"}},"thoughtSignature":"sig-opaque-123"}]},"finishReason":"STOP"}]}`+"\n\n")
+			return
+		}
+		fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"all good"}]},"finishReason":"STOP"}]}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, APIKey: "k", Model: "gemini-2.5-pro", API: "gemini"}
+	var first Message
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "check"}}, nil, nil, func(m Message, _ Usage) { first = m }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if first.GeminiThoughtSignatures["fc1"] != "sig-opaque-123" {
+		t.Fatalf("captured signatures = %v, want fc1=sig-opaque-123", first.GeminiThoughtSignatures)
+	}
+	// Replay into Gemini turn 2: thoughtSignature must be echoed back on the functionCall part.
+	history := []Message{
+		{Role: "user", Content: "check"},
+		first,
+		{Role: "tool", ToolCallID: "fc1", Content: "package main"},
+	}
+	if err := c.Stream(context.Background(), history, nil, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(secondReq.Contents) < 2 || len(secondReq.Contents[1].Parts) != 1 || secondReq.Contents[1].Parts[0].ThoughtSignature != "sig-opaque-123" {
+		t.Fatalf("replayed model parts = %+v, want thoughtSignature preserved", secondReq.Contents)
+	}
+	// OpenAI chat wire format must never leak gemini_thought_signatures.
+	wire, err := json.Marshal(toChatWireMessages(history))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(wire), "sig-opaque-123") || strings.Contains(string(wire), "thought_signature") {
+		t.Fatalf("Gemini thought signature leaked into chat wire payload: %s", wire)
+	}
 }

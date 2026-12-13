@@ -23,12 +23,15 @@ func (e *StreamError) retryable() bool {
 		return false
 	}
 	switch e.Type {
-	case "invalid_request_error", "authentication_error", "permission_error", "not_found_error":
+	case "invalid_request_error", "authentication_error", "permission_error", "not_found_error",
+		"INVALID_ARGUMENT", "PERMISSION_DENIED", "UNAUTHENTICATED", "NOT_FOUND", "FAILED_PRECONDITION":
 		return false
 	}
 	for _, code := range []string{e.Type, e.Code} {
 		switch code {
-		case "overloaded_error", "overloaded", "rate_limit_error", "rate_limit_exceeded", "server_error", "api_error", "internal_error", "timeout_error", "request_timeout":
+		case "overloaded_error", "overloaded", "rate_limit_error", "rate_limit_exceeded",
+			"server_error", "api_error", "internal_error", "timeout_error", "request_timeout",
+			"RESOURCE_EXHAUSTED", "UNAVAILABLE", "INTERNAL", "DEADLINE_EXCEEDED", "ABORTED":
 			return true
 		}
 	}
@@ -71,7 +74,7 @@ func streamProviderError(api, data string) error {
 		Message    string          `json:"message"`
 		Param      string          `json:"param"`
 		Parameter  string          `json:"parameter"`
-		Status     int             `json:"status"`
+		Status     json.RawMessage `json:"status"`
 		StatusCode int             `json:"status_code"`
 	}
 	_ = json.Unmarshal(raw, &detail)
@@ -81,11 +84,19 @@ func streamProviderError(api, data string) error {
 			code = string(detail.Code)
 		}
 	}
+	if len(detail.Status) > 0 && string(detail.Status) != "null" {
+		var statusInt int
+		var statusStr string
+		if json.Unmarshal(detail.Status, &statusInt) == nil {
+			if detail.StatusCode == 0 {
+				detail.StatusCode = statusInt
+			}
+		} else if json.Unmarshal(detail.Status, &statusStr) == nil && detail.Type == "" {
+			detail.Type = statusStr
+		}
+	}
 	if detail.Message == "" {
 		detail.Message = "provider reported a failed stream"
-	}
-	if detail.StatusCode == 0 {
-		detail.StatusCode = detail.Status
 	}
 	if detail.StatusCode == 0 {
 		detail.StatusCode, _ = strconv.Atoi(code)
