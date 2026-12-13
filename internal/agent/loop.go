@@ -17,8 +17,6 @@ import (
 
 	"velorax/internal/approvalmode"
 	"velorax/internal/checkpoint"
-	"velorax/internal/failureguard"
-	"velorax/internal/hooks"
 	"velorax/internal/llm"
 	"velorax/internal/session"
 	"velorax/internal/textutil"
@@ -886,1076 +884,139 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 			c.addObservedUsage(&runUsage, c.background.usage)
 		}
 	}()
+
 	steps, hasCap := c.EffectiveMaxSteps()
-	// MaxSteps == 0 applies DefaultMaxSteps (50), positive values set that cap,
-	// and negative values opt into unlimited steps. Even when unlimited or
-	// overridden, auto-compaction, finite turn/session budgets, and the
-	// doom-loop / blocked guards still apply. When a finite cap hits, the loop
-	// runs one budget-aware, tool-free grace call and settles with max_turns.
-	guidanceState := c.newGuidanceTurn()
-	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
-	msgs = WithoutHistoricalGuidance(msgs)
-	receiveSteering := func(finishing bool, remainingCalls []llm.ToolCall, startedInvocation ...string) bool {
-		if c.ReceiveSteering == nil || ctx.Err() != nil {
-			return false
-		}
-		received := false
-		c.ReceiveSteering(finishing, func(text string) bool {
-			if ctx.Err() != nil {
-				return false
-			}
-			if len(remainingCalls) > 0 {
-				results := c.rejectSkippedTools(remainingCalls, errors.New("the user updated the task before these calls ran"), startedInvocation...)
-				msgs = append(msgs, results...)
-				remainingCalls = nil
-			}
-			msg := llm.Message{Role: "user", Kind: "steering", Content: text}
-			c.persist(msg)
-			if c.persistErr != nil {
-				return false
-			}
-			msgs = append(msgs, msg)
-			reviewIntent.Updates = append(reviewIntent.Updates, text)
-			received = true
-			return true
-		})
-		return received
+	t := &taskRun{
+		c:              c,
+		ctx:            ctx,
+		reviewIntent:   reviewIntent,
+		guidance:       c.newGuidanceTurn(),
+		msgs:           WithoutHistoricalGuidance(append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)),
+		warnOnDoomLoop: c.Headless && (c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt),
 	}
-	var total llm.Usage
-	var lastText string
-	// pending background bash jobs, in call order. Their results are
-	// fed back as user messages when the turn would otherwise end
-	// (see drainPending).
-	var pending []pendingJob
+
 	c.progress = &turnProgress{ctx: ctx, jobs: make(map[string]bool)}
 	defer func() { c.progress = nil }()
 	if err := c.reconcileJobDeliveries(); err != nil {
-		c.LastTerminalReason = TerminalError
-		c.emit(Event{Kind: EventError, Err: err, TerminalReason: TerminalError})
-		return "", total, err
+		return t.fail(TerminalError, err)
 	}
-	// Re-attach jobs from earlier turns whose results were never
-	// delivered: a job that finished after its turn ended — or
-	// after a bounded drain gave up on it — still owes the model
-	// its result, and a job still running may finish mid-turn, in
-	// which case collectFinishedJobs delivers it at the next step
-	// boundary. Delivered jobs are not re-attached (their result
-	// is already in history), and a job already reported
-	// still-running is never waited on again by the drain.
 	if c.Exec != nil {
 		for _, job := range c.Exec.Jobs() {
 			if !job.Delivered() {
-				pending = append(pending, pendingJob{callID: "", job: job})
+				t.pending = append(t.pending, pendingJob{callID: "", job: job})
 			} else {
-				// This outcome already belongs to an earlier turn.
 				c.progress.jobs[job.ID] = true
 			}
 		}
 	}
-	stopBlocks := 0
-	warnOnDoomLoop := c.Headless && (c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt)
-	finishBlocked := func() (string, llm.Usage, error) {
-		blocked := fmt.Errorf("task blocked: %d tool attempts failed without proven state or result progress", MaxFailedFixAttempts)
-		if ctx.Err() == nil {
-			graceText, graceUsage, graceErr := c.graceCall(ctx, msgs, blockedGracePrompt(blocked, c.progress.lastErrors), guidanceState)
-			c.addObservedUsage(&total, graceUsage)
-			if graceErr == nil {
-				lastText = graceText
-			} else if c.selectedModelRejection(graceErr) {
-				c.LastTerminalReason = TerminalError
-				c.emit(Event{Kind: EventError, Err: graceErr, Text: lastText, Usage: total, TerminalReason: TerminalError})
-				return lastText, total, graceErr
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			c.LastTerminalReason = TerminalAbort
-			c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-			return lastText, total, err
-		}
-		c.LastTerminalReason = TerminalBlocked
-		c.emit(Event{Kind: EventError, Err: blocked, Text: lastText, Usage: total, TerminalReason: TerminalBlocked})
-		return lastText, total, blocked
-	}
 
 	for step := 0; !hasCap || step < steps; step++ {
 		canContinue := !hasCap || step+1 < steps
-		receiveSteering(false, nil)
-		msgs = c.collectBackgroundSubtasks(msgs)
-		// Finished background jobs report in at the next step,
-		// in completion order — the model sees results as soon
-		// as they are ready, not only when the turn would end.
-		msgs, pending = c.collectFinishedJobs(msgs, pending)
+		t.receiveSteering(false, nil)
+		t.msgs = c.collectBackgroundSubtasks(t.msgs)
+		t.msgs, t.pending = c.collectFinishedJobs(t.msgs, t.pending)
 		if c.persistErr != nil {
-			return lastText, total, c.persistErr
+			return t.lastText, t.total, c.persistErr
 		}
-		if guidanceState != nil {
-			msgs = guidanceState.refreshRoot(ctx, c, msgs)
+		if t.guidance != nil {
+			t.msgs = t.guidance.refreshRoot(ctx, c, t.msgs)
 		}
 		if c.persistErr != nil {
-			return lastText, total, c.persistErr
+			return t.lastText, t.total, c.persistErr
 		}
-		// Rendering uses a fixed per-result cap. Old content changes only
-		// at a persisted checkpoint when the context budget is reached.
-		if c.ContextLimit > 0 && c.needsCompact(msgs) {
-			var prepare *checkpointPreparation
-			if guidanceState != nil {
-				prepare = &checkpointPreparation{guidance: guidanceState}
-			}
-			compacted, usage, err := c.compactInLoop(ctx, msgs, prepare)
-			c.addObservedUsage(&total, usage)
-			c.emit(Event{Kind: EventStepUsage, Usage: usage})
-			if err != nil {
-				c.LastTerminalReason = TerminalError
-				if ctx.Err() != nil {
-					c.LastTerminalReason = TerminalAbort
-				} else {
-					lastText = stoppedReport(lastText, err)
-				}
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: c.LastTerminalReason})
-				return lastText, total, err
-			}
-			msgs = compacted
-			if c.needsCompact(msgs) {
-				err := fmt.Errorf("context still exceeds the budget after compaction; reduce the task, system prompt or tool definitions, or select a larger context window")
-				c.LastTerminalReason = TerminalError
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalError})
-				return lastText, total, err
-			}
+		if err := t.maybeCompact(); err != nil {
+			return t.lastText, t.total, err
 		}
-		result, apiMsgs, msgsAfterStep, err := c.streamTurnStep(ctx, msgs, guidanceState, &total)
-		msgs = msgsAfterStep
+
+		result, apiMsgs, msgsAfterStep, err := c.streamTurnStep(ctx, t.msgs, t.guidance, &t.total)
+		t.msgs = msgsAfterStep
 		assistant, usage, attempts := result.assistant, result.usage, result.attempts
 		if err != nil {
 			wrapped := fmt.Errorf("step %d: %w", step+1, err)
 			if attempts > 1 {
 				wrapped = fmt.Errorf("step %d: %w (after %d attempts)", step+1, err, attempts)
 			}
-			// The turn is over, but a running job's result is still
-			// the user's data: deliver it before reporting the error
-			// so it is not silently lost.
-			if len(pending) > 0 {
-				_, _ = c.drainPending(ctx, msgs, pending)
+			if len(t.pending) > 0 {
+				_, _ = c.drainPending(ctx, t.msgs, t.pending)
 			}
-			// A cancelled context is an abort, not a provider error:
-			// the RPC server reports it as reason "abort" with no
-			// error string (see TerminalAbort).
-			c.LastTerminalReason = TerminalError
+			reason := TerminalError
 			if ctx.Err() != nil {
-				c.LastTerminalReason = TerminalAbort
+				reason = TerminalAbort
 			} else {
-				lastText = stoppedReport(lastText, wrapped)
+				t.lastText = stoppedReport(t.lastText, wrapped)
 			}
-			c.emit(Event{Kind: EventError, Err: wrapped, Text: lastText, TerminalReason: c.LastTerminalReason})
-			return lastText, total, wrapped
+			return t.fail(reason, wrapped)
 		}
+
 		var offeredGuidance map[llm.GuidanceCursor]bool
-		if guidanceState != nil {
-			guidanceState.unread = nil // the completed request received its result
+		if t.guidance != nil {
+			t.guidance.unread = nil
 			offeredGuidance = guidanceOffers(apiMsgs)
 		}
 		c.LastPromptTokens = usage.PromptTokens
 		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.Tools)
-		lastText = assistant.Content
-		// A job can finish during any provider response, including a final
-		// answer. Save the outcome before the newer batch; a final answer
-		// that has not seen it needs another model step to account for it.
-		beforeCollection := len(msgs)
-		msgs, pending = c.collectFinishedJobs(msgs, pending)
-		collectedAfterResponse := len(msgs) > beforeCollection
+		t.lastText = assistant.Content
+
+		beforeCollection := len(t.msgs)
+		t.msgs, t.pending = c.collectFinishedJobs(t.msgs, t.pending)
+		collectedAfterResponse := len(t.msgs) > beforeCollection
 		if c.persistErr != nil {
-			return lastText, total, c.persistErr
+			return t.lastText, t.total, c.persistErr
 		}
-		assistantIdx := len(msgs)
-		msgs = append(msgs, assistant)
+		assistantIdx := len(t.msgs)
+		t.msgs = append(t.msgs, assistant)
 		if c.Session != nil {
 			c.persist(assistant)
 		}
 		if c.persistErr != nil {
-			return lastText, total, c.persistErr
+			return t.lastText, t.total, c.persistErr
 		}
 		if assistant.FinishReason == "length" || assistant.FinishReason == "max_tokens" || assistant.FinishReason == "incomplete" {
-			err := fmt.Errorf("model output stopped at its token limit (%s); response is incomplete", assistant.FinishReason)
-			c.LastTerminalReason = TerminalOutputLimit
-			c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalOutputLimit})
-			return lastText, total, err
+			return t.fail(TerminalOutputLimit, fmt.Errorf("model output stopped at its token limit (%s); response is incomplete", assistant.FinishReason))
 		}
-		if canContinue && receiveSteering(false, assistant.ToolCalls) {
+		if canContinue && t.receiveSteering(false, assistant.ToolCalls) {
 			continue
 		}
 		if c.persistErr != nil {
-			return lastText, total, c.persistErr
+			return t.lastText, t.total, c.persistErr
 		}
+
 		if len(assistant.ToolCalls) == 0 {
-			if c.background != nil && c.background.pending > 0 {
-				if !canContinue {
-					break
-				}
-				// This candidate answer has not seen the next finding. Wait
-				// for any child so a slow sibling cannot hide a ready result.
-				select {
-				case done := <-c.background.done:
-					msgs = c.deliverSubtask(msgs, done)
-					continue
-				case <-ctx.Done():
-					c.LastTerminalReason = TerminalAbort
-					c.emit(Event{Kind: EventError, Err: ctx.Err(), Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-					return lastText, total, ctx.Err()
-				}
+			done, breakToCap, err := t.settleNoToolCalls(assistant, canContinue, collectedAfterResponse)
+			if done {
+				return t.lastText, t.total, err
 			}
-			if collectedAfterResponse {
-				if c.progress.failures >= MaxFailedFixAttempts && len(pending) > 0 {
-					var err error
-					msgs, err = c.drainPending(ctx, msgs, pending)
-					msgs, pending = c.collectFinishedJobs(msgs, nil)
-					if c.persistErr != nil {
-						return lastText, total, c.persistErr
-					}
-					if err == nil {
-						err = ctx.Err()
-					}
-					if err != nil {
-						c.LastTerminalReason = TerminalAbort
-						c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-						return lastText, total, err
-					}
-				}
-				if c.progress.failures >= MaxFailedFixAttempts && ctx.Err() == nil {
-					return finishBlocked()
-				}
-				followup := llm.Message{Role: "user", Kind: "job", Content: "A background job completed while the preceding answer was generated. Reconsider that answer using the saved outcome above."}
-				msgs = append(msgs, followup)
-				c.persist(followup)
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-				continue
-			}
-			if len(pending) == 0 {
-				if c.progress.failures >= MaxFailedFixAttempts && ctx.Err() == nil {
-					return finishBlocked()
-				}
-				if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" || strings.TrimSpace(lastText) == "" {
-					message := "model returned an empty answer without tool calls"
-					if assistant.Refusal != "" || assistant.FinishReason == "refusal" || assistant.FinishReason == "content_filter" {
-						message = "model refused the request"
-						if assistant.Refusal != "" {
-							message += ": " + assistant.Refusal
-						}
-					}
-					err := fmt.Errorf("%s", message)
-					c.LastTerminalReason = TerminalError
-					c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalError})
-					return lastText, total, err
-				}
-				// Turn-end gate (Claude's Stop hook): a plugin stop
-				// hook may veto the end — e.g. a check the final
-				// answer failed. The reason is fed back to the
-				// model as a user message and the turn continues,
-				// up to MaxStopBlocks feedback rounds. A further veto stops
-				// with an incomplete outcome, never a successful end_turn.
-				if ctx.Err() == nil && c.Exec != nil && (c.Exec.Plugins != nil || c.Exec.Hooks != nil) {
-					c.verificationTouch(ctx)
-					sessionID := ""
-					if c.Session != nil {
-						sessionID = c.Session.ID
-					}
-					reason := ""
-					if c.Exec.Plugins != nil {
-						reason = c.Exec.Plugins.RunStopHooks(ctx, sessionID, lastText)
-					}
-					if reason == "" && c.Exec.Hooks != nil {
-						if _, err := c.Exec.Hooks.Run(ctx, hooks.Payload{
-							Event:     hooks.EventStop,
-							SessionID: sessionID,
-							Output:    lastText,
-							Workspace: c.Exec.Root,
-						}); err != nil {
-							reason = err.Error()
-						}
-					}
-					if reason != "" {
-						if stopBlocks >= MaxStopBlocks {
-							err := fmt.Errorf("stop hook veto cap reached (%d); task incomplete: %s", MaxStopBlocks, reason)
-							c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: "[harness task outcome]\nTask incomplete: the stop hook veto limit was reached. Outstanding issue: " + reason})
-							c.LastTerminalReason = TerminalStopCap
-							c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalStopCap})
-							return lastText, total, err
-						}
-						stopBlocks++
-						c.emit(Event{Kind: EventStopBlocked, Text: reason})
-						blockMsg := llm.Message{Role: "user", Kind: "hook", Content: "A stop hook blocked the turn from ending: " + reason + " Address it before finishing, then answer again."}
-						msgs = append(msgs, blockMsg)
-						if c.Session != nil {
-							c.persist(blockMsg)
-						}
-						continue
-					}
-				}
-				outcome, missing := c.verificationGate(ctx)
-				if err := ctx.Err(); err != nil {
-					c.LastTerminalReason = TerminalAbort
-					c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-					return lastText, total, err
-				}
-				if missing != "" {
-					if c.verifier.feedback >= maxVerificationFeedback {
-						err := fmt.Errorf("required verification failed: %s", missing)
-						c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: "[harness task outcome]\nVerification failed: " + missing})
-						c.LastTerminalReason = TerminalVerificationFailed
-						c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalVerificationFailed, TaskOutcome: OutcomeVerificationFailed})
-						return lastText, total, err
-					}
-					c.verifier.feedback++
-					msg := llm.Message{Role: "user", Kind: "verification", Content: "[harness required verification]\n" + missing}
-					msgs = append(msgs, msg)
-					c.persist(msg)
-					c.emit(Event{Kind: EventStopBlocked, Text: missing})
-					continue
-				}
-				if canContinue && receiveSteering(true, nil) {
-					continue
-				}
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-				c.LastTerminalReason = TerminalEndTurn
-				c.emit(Event{Kind: EventDone, Text: lastText, Usage: total, TerminalReason: TerminalEndTurn, TaskOutcome: outcome})
-				return lastText, total, nil
-			}
-			// The model stopped calling tools but background jobs are
-			// still running: wait for them, feed the results back,
-			// and let the model act on them in the next LLM call.
-			var err error
-			msgs, err = c.drainPending(ctx, msgs, pending)
-			pending = nil
-			if c.persistErr != nil {
-				return lastText, total, c.persistErr
-			}
-			if err != nil {
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			if c.progress.failures >= MaxFailedFixAttempts {
-				return finishBlocked()
+			if breakToCap {
+				break
 			}
 			continue
 		}
-		if c.Exec != nil {
-			if target := pendingStopTarget(c.Exec.Jobs()); target != nil {
-				msgs = append(msgs, c.rejectSkippedTools(assistant.ToolCalls, fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", target.ID))...)
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-				// The batch is settled without execution. Wait once for its
-				// prerequisite instead of spending model steps in a busy loop.
-				c.emit(Event{Kind: EventBackgroundWait, Text: target.ID})
-				stopWait := min(c.drainTimeout(), 5*time.Second)
-				timer := time.NewTimer(stopWait)
-				var waitErr error
-				select {
-				case <-target.Done():
-				case <-timer.C:
-					waitErr = fmt.Errorf("background job %s is still finalizing after %s; resume after its outcome is available", target.ID, stopWait)
-				case <-ctx.Done():
-					waitErr = ctx.Err()
-				}
-				timer.Stop()
-				msgs, pending = c.collectFinishedJobs(msgs, pending)
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-				if ctx.Err() != nil {
-					waitErr = ctx.Err()
-				} else if target.Delivered() {
-					waitErr = nil
-				}
-				if waitErr != nil {
-					c.LastTerminalReason = TerminalError
-					if ctx.Err() != nil {
-						c.LastTerminalReason = TerminalAbort
-					}
-					lastText = "Task incomplete: " + waitErr.Error()
-					c.persist(llm.Message{Role: "user", Kind: "task_outcome", Content: lastText})
-					c.emit(Event{Kind: EventError, Err: waitErr, Text: lastText, Usage: total, TerminalReason: c.LastTerminalReason})
-					return lastText, total, waitErr
-				}
-				if c.progress.failures >= MaxFailedFixAttempts && len(pending) > 0 {
-					var err error
-					msgs, err = c.drainPending(ctx, msgs, pending)
-					msgs, pending = c.collectFinishedJobs(msgs, nil)
-					if c.persistErr != nil {
-						return lastText, total, c.persistErr
-					}
-					if err == nil {
-						err = ctx.Err()
-					}
-					if err != nil {
-						c.LastTerminalReason = TerminalAbort
-						c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-						return lastText, total, err
-					}
-				}
-				if c.progress.failures >= MaxFailedFixAttempts && ctx.Err() == nil {
-					return finishBlocked()
-				}
-				continue
+
+		if handled, finished, err := t.waitPendingStop(assistant.ToolCalls); handled {
+			if finished {
+				return t.lastText, t.total, err
 			}
+			continue
 		}
-		// Execute tool calls in order. (Parallel batches are v0.2; serial
-		// avoids two tools writing the same file at once.)
+
 		for i := range assistant.ToolCalls {
-			if canContinue && receiveSteering(false, assistant.ToolCalls[i:]) {
+			action, err := t.executeToolCall(&assistant, assistantIdx, i, offeredGuidance, canContinue)
+			if action == toolAbortTurn {
+				return t.lastText, t.total, err
+			}
+			if action == toolBreakBatch {
 				break
 			}
-			tc := &assistant.ToolCalls[i]
-			if c.persistErr != nil {
-				return lastText, total, c.persistErr
-			}
-			if err := ctx.Err(); err != nil {
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			inv := llm.ToolInvocation{ID: rand.Text(), CallIndex: i, ToolCallID: tc.ID, ToolName: tc.Function.Name, OriginalArguments: tc.Function.Arguments}
-			recordInvocation := func(args string) error {
-				inv.Arguments = args
-				if c.Session != nil {
-					if err := c.Session.RecordInvocation(inv); err != nil {
-						c.persistErr = fmt.Errorf("save tool invocation: %w", err)
-						return c.persistErr
-					}
-				}
-				msgs[assistantIdx].ToolInvocations = append(msgs[assistantIdx].ToolInvocations, inv)
-				return nil
-			}
-			startTool := func(args string) {
-				c.emit(Event{Kind: EventToolStart, ToolName: tc.Function.Name, ToolArgs: args, ToolCallID: tc.ID, InvocationID: inv.ID})
-			}
-			// Plugin tool_call hooks run before approval: a denied
-			// call never prompts the user, and the approval flow
-			// still applies to anything the hooks let through — a
-			// hook can add a gate, never remove one. A rewrite
-			// replaces the args the rest of this path sees
-			// (approval prompt, audit, dispatch) and updates the
-			// in-memory assistant message so subsequent steps stay in sync.
-			argsJSON := tc.Function.Arguments
-			// A tool the model was not offered in this turn's list
-			// is refused outright, before approval: the offered
-			// list is the enforcement, not just a hint. Without
-			// this, a model that hallucinates a write call from
-			// the system prompt (which still lists all seven
-			// built-ins) would bypass plan mode — and a call for
-			// a disabled plugin's tool would run too. The model
-			// gets an error observation, like a hook denial, and
-			// the refusal is audited.
-			if !toolOffered(c.Tools, tc.Function.Name) {
-				// No validated invocation exists; only the request ID is durable.
-				inv.ID = ""
-				c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-				recordLastError(&c.progress.lastErrors, "tool not offered: "+tc.Function.Name)
-				obs := fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name)
-				startTool(argsJSON)
-				msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not offered in this turn", obs, fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
-				continue
-			}
-			if err := c.validateArgs(tc.Function.Name, argsJSON); err != nil {
-				msgs = c.invalidArgs(msgs, *tc, err)
-				c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.InvalidInput)
-				recordLastError(&c.progress.lastErrors, err.Error())
-				continue
-			}
-			c.verificationTouch(ctx)
-			if c.Exec != nil && c.Exec.Plugins != nil {
-				newArgs, deny := c.Exec.Plugins.RunToolCallHooks(ctx, tc.Function.Name, argsJSON)
-				if deny != "" {
-					inv.ID = ""
-					c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
-					recordLastError(&c.progress.lastErrors, "plugin denied tool call")
-					obs := "Denied by plugin " + deny + ". Do not retry this tool call; explain and propose an alternative."
-					startTool(argsJSON)
-					msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourcePlugin, deny, obs, fmt.Errorf("denied by plugin %s", deny))
-					continue
-				}
-				if newArgs != argsJSON {
-					inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "plugin_hook", Arguments: newArgs})
-				}
-				argsJSON = newArgs
-				tc.Function.Arguments = argsJSON
-				msgs[assistantIdx].ToolCalls[i].Function.Arguments = argsJSON
-			}
-			if err := c.validateArgs(tc.Function.Name, argsJSON); err != nil {
-				msgs = c.invalidArgs(msgs, *tc, err)
-				c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.InvalidInput)
-				recordLastError(&c.progress.lastErrors, err.Error())
-				continue
-			}
-			if bound := c.verificationArguments(tc.Function.Name, argsJSON); bound != argsJSON {
-				inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "verification_cwd", Arguments: bound})
-				argsJSON = bound
-				tc.Function.Arguments = bound
-				msgs[assistantIdx].ToolCalls[i].Function.Arguments = bound
-			}
-			// Doom-loop guard: an identical call for the fifth
-			// consecutive time asks the user (once / session /
-			// deny), before any approval prompt — the user must
-			// not be asked twice about the same call. A denied
-			// call ends the turn with the structured reason.
-			useArgs, allowed, contSource, contErr := c.checkRepeatedCall(ctx, tc.Function.Name, argsJSON)
-			if errors.Is(contErr, ErrApprovalDetached) {
-				c.rejectSkippedTools(assistant.ToolCalls[i:], contErr)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: contErr, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, contErr
-			}
-			if err := ctx.Err(); err != nil {
-				c.rejectSkippedTools(assistant.ToolCalls[i:], err)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			if errors.Is(contErr, ErrApprovalTimedOut) || (!allowed && contErr == nil) {
-				timedOut := errors.Is(contErr, ErrApprovalTimedOut)
-				if err := recordInvocation(argsJSON); err != nil {
-					return lastText, total, err
-				}
-				threshold := c.DoomLoop().Threshold()
-				obs := RepeatedToolCallMessage(tc.Function.Name, threshold)
-				toolErr := ErrRepeatedToolCallDenied
-				auditEntry := tools.AuditEntry{
-					ToolCallID:    tc.ID,
-					InvocationID:  inv.ID,
-					TS:            time.Now(),
-					Kind:          tools.AuditKindContinuation,
-					Tool:          tc.Function.Name,
-					Args:          truncate(tc.Function.Arguments, 500),
-					Decision:      tools.AuditDispositionDenied,
-					Disposition:   tools.AuditDispositionDenied,
-					OutcomeSource: contSource,
-					Approver:      contSource,
-					ExitCode:      -1,
-					Error:         "repeated tool call denied",
-				}
-				if timedOut {
-					obs = ContinuationTimedOutMessage(tc.Function.Name, threshold)
-					toolErr = contErr
-					auditEntry.Decision = tools.AuditDispositionTimedOut
-					auditEntry.Disposition = tools.AuditDispositionTimedOut
-					auditEntry.OutcomeSource = tools.AuditSourceTimeout
-					auditEntry.Approver = tools.AuditSourceTimeout
-					auditEntry.Reason = "continuation prompt timed out"
-					auditEntry.Error = contErr.Error()
-				}
-				if c.Session != nil {
-					_ = c.Session.Audit(auditEntry)
-				}
-				startTool(argsJSON)
-				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
-				msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-				if c.Session != nil {
-					c.persist(msgs[len(msgs)-1])
-				}
-				// In -p print mode (Headless), give the model one soft tool-error chance to
-				// change approach or summarize progress before terminating the turn.
-				if !timedOut && warnOnDoomLoop && ctx.Err() == nil {
-					warnOnDoomLoop = false
-					c.DoomLoop().clearStreak()
-					continue
-				}
-				reason := TerminalRepeatedToolCallDenied
-				termErr := fmt.Errorf("%w: %s repeated %d times with identical input", ErrRepeatedToolCallDenied, tc.Function.Name, threshold)
-				if timedOut {
-					reason = TerminalContinuationTimedOut
-					termErr = fmt.Errorf("%s repeated %d times with identical input: %w", tc.Function.Name, threshold, contErr)
-				}
-				if i+1 < len(assistant.ToolCalls) {
-					c.rejectSkippedTools(assistant.ToolCalls[i+1:], toolErr)
-				}
-				if len(pending) > 0 {
-					_, _ = c.drainPending(ctx, msgs, pending)
-				}
-				c.LastTerminalReason = reason
-				c.emit(Event{Kind: EventError, Err: termErr, Text: lastText, Usage: total, TerminalReason: reason})
-				return lastText, total, termErr
-			}
-			if contErr != nil {
-				c.rejectSkippedTools(assistant.ToolCalls[i:], contErr)
-				c.LastTerminalReason = TerminalError
-				c.emit(Event{Kind: EventError, Err: contErr, Text: lastText, Usage: total, TerminalReason: TerminalError})
-				return lastText, total, contErr
-			}
-			if useArgs != argsJSON {
-				inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "continuation", Arguments: useArgs})
-			}
-			argsJSON = useArgs
-			if err := c.validateArgs(tc.Function.Name, argsJSON); err != nil {
-				msgs = c.invalidArgs(msgs, *tc, err)
-				c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.InvalidInput)
-				recordLastError(&c.progress.lastErrors, err.Error())
-				continue
-			}
-			guardArgs := argsJSON
-			mode := c.ApprovalMode()
-			var bashDir *tools.BashDirectory
-			if tc.Function.Name == "bash" && mode == approvalmode.ApproveForMe && !c.DenyInsteadOfPrompt {
-				var err error
-				argsJSON, bashDir, err = c.bindBashReview(guardArgs)
-				if err != nil {
-					msgs = c.invalidArgs(msgs, *tc, err)
-					c.progressFailure(CanonicalToolKey(tc.Function.Name, guardArgs), failureguard.Environment)
-					recordLastError(&c.progress.lastErrors, err.Error())
-					continue
-				}
-				if argsJSON != guardArgs {
-					inv.Rewrites = append(inv.Rewrites, llm.ArgumentRewrite{Source: "approval_cwd", Arguments: argsJSON})
-				}
-			}
-			tc.Function.Arguments = argsJSON
-			msgs[assistantIdx].ToolCalls[i].Function.Arguments = argsJSON
-			var mutation *tools.Mutation
-			if tc.Function.Name == "write" || tc.Function.Name == "edit" {
-				var target struct {
-					Path string `json:"path"`
-				}
-				_ = json.Unmarshal([]byte(argsJSON), &target)
-				var err error
-				mutation, err = c.Exec.PrepareMutation(target.Path)
-				if err != nil {
-					msgs = c.invalidArgs(msgs, *tc, err)
-					c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.Environment)
-					recordLastError(&c.progress.lastErrors, err.Error())
-					continue
-				}
-				inv.TargetPath = mutation.TargetPath
-			}
-			closeMutation := func() {
-				if mutation != nil {
-					_ = mutation.Close()
-				}
-			}
-			if mutation != nil && guidanceState != nil {
-				if update, err := guidanceState.forMutation(ctx, mutation); update != nil || err != nil {
-					closeMutation()
-					msgs = c.deferForGuidance(msgs, assistant.ToolCalls[i:], "", update, err)
-					break
-				}
-			}
-			if err := recordInvocation(argsJSON); err != nil {
-				closeMutation()
-				return lastText, total, err
-			}
-			startTool(argsJSON)
-			callKey := CanonicalToolKey(tc.Function.Name, argsJSON)
-			// The guard admits a bounded retry only with proven changed state.
-			// Check before approval, and keep one immutable key for async results.
-			decision := c.progressAdmit(callKey)
-			if err := ctx.Err(); err != nil {
-				closeMutation()
-				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			if decision.Denied {
-				obs := RepeatedFailureDeniedMessage(tc.Function.Name, decision.Failures)
-				msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourceProgressGuard, "repeated tool failure denied", obs, ErrRepeatedToolFailureDenied)
-				c.progress.failures++
-				recordLastError(&c.progress.lastErrors, obs)
-				closeMutation()
-				continue
-			}
-			req := ApprovalRequest{ToolName: tc.Function.Name, Arguments: tc.Function.Arguments, ToolCallID: tc.ID, InvocationID: inv.ID, StepID: c.stepID, TargetPath: inv.TargetPath, Protected: mutation != nil && mutation.Protected}
-			if c.ApprovalRequired(mode, req) {
-				ok, approver, approvalNote, err := c.approve(ctx, mode, req, reviewIntent, &total)
-				timedOut := errors.Is(err, ErrApprovalTimedOut)
-				// Audit every decision (approved, denied, timed out, or errored)
-				// to the session sidecar, for later review.
-				if c.Session != nil {
-					entry := tools.AuditEntry{
-						ToolCallID:   tc.ID,
-						InvocationID: inv.ID,
-						TS:           time.Now(),
-						Kind:         tools.AuditKindApproval,
-						Tool:         req.ToolName,
-						Args:         truncate(req.Arguments, 500),
-						ExitCode:     -1,
-						Approver:     approver,
-						Reason:       approvalNote,
-					}
-					switch {
-					case timedOut:
-						entry.Decision = tools.AuditDispositionTimedOut
-						entry.Disposition = tools.AuditDispositionTimedOut
-						entry.OutcomeSource = tools.AuditSourceTimeout
-						entry.Error = err.Error()
-					case err != nil:
-						entry.Disposition = tools.AuditDispositionErrored
-						entry.OutcomeSource = approvalErrorSource(approver, err)
-						entry.Error = err.Error()
-					case ok:
-						entry.Decision = tools.AuditDispositionApproved
-						entry.Disposition = tools.AuditDispositionApproved
-						entry.OutcomeSource = approver
-					default:
-						entry.Decision = tools.AuditDispositionDenied
-						entry.Disposition = tools.AuditDispositionDenied
-						entry.OutcomeSource = approver
-					}
-					_ = c.Session.Audit(entry)
-				}
-				// A delegated child with no prompt returns control to the
-				// parent, which may still have permitted work to do.
-				if c.worker != nil && !ok && err == nil && approver == tools.AuditSourcePolicy {
-					err = fmt.Errorf("%w: %s", errSubtaskApprovalUnavailable, approvalNote)
-				}
-				if err != nil && !timedOut {
-					c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
-					if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
-						c.LastTerminalReason = TerminalAbort
-					} else {
-						c.LastTerminalReason = TerminalError
-					}
-					c.emit(Event{Kind: EventError, Err: err, Text: lastText, TerminalReason: c.LastTerminalReason})
-					closeMutation()
-					return lastText, total, err
-				}
-				if !ok {
-					c.progressFailure(callKey, failureguard.PolicyDenied)
-					obs := "User denied this tool call. Do not retry it; explain and propose an alternative."
-					if approvalNote != "" {
-						obs = approvalNote + " Do not retry this tool call; explain and propose an alternative."
-					}
-					recordLastError(&c.progress.lastErrors, obs)
-					toolErr := fmt.Errorf("tool call denied by %s", approver)
-					if timedOut {
-						toolErr = err
-					}
-					c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: toolErr})
-					msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-					if c.Session != nil {
-						c.persist(msgs[len(msgs)-1])
-					}
-					closeMutation()
-					continue
-				}
-			}
-			if err := ctx.Err(); err != nil {
-				closeMutation()
-				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			if mutation != nil && guidanceState != nil {
-				if update, err := guidanceState.forMutation(ctx, mutation); update != nil || err != nil {
-					closeMutation()
-					msgs = c.deferForGuidance(msgs, assistant.ToolCalls[i:], inv.ID, update, err)
-					break
-				}
-			}
-			toolCtx := tools.WithFailureKey(tools.WithInvocation(ctx, inv.ID, tc.ID), callKey)
-			if tc.Function.Name == tools.GuidanceTool {
-				toolCtx = tools.WithGuidanceOffers(toolCtx, func(cursor llm.GuidanceCursor) bool { return offeredGuidance[cursor] })
-			}
-			if mutation != nil {
-				toolCtx = tools.WithMutation(toolCtx, mutation)
-			}
-			if bashDir != nil {
-				toolCtx = tools.WithBashDirectory(toolCtx, bashDir)
-			}
-			attempt := c.verificationStart(toolCtx, tc.Function.Name, argsJSON)
-			if attempt != nil {
-				attempt.invocationID, attempt.toolCallID = inv.ID, tc.ID
-			}
-			if err := ctx.Err(); err != nil {
-				closeMutation()
-				c.rejectSkippedTools(assistant.ToolCalls[i:], err, inv.ID)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, err
-			}
-			// Approval and preparation can outlast the user's original direction.
-			steered := canContinue && receiveSteering(false, assistant.ToolCalls[i:], inv.ID)
-			if c.persistErr != nil {
-				closeMutation()
-				return lastText, total, c.persistErr
-			}
-			if steered {
-				closeMutation()
-				break
-			}
-			var obs string
-			var err error
-			var res tools.ToolResult
-			var job *tools.Job
-			var humanAnswer *string
-			var subtaskPersistErr error
-			var background *delegation
-			switch tc.Function.Name {
-			case tools.DelegateTool:
-				res, background, subtaskPersistErr, err = c.delegate(toolCtx, inv, reviewIntent, &total)
-			case "ask_user":
-				res.Text, humanAnswer, err = c.askUser(ctx, argsJSON)
-				if errors.Is(err, ErrApprovalDetached) || ctx.Err() != nil {
-					if err == nil {
-						err = ctx.Err()
-					}
-					closeMutation()
-					c.LastTerminalReason = TerminalAbort
-					c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-					return lastText, total, err
-				}
-				if humanAnswer != nil {
-					reviewIntent.Answers = append(reviewIntent.Answers, json.RawMessage(*humanAnswer))
-				}
-			case "bash":
-				if attempt != nil && attempt.foreground {
-					res, err = c.Exec.Dispatch(toolCtx, "bash", argsJSON)
-				} else {
-					res, job, err = c.execBash(toolCtx, *tc)
-				}
-				if job != nil {
-					pending = append(pending, pendingJob{callID: tc.ID, job: job})
-				}
-			default:
-				res, err = c.Exec.Dispatch(toolCtx, tc.Function.Name, argsJSON)
-			}
-			closeMutation()
-			var bashArgs tools.BashArgs
-			isStop := tc.Function.Name == "bash" && json.Unmarshal([]byte(argsJSON), &bashArgs) == nil && bashArgs.KillJobID != ""
-			var stopped *tools.Job
-			if target := res.StoppedJob; target != nil && !target.Delivered() {
-				stopped = target
-				if outcome, done := target.Result(); done {
-					res.Text = fmt.Sprintf("Stopped background job %s (exit %d).", target.ID, outcome.ExitCode)
-					res.ExitCode = &outcome.ExitCode
-				} else if target.Status() == tools.JobRunning {
-					if !slices.ContainsFunc(pending, func(p pendingJob) bool { return p.job == target }) {
-						pending = append(pending, pendingJob{callID: target.ToolCallID, job: target})
-					}
-					err = fmt.Errorf("stop requested for %s; completion is not confirmed yet", target.ID)
-					res.Status = tools.ResultDeferred
-				}
-			}
-			notExecuted := res.Status == tools.ResultNotExecuted
-			if err != nil {
-				if res.Status != tools.ResultDeferred && !notExecuted {
-					res.Status = tools.ResultError
-				}
-				obs = fmt.Sprintf("Error: %v\nOutput:\n%s", err, res.Text)
-			} else {
-				obs = res.Text
-				if res.Status == "" {
-					res.Status = tools.ResultSuccess
-				}
-			}
-			// A child receipt carries the harness's status and transcript reference.
-			childReceipt := tc.Function.Name == tools.DelegateTool && res.OutputFile != ""
-			if !childReceipt && tc.Function.Name != tools.GuidanceTool && c.Exec != nil && c.Exec.Plugins != nil {
-				obs = c.Exec.Plugins.RunToolResultHooks(ctx, tc.Function.Name, argsJSON, obs, err)
-			}
-			if isStop {
-				// Decorations cannot block the original result's persistence.
-				obs = capText(obs, 1024)
-			}
+		}
 
-			if job == nil {
-				guardKey := callKey
-				if guardArgs != argsJSON {
-					guardKey = CanonicalToolKey(tc.Function.Name, guardArgs)
-				}
-				c.DoomLoop().Observe(guardKey, obs)
-				if ctx.Err() == nil {
-					if err != nil && res.Status != tools.ResultDeferred {
-						failures := c.progressFailure(callKey, failureKind(err, attempt != nil))
-						if failures >= FailureWarnAfter {
-							obs += "\n" + FailureNote(tc.Function.Name, failures)
-						}
-						recordLastError(&c.progress.lastErrors, obs)
-					} else if err == nil {
-						c.progressSuccess(callKey, tc.Function.Name)
-					}
-				}
+		if ctx.Err() == nil {
+			if stopped, err := t.drainIfBlocked(false); stopped {
+				return t.lastText, t.total, err
 			}
+		}
+	}
 
-			observation := executionObservation(tc.Function.Name, argsJSON, callKey, res.Text, res.OutputFile, err, job)
-			observation.Answer = humanAnswer
-			endEvent := Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: err, ToolDetail: res.Detail, ToolCount: res.Count, ToolTruncated: res.Truncated, ToolCountLowerBound: res.CountLowerBound, ToolStatus: res.Status, ToolExitCode: res.ExitCode, ToolOutputFile: res.OutputFile}
-			if !isStop && !childReceipt {
-				c.emit(endEvent)
-			}
-			var deliveries []jobDelivery
-			if stopped != nil {
-				// Persist each ready outcome before the next tool. Its facts
-				// are anchored to this stop independently of provider display.
-				deliveries = c.stoppedJobDeliveries()
-			}
-			result := llm.Message{Role: "tool", Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: err != nil, Observation: observation}
-			if background != nil {
-				result.Kind = session.SubtaskStartedKind
-			} else if childReceipt {
-				result.Kind = session.SubtaskResultKind
-			}
-			if notExecuted {
-				result.Kind = notExecutedKind
-				observation.Failure = nil
-			}
-			if isStop && res.Status == tools.ResultDeferred {
-				result.Kind = stopPendingKind
-				observation.Failure = nil
-				observation.PendingStop = &llm.JobIdentity{ID: stopped.ID, Started: stopped.Started}
-			}
-			if res.Guidance != nil && err == nil {
-				attachGuidanceDelivery(&result, *res.Guidance)
-				if guidanceState != nil {
-					guidanceState.unread = res.Guidance
-				}
-			}
-			msgs = append(msgs, result)
-			deliver := func(deliveries []jobDelivery) {
-				for _, d := range deliveries {
-					delivery := pendingStopCompletion(msgs, d.job, d.result, d.output)
-					if delivery.Observation.BeforeInvocationID == "" {
-						delivery.Observation.BeforeInvocationID = inv.ID
-					}
-					msgs = append(msgs, delivery)
-					c.persist(delivery)
-					if c.persistErr != nil {
-						return
-					}
-					d.job.MarkDelivered()
-					pending = slices.DeleteFunc(pending, func(p pendingJob) bool { return p.job == d.job })
-					c.emit(backgroundDoneEvent(d.job, d.result, d.output, d.result.Err))
-				}
-			}
-			deliver(deliveries)
-			// A recorded stop acknowledgement must never outlive a missing
-			// target outcome after a partial batch write or crash. Provider
-			// replay groups tool replies first regardless of disk ordering.
-			c.persist(result)
-			if c.persistErr != nil {
-				if background != nil {
-					if background.wt != nil {
-						background.wt.keep = false
-						background.wt.cleanup()
-					}
-					c.noteStorageErr(background.store.Close())
-				}
-				return lastText, total, c.persistErr
-			}
-			if background != nil {
-				c.startBackground(background)
-			}
-			if isStop || childReceipt {
-				c.emit(endEvent)
-			}
-			if subtaskPersistErr != nil {
-				c.notePersistErr(subtaskPersistErr)
-				return lastText, total, subtaskPersistErr
-			}
-			// The delegate has a durable result. If the parent was cancelled
-			// while it waited, its remaining calls never started.
-			if abort := ctx.Err(); childReceipt && abort != nil {
-				c.rejectSkippedTools(assistant.ToolCalls[i+1:], abort)
-				c.LastTerminalReason = TerminalAbort
-				c.emit(Event{Kind: EventError, Err: abort, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-				return lastText, total, abort
-			}
-			if isStop {
-				// The target or a sibling can finish while the stop event is
-				// consumed, even if the first snapshot delivered the target.
-				deliver(c.stoppedJobDeliveries())
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-			}
-			for _, evidence := range c.verificationFinish(ctx, attempt, res, err) {
-				msgs = append(msgs, evidence)
-				c.persist(evidence)
-			}
-			// A read image comes back with its bytes: attach them as
-			// a user message right after the tool result, so the next
-			// LLM call sees the image. Tool messages cannot carry
-			// images in any of the three APIs, and the image must be
-			// in the history before the next call, not after it.
-			if err == nil && len(res.Images) > 0 {
-				imgMsg := llm.Message{Role: "user", Kind: "image", Content: llm.ImageText(res.Images), Images: res.Images}
-				msgs = append(msgs, imgMsg)
-				if c.Session != nil {
-					c.persist(imgMsg)
-				}
-			}
-			if stopped != nil && !stopped.Delivered() {
-				msgs = append(msgs, c.rejectSkippedTools(assistant.ToolCalls[i+1:], fmt.Errorf("background job %s is still finalizing; reconsider these calls after its outcome is recorded", stopped.ID))...)
-				if c.persistErr != nil {
-					return lastText, total, c.persistErr
-				}
-				break
-			}
-		}
-		if c.progress.failures >= MaxFailedFixAttempts && ctx.Err() == nil {
-			if len(pending) > 0 {
-				var err error
-				msgs, err = c.drainPending(ctx, msgs, pending)
-				if err != nil {
-					c.LastTerminalReason = TerminalAbort
-					c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-					return lastText, total, err
-				}
-				remaining := pending[:0]
-				for _, p := range pending {
-					if !p.job.Delivered() {
-						remaining = append(remaining, p)
-					}
-				}
-				pending = remaining
-			}
-			if c.progress.failures >= MaxFailedFixAttempts {
-				return finishBlocked()
-			}
-		}
-	}
-	// The step cap hit with jobs still running: deliver their results
-	// before reporting the cap, so the work is not silently lost.
-	// A job that is still running is left running: drainPending's
-	// bound applies here too, and the job's result is delivered at
-	// the next turn via the Run-start re-attach.
-	msgs = c.settleBackgroundSubtasks(msgs)
-	if len(pending) > 0 {
-		msgs, _ = c.drainPending(ctx, msgs, pending)
-	}
-	if c.persistErr != nil {
-		return lastText, total, c.persistErr
-	}
-	if err := ctx.Err(); err != nil {
-		c.LastTerminalReason = TerminalAbort
-		c.emit(Event{Kind: EventError, Err: err, Text: lastText, Usage: total, TerminalReason: TerminalAbort})
-		return lastText, total, err
-	}
-	// Step-cap grace period, after Gemini CLI: a hard cut throws
-	// away the turn, so the model gets one final, tool-less call —
-	// bounded by 60 seconds — to deliver its best answer from what
-	// it has done so far. The final answer is persisted for the next
-	// turn; the temporary instruction stays local. The turn still
-	// ends with the cap error and TerminalMaxTurns; only the final
-	// text (and its usage) is the grace answer instead of the last
-	// tool-call step's text. A failed final attempt adds no assistant
-	// message; a context checkpoint may already have been committed.
-	if ctx.Err() == nil {
-		graceText, graceUsage, graceErr := c.graceCall(ctx, msgs, "You have reached the step limit. Give your best final answer now, summarising what was done and what remains unfinished. Do not call any more tools.", guidanceState)
-		c.addObservedUsage(&total, graceUsage)
-		if graceErr == nil {
-			lastText = graceText
-		} else if c.selectedModelRejection(graceErr) {
-			c.LastTerminalReason = TerminalError
-			c.emit(Event{Kind: EventError, Err: graceErr, Text: lastText, TerminalReason: TerminalError})
-			return lastText, total, graceErr
-		}
-	}
-	capped := fmt.Errorf("step cap reached (%d); the task was not finished", steps)
-	c.LastTerminalReason = TerminalMaxTurns
-	c.emit(Event{Kind: EventError, Err: capped, Text: lastText, TerminalReason: TerminalMaxTurns})
-	return lastText, total, capped
+	return t.finishStepCap(steps)
 }
 
 // graceCall makes the one tool-less final call after the step cap
