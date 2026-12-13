@@ -551,11 +551,21 @@
   `step_usage`, `tool_start`, `tool_end`, `done`, `error`); the CLI
   and the `--rpc` JSONL server both consume it. The loop never imports
   UI code.
-- Interactive REPL commands include `/attach`, `/image`, `/model`,
-  `/permissions`, `/sessions`, `/resume`, `/rename`, `/skill:<name>`,
-  `/usage`, `/jobs`, `/todo`, `/prune-artifacts`, `/clear`, `/compact`,
-  `/undo` (reverts file edits from the last turn), `/rollback [N]`
-  (drops the last N transcript turns with an archive backup), and `/quit`.
-- Use `velorax -version` to print the build version, `velorax -p "<task>"`
-  for headless single-task execution, or `velorax --rpc` for GUI integration
-  (see [docs/rpc.md](rpc.md)).
+- Interactive REPL commands include `/help`, `/status`, `/attach`, `/image`,
+  `/model`, `/permissions`, `/sessions`, `/resume`, `/rename`, `/skill:<name>`,
+  `/plugins`, `/usage`, `/jobs`, `/todo`, `/prune-artifacts`, `/export [path]`
+  (exports current session transcript to Markdown inside the workspace),
+  `/clear`, `/compact`, `/undo` (reverts file edits from the last turn),
+  `/rollback [N]` (drops the last N transcript turns with an archive backup),
+  and `/quit`.
+- Headless & diagnostic CLI flags:
+  - `velorax -p "<task>"` runs one task and exits; piped stdin is automatically
+    appended as context (`git diff | velorax -p "review this"`), and
+    `velorax -p -` reads the entire task from stdin.
+  - `velorax -p "<task>" -output-format json` emits pure structured JSON
+    (`session`, `model`, `api`, `text`, `terminal_reason`, `usage`, `error`)
+    on stdout for scripting and CI pipelines.
+  - `velorax -doctor` validates configuration, provider credentials, workspace
+    trust, OS sandbox availability, and local tool/LSP binaries.
+  - `velorax -version` prints the build version and commit SHA.
+  - `velorax --rpc` runs the JSONL stdio server for GUIs (see [docs/rpc.md](rpc.md)).

@@ -4,7 +4,7 @@ A slim, powerful coding agent harness in Go. The core (CLI, agent loop, tools, s
 
 It supports:
 - **Core coding tools**: `read`, `write`, `edit`, `apply_patch` (atomic multi-file patches), `bash` (with in-process background jobs), `grep`, `glob`, `git_status`
-- **Intelligence & planning**: `lsp` (lazy stdio Language Server Protocol client), `memory` (persistent cross-session project/global notes), `todo_write` (structured task checklist), `load_skill` (`SKILL.md` skills), `ask_user`
+- **Intelligence & planning**: `lsp` (lazy stdio Language Server Protocol client: diagnostics, definition, references, hover, document & workspace symbols), `memory` (persistent cross-session project/global notes), `todo_write` (structured task checklist), `load_skill` (`SKILL.md` skills), `ask_user`
 - **Web**: `webfetch` (HTML-to-Markdown with SSRF protection), `websearch` (Brave, Tavily, or SearXNG)
 - **Delegation**: `delegate` (read-only or writable subagents in isolated temporary git worktrees)
 - **Extensibility**: MCP client (stdio & Streamable HTTP), JavaScript plugins, and declarative Shell Hooks (`PreToolUse` / `PostToolUse` / `Stop` / `SessionStart`)
@@ -30,14 +30,18 @@ Then run it in the project you want it to work in:
 ```bash
 ./velorax -root /path/to/project
 
-# One task, headless, then exit:
+# One task, headless, then exit (also supports piped stdin & JSON output):
 ./velorax -root /path/to/project -p "look at this project and add a test"
+git diff | ./velorax -root /path/to/project -p "review this diff" -output-format json
 
 # Resume a session:
 ./velorax --resume <session-id> -root /path/to/project
 
 # Drive from a GUI over JSONL stdio:
 ./velorax --rpc -root /path/to/project
+
+# Check environment, config, providers, sandbox & local tools:
+./velorax -doctor -root /path/to/project
 
 # Print version:
 ./velorax -version

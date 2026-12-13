@@ -1,14 +1,14 @@
 # RPC mode (JSONL over stdio, for a GUI)
 
-`harness --rpc` is the machine frontend: one JSON object per line on
+`velorax --rpc` is the machine frontend: one JSON object per line on
 stdin (requests) and stdout (responses and events), LF terminated,
 split on LF only, so a GUI
 written against this protocol needs only small changes. stdout
 carries protocol data only; diagnostics go to stderr. `-p` conflicts
-with `--rpc`; `--ui` is ignored.
+with `--rpc`.
 
 ```bash
-harness --rpc -root /path/to/project -mode suggest
+velorax --rpc -root /path/to/project -mode ask-for-approval
 ```
 
 The first line on stdout is a `ready` event:
@@ -251,7 +251,8 @@ echoed in the response):
   effective window and output cap for the current model — the values
   Setup resolved, so a GUI can meter context against the limit the
   compact trigger uses), `max_steps` (the effective per-turn step limit:
-  `50` by default, positive override `N`, or `0` when unlimited), and
+  `50` by default, positive override `N`, or `0` when unlimited),
+  `undo_turns` (number of turns currently available for `undo`), and
   `replay_log` (`ok`, `capped`, or `failed`).
 - `list_connections` `{"session":"<id>","after_connection":"<conn_id>"}` → `{"session":"<id>","replay_log":"ok"|"capped"|"failed","has_more":false,"next_after_connection":"...","connections":[{"connection_id":"<id>","current":bool,"oldest_sequence":N,"latest_sequence":N,"truncated":bool}]}`. Lists connection IDs recorded in the session's durable replay log (in log order) plus the active connection (`current: true`), without taking the session writer lock. Omit `session` for the current session; an unknown session id is an error. Results page automatically to fit the 8 MiB frame limit: when `has_more` is `true`, pass `next_after_connection` as `after_connection` on the next request.
 - `replay` `{"after_sequence":N,"connection_id":"<id>","resume_session":"<session>"}`
@@ -290,6 +291,7 @@ echoed in the response):
   even after the lower bound is accepted for budget enforcement. Fully priced
   work after resume still reports turn and current-run costs.
 - `jobs` → background bash jobs (`id`, `status` [`running`, `done`, or `unknown`], `elapsed` seconds, `command`, plus `cwd`, `output_file`, `pid`, `pgid`, `adopted`, `recovery_note`, `exit_code` when known, and `error` when present).
+- `todos` → `{"todos":[{"id":"1","content":"...","status":"pending"|"in_progress"|"completed"|"cancelled"}]}`. Read-only snapshot of the current session's `todo_write` checklist (also routed from `/todo` and `/todos`; cleared on `clear` and session switches).
 - `stop_job` `{"job_id":"bg-1"}` → explicitly terminates a running/adopted job (also available via `/jobs stop <id>` or `/jobs kill <id>`); refuses `unknown` jobs without signalling. Returns `{"job_id":"bg-1","text":"...","exit_code":...,"output_file":"..."}`.
 - `new_session` → `{"session":"<new id>"}`. Starts a fresh session
   and zeroes the runner totals. Session ids are second-resolution
@@ -299,6 +301,7 @@ echoed in the response):
   An unavailable compaction budget returns an error response with
   `data.reason` set to `"budget_unavailable"`. Query `get_state` for the
   effective budget limits and dollar-cap status.
+- `undo` → `{"restored":["/abs/path/..."]}`. Reverts file edits made during the most recent turn that modified files (same as `/undo` in the REPL; up to 20 turns, capped at 8 MiB/file and 64 MiB total, symlink-safe, cleared on session switch). Returns an error when nothing is recorded to undo.
 - `rollback` `{"count":N}` → `{"rolled_back":N,"dropped":M,"messages":K,"archive":"..."}`. Drops the last N turns (default 1) from the session — Codex's `thread/rollback`, the GUI's undo. A turn is one user task plus its replies; the pre-rollback transcript is archived first (like compaction), then the session file is rewritten to the kept prefix. Rolling back more turns than exist drops everything; rolling back an empty session is an error. Session usage totals are not rewound.
 - `skill` `{"name":"..."}` → `{"loaded":true,"bytes":N}`.
 - `attach_image` `{"path":"..."}` → `{"attached":true,"path":"...","media_type":"...","bytes":N,"width":W,"height":H}`. Queues the image for the next turn, like `/image` in the REPL (same caps, same model-input check).
