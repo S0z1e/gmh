@@ -22,8 +22,7 @@ const (
 
 var errSubtaskApprovalUnavailable = errors.New("subtask approval unavailable")
 
-func investigationPrompt(defs []llm.ToolDef) string {
-	const scope = "Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent."
+func formatSubtaskPrompt(scope string, defs []llm.ToolDef) string {
 	if len(defs) == 0 {
 		return scope + "\nNo tools are available. Answer from the supplied context."
 	}
@@ -32,6 +31,10 @@ func investigationPrompt(defs []llm.ToolDef) string {
 		names[i] = def.Function.Name
 	}
 	return scope + "\nThe available tools are " + strings.Join(names, ", ") + "."
+}
+
+func investigationPrompt(defs []llm.ToolDef) string {
+	return formatSubtaskPrompt("Conduct a read-only investigation within the parent's workspace. Follow applicable project guidance and approval requirements. Return concise findings to the parent.", defs)
 }
 
 func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
@@ -46,15 +49,7 @@ func investigationTools(offered []llm.ToolDef) []llm.ToolDef {
 }
 
 func writableSubtaskPrompt(defs []llm.ToolDef) string {
-	const scope = "Complete the delegated coding task inside an isolated temporary git worktree. You may read, write, edit files, and run shell commands to verify your changes. The parent working tree is untouched; changed files and diff are summarized back to the parent automatically. Return a concise summary of what you changed and verified."
-	if len(defs) == 0 {
-		return scope + "\nNo tools are available. Answer from the supplied context."
-	}
-	names := make([]string, len(defs))
-	for i, def := range defs {
-		names[i] = def.Function.Name
-	}
-	return scope + "\nThe available tools are " + strings.Join(names, ", ") + "."
+	return formatSubtaskPrompt("Complete the delegated coding task inside an isolated temporary git worktree. You may read, write, edit files, and run shell commands to verify your changes. The parent working tree is untouched; changed files and diff are summarized back to the parent automatically. Return a concise summary of what you changed and verified.", defs)
 }
 
 func writableSubtaskTools(offered []llm.ToolDef) []llm.ToolDef {

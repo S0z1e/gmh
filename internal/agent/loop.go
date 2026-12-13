@@ -1340,27 +1340,8 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
 				recordLastError(&c.progress.lastErrors, "tool not offered: "+tc.Function.Name)
 				obs := fmt.Sprintf("Tool %s is not available in this turn. Do not retry this tool call; explain and propose an alternative.", tc.Function.Name)
-				if c.Session != nil {
-					_ = c.Session.Audit(tools.AuditEntry{
-						ToolCallID:    tc.ID,
-						InvocationID:  inv.ID,
-						TS:            time.Now(),
-						Kind:          tools.AuditKindDenied,
-						Tool:          tc.Function.Name,
-						Args:          truncate(tc.Function.Arguments, 500),
-						Decision:      tools.AuditDispositionDenied,
-						Disposition:   tools.AuditDispositionDenied,
-						OutcomeSource: tools.AuditSourcePolicy,
-						ExitCode:      -1,
-						Error:         "tool not offered in this turn",
-					})
-				}
 				startTool(argsJSON)
-				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: fmt.Errorf("tool %s not offered in this turn", tc.Function.Name)})
-				msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-				if c.Session != nil {
-					c.persist(msgs[len(msgs)-1])
-				}
+				msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not offered in this turn", obs, fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
 				continue
 			}
 			if err := c.validateArgs(tc.Function.Name, argsJSON); err != nil {
@@ -1377,27 +1358,8 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 					c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
 					recordLastError(&c.progress.lastErrors, "plugin denied tool call")
 					obs := "Denied by plugin " + deny + ". Do not retry this tool call; explain and propose an alternative."
-					if c.Session != nil {
-						_ = c.Session.Audit(tools.AuditEntry{
-							ToolCallID:    tc.ID,
-							InvocationID:  inv.ID,
-							TS:            time.Now(),
-							Kind:          tools.AuditKindDenied,
-							Tool:          tc.Function.Name,
-							Args:          truncate(tc.Function.Arguments, 500),
-							Decision:      tools.AuditDispositionDenied,
-							Disposition:   tools.AuditDispositionDenied,
-							OutcomeSource: tools.AuditSourcePlugin,
-							ExitCode:      -1,
-							Error:         deny,
-						})
-					}
 					startTool(argsJSON)
-					c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: fmt.Errorf("denied by plugin %s", deny)})
-					msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-					if c.Session != nil {
-						c.persist(msgs[len(msgs)-1])
-					}
+					msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourcePlugin, deny, obs, fmt.Errorf("denied by plugin %s", deny))
 					continue
 				}
 				if newArgs != argsJSON {
@@ -1580,28 +1542,8 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 				return lastText, total, err
 			}
 			if decision.Denied {
-				failures := decision.Failures
-				obs := RepeatedFailureDeniedMessage(tc.Function.Name, failures)
-				if c.Session != nil {
-					_ = c.Session.Audit(tools.AuditEntry{
-						ToolCallID:    tc.ID,
-						InvocationID:  inv.ID,
-						TS:            time.Now(),
-						Kind:          tools.AuditKindDenied,
-						Tool:          tc.Function.Name,
-						Args:          truncate(tc.Function.Arguments, 500),
-						Decision:      tools.AuditDispositionDenied,
-						Disposition:   tools.AuditDispositionDenied,
-						OutcomeSource: tools.AuditSourceProgressGuard,
-						ExitCode:      -1,
-						Error:         "repeated tool failure denied",
-					})
-				}
-				c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: inv.ID, ToolOutput: obs, ToolErr: ErrRepeatedToolFailureDenied})
-				msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: inv.ID, ToolError: true})
-				if c.Session != nil {
-					c.persist(msgs[len(msgs)-1])
-				}
+				obs := RepeatedFailureDeniedMessage(tc.Function.Name, decision.Failures)
+				msgs = c.recordDeniedTool(msgs, *tc, inv.ID, tools.AuditSourceProgressGuard, "repeated tool failure denied", obs, ErrRepeatedToolFailureDenied)
 				c.progress.failures++
 				recordLastError(&c.progress.lastErrors, obs)
 				closeMutation()
@@ -2131,4 +2073,28 @@ func (c *Config) persist(m llm.Message) bool {
 		return false
 	}
 	return true
+}
+
+func (c *Config) recordDeniedTool(msgs []llm.Message, tc llm.ToolCall, invID, outcomeSource, auditErr, obs string, toolErr error) []llm.Message {
+	if c.Session != nil {
+		_ = c.Session.Audit(tools.AuditEntry{
+			ToolCallID:    tc.ID,
+			InvocationID:  invID,
+			TS:            time.Now(),
+			Kind:          tools.AuditKindDenied,
+			Tool:          tc.Function.Name,
+			Args:          truncate(tc.Function.Arguments, 500),
+			Decision:      tools.AuditDispositionDenied,
+			Disposition:   tools.AuditDispositionDenied,
+			OutcomeSource: outcomeSource,
+			ExitCode:      -1,
+			Error:         auditErr,
+		})
+	}
+	c.emit(Event{Kind: EventToolEnd, ToolName: tc.Function.Name, ToolCallID: tc.ID, InvocationID: invID, ToolOutput: obs, ToolErr: toolErr})
+	msgs = append(msgs, llm.Message{Role: "tool", Kind: notExecutedKind, Content: obs, ToolCallID: tc.ID, InvocationID: invID, ToolError: true})
+	if c.Session != nil {
+		c.persist(msgs[len(msgs)-1])
+	}
+	return msgs
 }
