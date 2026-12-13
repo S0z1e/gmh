@@ -522,11 +522,9 @@ func (f *File) HasProviders() bool {
 }
 
 // NormalizeAPI maps an api spelling ("openai-completions",
-// "openai-responses", "anthropic-messages") or a harness short name
-// ("chat", "responses", "anthropic") to the canonical short name.
-// An empty value normalises to "chat". Anything else — including
-// "google-generative-ai", which the harness has no client for —
-// is an error.
+// "openai-responses", "anthropic-messages", "google-generative-ai") or a
+// short name ("chat", "responses", "anthropic", "gemini") to the canonical
+// short name. An empty value normalises to "chat".
 func NormalizeAPI(api string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(api)) {
 	case "", "chat", "openai-completions":
@@ -535,8 +533,10 @@ func NormalizeAPI(api string) (string, error) {
 		return "responses", nil
 	case "anthropic", "anthropic-messages":
 		return "anthropic", nil
+	case "gemini", "google-generative-ai":
+		return "gemini", nil
 	}
-	return "", fmt.Errorf("api %q is not supported: use chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages", api)
+	return "", fmt.Errorf("api %q is not supported: use chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai", api)
 }
 
 // normalizeEffort lowercases a reasoning-effort level and rejects

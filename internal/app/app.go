@@ -375,7 +375,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		rawAPI = mdl.API
 	}
 	if rawAPI == "" {
-		return nil, fmt.Errorf("provider %q: api is required (chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages)", provName)
+		return nil, fmt.Errorf("provider %q: api is required (chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai)", provName)
 	}
 	apiMode, err := config.NormalizeAPI(rawAPI)
 	if err != nil {

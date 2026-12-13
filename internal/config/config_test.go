@@ -115,6 +115,7 @@ func TestNormalizeAPI(t *testing.T) {
 		"": "chat", "chat": "chat", "openai-completions": "chat",
 		"responses": "responses", "openai-responses": "responses",
 		"anthropic": "anthropic", "anthropic-messages": "anthropic",
+		"gemini": "gemini", "google-generative-ai": "gemini",
 		"OPENAI-RESPONSES": "responses",
 	}
 	for in, want := range cases {
@@ -123,7 +124,7 @@ func TestNormalizeAPI(t *testing.T) {
 			t.Fatalf("NormalizeAPI(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, bad := range []string{"google-generative-ai", "soap", "openai"} {
+	for _, bad := range []string{"bedrock-converse", "soap", "openai"} {
 		if _, err := NormalizeAPI(bad); err == nil {
 			t.Fatalf("NormalizeAPI(%q) should fail", bad)
 		}
@@ -322,8 +323,8 @@ func TestValidateModelsAndCost(t *testing.T) {
 		`{"providers": {"x": {"baseUrl": "https://example.com", "models": [{"id": "m", "cost": {"input": -1, "output": 0.8, "cacheRead": 0.05, "cacheWrite": 0.2}}]}}}`,
 		// defaultModel naming a model the provider does not have.
 		`{"defaultProvider": "x", "defaultModel": "ghost", "providers": {"x": {"baseUrl": "https://example.com", "models": [{"id": "m"}]}}}`,
-		// google-generative-ai has no client.
-		`{"providers": {"x": {"baseUrl": "https://example.com", "api": "google-generative-ai"}}}`,
+		// unsupported API has no client.
+		`{"providers": {"x": {"baseUrl": "https://example.com", "api": "bedrock-converse"}}}`,
 	}
 	for _, c := range bad {
 		p := write(t, t.TempDir(), "c.json", c)

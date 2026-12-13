@@ -46,7 +46,7 @@ func RegisterCommonFlags(fs *flag.FlagSet) *CommonFlags {
 		WorkspaceTrust: fs.String("workspace-trust", "", "save workspace trust: trust or untrust (default: saved decision)"),
 		Mode:           fs.String("mode", "", approvalmode.Choices+" (default ask-for-approval; legacy: suggest or auto)"),
 		Model:          fs.String("model", "", "model id (default OPENAI_MODEL or config defaultModel)"),
-		API:            fs.String("api", "", "chat/openai-completions, responses/openai-responses or anthropic/anthropic-messages (default OPENAI_API_MODE or config)"),
+		API:            fs.String("api", "", "chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai (default OPENAI_API_MODE or config)"),
 		Provider:       fs.String("provider", "", "provider from the config file (default config defaultProvider)"),
 		Config:         fs.String("config", "", "config file (default: ~/.velorax/config.json + <root>/.velorax.json)"),
 		MaxSteps:       RegisterMaxStepsFlag(fs),

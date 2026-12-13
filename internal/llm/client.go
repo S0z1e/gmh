@@ -258,7 +258,7 @@ type Client struct {
 	APIKey        string
 	Provider      string // configured provider ID for accounting and diagnostics
 	Model         string
-	API           string // "chat" (default), "responses" or "anthropic"
+	API           string // "chat" (default), "responses", "anthropic" or "gemini"
 	// MaxTokens is the per-response output budget, sent by all three
 	// modes (chat: max_tokens, responses: max_output_tokens,
 	// anthropic: max_tokens). 0 leaves OpenAI modes unspecified and uses
@@ -324,6 +324,8 @@ func (c *Client) Mode() string {
 		return "responses"
 	case "anthropic":
 		return "anthropic"
+	case "gemini", "google-generative-ai":
+		return "gemini"
 	}
 	return "chat"
 }
@@ -341,14 +343,19 @@ func (c *Client) ProviderName() string {
 		return "OpenConsole"
 	case strings.Contains(host, "intern-ai"):
 		return "Discovery"
+	case strings.Contains(host, "generativelanguage.googleapis.com"):
+		return "Google Gemini"
 	default:
 		return host
 	}
 }
 
 // endpoint normalises baseURL to .../v1/chat/completions,
-// .../v1/responses or .../v1/messages.
+// .../v1/responses, .../v1/messages, or Gemini streamGenerateContent.
 func (c *Client) endpoint() string {
+	if c.Mode() == "gemini" {
+		return geminiEndpoint(c.BaseURL, c.Model)
+	}
 	base := endpoint.Base(c.BaseURL)
 	switch c.Mode() {
 	case "responses":
@@ -559,7 +566,7 @@ func (c *Client) doPostHeaders(ctx context.Context, body []byte, headers map[str
 	}
 	for k, v := range c.Headers {
 		switch strings.ToLower(k) {
-		case "authorization", "content-type", "accept", "x-api-key":
+		case "authorization", "content-type", "accept", "x-api-key", "x-goog-api-key":
 			continue
 		}
 		req.Header.Set(k, v)
@@ -652,6 +659,8 @@ func (c *Client) Stream(ctx context.Context, messages []Message, tools []ToolDef
 		return c.streamResponses(ctx, messages, tools, onText, onDone, onThinking)
 	case "anthropic":
 		return c.streamAnthropic(ctx, messages, tools, onText, onDone, onThinking)
+	case "gemini":
+		return c.streamGemini(ctx, messages, tools, onText, onDone, onThinking)
 	}
 	return c.streamChat(ctx, messages, tools, onText, onDone, onThinking)
 }
