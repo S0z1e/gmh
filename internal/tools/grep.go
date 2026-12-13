@@ -97,6 +97,10 @@ func (e *Executor) grepRg(ctx context.Context, dir string, a GrepArgs, maxMatche
 
 	matches := grepMatches{root: e.Root, max: maxMatches}
 	truncated, err := e.streamGrep(ctx, "rg", args, func(line string) error {
+		// Fast-skip standard rg --json metadata lines without allocating or unmarshaling.
+		if strings.HasPrefix(line, `{"type":"begin",`) || strings.HasPrefix(line, `{"type":"end",`) || strings.HasPrefix(line, `{"type":"summary",`) {
+			return nil
+		}
 		var ev struct {
 			Type string `json:"type"`
 			Data struct {
@@ -193,7 +197,10 @@ func (e *Executor) streamSearch(ctx context.Context, binary string, args []strin
 				readErr = fmt.Errorf("%s: incomplete path record", label)
 				break
 			}
-			if readErr = consume(strings.TrimSuffix(line, string(delimiter))); readErr != nil {
+			if line[len(line)-1] == delimiter {
+				line = line[:len(line)-1]
+			}
+			if readErr = consume(line); readErr != nil {
 				break
 			}
 		}
