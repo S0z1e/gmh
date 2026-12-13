@@ -51,6 +51,16 @@ func pendingStopCompletion(history []llm.Message, job *tools.Job, res tools.JobR
 // would otherwise appear after a same-batch retry. Large groups overflow into
 // bounded displays that explicitly retain their earlier causal position.
 func stoppedResultsView(history []llm.Message) []llm.Message {
+	hasAnchoredJob := false
+	for i := range history {
+		if m := &history[i]; m.Kind == "job" && m.Observation != nil && m.Observation.BeforeInvocationID != "" {
+			hasAnchoredJob = true
+			break
+		}
+	}
+	if !hasAnchoredJob {
+		return history
+	}
 	anchors := make(map[string]llm.Message)
 	for _, m := range history {
 		if m.Role == "tool" && m.InvocationID != "" {
@@ -67,7 +77,8 @@ func stoppedResultsView(history []llm.Message) []llm.Message {
 			groups[key] = append(groups[key], m)
 		}
 	}
-	var out, overflow []llm.Message
+	out := make([]llm.Message, 0, len(history))
+	var overflow []llm.Message
 	for _, m := range history {
 		if anchored(m) {
 			continue

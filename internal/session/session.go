@@ -775,7 +775,10 @@ func loadTranscript(id, path string) ([]llm.Message, error) {
 // outcome observations for calls interrupted before their results were saved.
 // A recovered call is never replayed: it might already have caused a side effect.
 func RepairToolBatches(msgs []llm.Message) []llm.Message {
-	var out []llm.Message
+	if len(msgs) == 0 {
+		return nil
+	}
+	out := make([]llm.Message, 0, len(msgs))
 	for i := 0; i < len(msgs); {
 		m := msgs[i]
 		i++
@@ -795,7 +798,16 @@ func RepairToolBatches(msgs []llm.Message) []llm.Message {
 		if m.Role != "assistant" || len(m.ToolCalls) == 0 {
 			continue
 		}
-		results := map[string]llm.Message{}
+		// Fast path: single tool call immediately followed by its exact tool result
+		// and then end-of-history or the next assistant/turn-start message.
+		if len(m.ToolCalls) == 1 && i < len(msgs) && msgs[i].Role == "tool" && msgs[i].ToolCallID == m.ToolCalls[0].ID {
+			if i+1 == len(msgs) || msgs[i+1].Role == "assistant" || (msgs[i+1].Role == "user" && IsTurnStart(msgs[i+1])) {
+				out = append(out, msgs[i])
+				i++
+				continue
+			}
+		}
+		results := make(map[string]llm.Message, len(m.ToolCalls))
 		var deferred []llm.Message
 		for i < len(msgs) {
 			next := msgs[i]
