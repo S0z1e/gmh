@@ -557,7 +557,22 @@ func (r *Registry) RunToolCallHooks(ctx context.Context, tool, argsJSON string) 
 	return argsJSON, ""
 }
 
+func (r *Registry) hasAnyHook(event string) bool {
+	if r == nil {
+		return false
+	}
+	for _, p := range r.plugins {
+		if p.hasHook(event) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Registry) RunToolResultHooks(ctx context.Context, tool, argsJSON, result string, toolErr error) string {
+	if !r.hasAnyHook("tool_result") {
+		return result
+	}
 	argsJSON = hookArgsJSON(argsJSON)
 	for _, p := range r.plugins {
 		if !p.hasHook("tool_result") {
@@ -605,6 +620,9 @@ func (r *Registry) runNotifyHooks(ctx context.Context, event, input string) {
 }
 
 func (r *Registry) RunBeforeAgentStartHooks(ctx context.Context, session, mode string) string {
+	if !r.hasAnyHook("before_agent_start") {
+		return ""
+	}
 	return strings.Join(r.runTextHooks(ctx, "before_agent_start", marshalHookInput(struct {
 		Session string `json:"session"`
 		Mode    string `json:"mode"`
@@ -634,6 +652,9 @@ func (r *Registry) RunContextHooks(ctx context.Context, session, mode string, ms
 }
 
 func (r *Registry) RunSessionBeforeCompactHooks(ctx context.Context, session string, messageCount int) []string {
+	if !r.hasAnyHook("session_before_compact") {
+		return nil
+	}
 	return r.runTextHooks(ctx, "session_before_compact", marshalHookInput(struct {
 		Session  string `json:"session"`
 		Messages int    `json:"messages"`
@@ -641,6 +662,9 @@ func (r *Registry) RunSessionBeforeCompactHooks(ctx context.Context, session str
 }
 
 func (r *Registry) RunStopHooks(ctx context.Context, session, lastText string) string {
+	if !r.hasAnyHook("stop") {
+		return ""
+	}
 	input := marshalHookInput(struct {
 		Session  string `json:"session"`
 		LastText string `json:"lastText"`
@@ -662,12 +686,18 @@ func (r *Registry) RunStopHooks(ctx context.Context, session, lastText string) s
 }
 
 func (r *Registry) RunSessionStartHooks(ctx context.Context, session string) {
+	if !r.hasAnyHook("session_start") {
+		return
+	}
 	r.runNotifyHooks(ctx, "session_start", marshalHookInput(struct {
 		Session string `json:"session"`
 	}{session}))
 }
 
 func (r *Registry) RunSessionSwitchHooks(ctx context.Context, session, previous string) {
+	if !r.hasAnyHook("session_switch") {
+		return
+	}
 	r.runNotifyHooks(ctx, "session_switch", marshalHookInput(struct {
 		Session  string `json:"session"`
 		Previous string `json:"previous"`
@@ -675,6 +705,9 @@ func (r *Registry) RunSessionSwitchHooks(ctx context.Context, session, previous 
 }
 
 func (r *Registry) RunSessionRenameHooks(ctx context.Context, name, previous string) {
+	if !r.hasAnyHook("session_rename") {
+		return
+	}
 	r.runNotifyHooks(ctx, "session_rename", marshalHookInput(struct {
 		Session  string `json:"session"`
 		Previous string `json:"previous"`
