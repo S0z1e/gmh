@@ -453,44 +453,12 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 	accs := map[int]*acc{}
 	order := []int{}
 
-	lines := newSSEScanner(resp.Body, c.idleTimeout(), c.Model, "anthropic")
-	defer lines.close()
 	sawStop := false
-	for {
-		data, ok, scanErr := lines.next()
-		if !ok {
-			if scanErr != nil {
-				return scanErr
-			}
-			break
-		}
-		data = strings.TrimSpace(data)
-		if data == "[DONE]" {
-			break
-		}
-		if err := streamProviderError("anthropic", data); err != nil {
-			return err
-		}
-		var envelope struct {
-			Type string `json:"type"`
-		}
-		if err := decodeStreamJSON(ctx, "anthropic", data, &envelope); err != nil {
-			return err
-		}
-		if envelope.Type == "" {
-			return protocolError("anthropic", "missing event type")
-		}
-		switch envelope.Type {
-		case "message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop":
-		default:
-			continue
-		}
+	if _, err := c.scanSSE(resp.Body, "anthropic", func(data string) error {
 		var ev anthropicEvent
-		if err := decodeStreamJSON(ctx, "anthropic", data, &ev); err != nil {
+		ok, err := decodeTypedEvent(ctx, "anthropic", data, anthropicAllowedEvents, &ev)
+		if err != nil || !ok {
 			return err
-		}
-		if ev.Type == "" {
-			return protocolError("anthropic", "missing event type")
 		}
 		idx := 0
 		if ev.Type == "content_block_start" || ev.Type == "content_block_delta" || ev.Type == "content_block_stop" {
@@ -593,8 +561,11 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 			sawStop = true
 		}
 		if sawStop {
-			break
+			return errStopSSE
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// A stream that ends without message_stop was cut off mid-reply;
 	// fail loudly instead of running a half-accumulated tool call

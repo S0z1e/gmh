@@ -691,6 +691,79 @@ func reasoningForEffort(effort string) *reasoningParams {
 	return &reasoningParams{Effort: effort}
 }
 
+func (c *Client) postStreamRequest(ctx context.Context, payload any) (*http.Response, context.CancelFunc, error) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	body, err = mergeSamplingParams(body, c.SamplingParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.doPost(ctx, body)
+}
+
+var (
+	responsesAllowedEvents = map[string]bool{
+		"response.created": true, "response.in_progress": true,
+		"response.refusal.delta": true, "response.output_text.delta": true,
+		"response.reasoning_summary_text.delta": true, "response.reasoning_text.delta": true,
+		"response.output_item.added": true, "response.function_call_arguments.delta": true,
+		"response.function_call_arguments.done": true, "response.output_item.done": true,
+		"response.incomplete": true, "response.completed": true,
+	}
+	anthropicAllowedEvents = map[string]bool{
+		"message_start": true, "content_block_start": true,
+		"content_block_delta": true, "content_block_stop": true,
+		"message_delta": true, "message_stop": true,
+	}
+)
+
+var errStopSSE = errors.New("stop sse")
+
+func (c *Client) scanSSE(body io.Reader, mode string, onEvent func(data string) error) (bool, error) {
+	lines := newSSEScanner(body, c.idleTimeout(), c.Model, mode)
+	defer lines.close()
+	for {
+		data, ok, scanErr := lines.next()
+		if !ok {
+			return false, scanErr
+		}
+		data = strings.TrimSpace(data)
+		if data == "[DONE]" {
+			return true, nil
+		}
+		if err := streamProviderError(mode, data); err != nil {
+			return false, err
+		}
+		if err := onEvent(data); err != nil {
+			if errors.Is(err, errStopSSE) {
+				return false, nil
+			}
+			return false, err
+		}
+	}
+}
+
+func decodeTypedEvent(ctx context.Context, mode, data string, allowed map[string]bool, dst any) (bool, error) {
+	var envelope struct {
+		Type string `json:"type"`
+	}
+	if err := decodeStreamJSON(ctx, mode, data, &envelope); err != nil {
+		return false, err
+	}
+	if envelope.Type == "" {
+		return false, protocolError(mode, "missing event type")
+	}
+	if !allowed[envelope.Type] {
+		return false, nil
+	}
+	if err := decodeStreamJSON(ctx, mode, data, dst); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (c *Client) streamChat(ctx context.Context, messages []Message, tools []ToolDef, onText func(string), onDone func(Message, Usage), onThinking func(string)) error {
 	req := chatRequest{Model: c.Model, Messages: toChatWireMessages(messages), Tools: tools, Stream: true, StreamOptions: &streamOptions{IncludeUsage: true}, PromptCacheKey: c.PromptCacheKey}
 	if c.MaxTokens > 0 {
@@ -699,15 +772,7 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 	if c.Effort != "" {
 		req.ReasoningEffort = c.Effort
 	}
-	body, err := json.Marshal(req)
-	if err != nil {
-		return err
-	}
-	body, err = mergeSamplingParams(body, c.SamplingParams)
-	if err != nil {
-		return err
-	}
-	resp, cancel, err := c.doPost(ctx, body)
+	resp, cancel, err := c.postStreamRequest(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -726,25 +791,7 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 	accs := map[int]*acc{}
 	order := []int{}
 
-	lines := newSSEScanner(resp.Body, c.idleTimeout(), c.Model, "chat")
-	defer lines.close()
-	sawDone := false
-	for {
-		data, ok, scanErr := lines.next()
-		if !ok {
-			if scanErr != nil {
-				return scanErr
-			}
-			break
-		}
-		data = strings.TrimSpace(data)
-		if data == "[DONE]" {
-			sawDone = true
-			break
-		}
-		if err := streamProviderError("chat", data); err != nil {
-			return err
-		}
+	sawDone, err := c.scanSSE(resp.Body, "chat", func(data string) error {
 		var chunk streamChunk
 		if err := decodeStreamJSON(ctx, "chat", data, &chunk); err != nil {
 			return err
@@ -810,6 +857,10 @@ func (c *Client) streamChat(ctx context.Context, messages []Message, tools []Too
 				a.args.WriteString(tc.Function.Arguments)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	// A stream that ends without [DONE] was cut off mid-reply; a
 	// half-accumulated tool call would otherwise run as if it were
@@ -913,20 +964,12 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 			Parameters:  t.Function.Parameters,
 		})
 	}
-	body, err := json.Marshal(responsesRequest{
+	resp, cancel, err := c.postStreamRequest(ctx, responsesRequest{
 		Model: c.Model, Instructions: instructions, Input: input,
 		Tools: rtools, Stream: true, Store: false,
 		MaxOutputTokens: maxOutputTokensPtr(c.MaxTokens),
 		Reasoning:       reasoningForEffort(c.Effort),
 	})
-	if err != nil {
-		return err
-	}
-	body, err = mergeSamplingParams(body, c.SamplingParams)
-	if err != nil {
-		return err
-	}
-	resp, cancel, err := c.doPost(ctx, body)
 	if err != nil {
 		return err
 	}
@@ -968,47 +1011,15 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 		}
 		return strings.Join(texts, "\n")
 	}
-	lines := newSSEScanner(resp.Body, c.idleTimeout(), c.Model, "responses")
-	defer lines.close()
 	// OpenConsole's Responses stream ends with response.completed and
 	// no [DONE] (verified live), so completion — not [DONE] — is the
 	// terminal marker here.
 	sawCompleted := false
-	for {
-		data, ok, scanErr := lines.next()
-		if !ok {
-			if scanErr != nil {
-				return scanErr
-			}
-			break
-		}
-		data = strings.TrimSpace(data)
-		if data == "[DONE]" {
-			break
-		}
-		if err := streamProviderError("responses", data); err != nil {
-			return err
-		}
-		var envelope struct {
-			Type string `json:"type"`
-		}
-		if err := decodeStreamJSON(ctx, "responses", data, &envelope); err != nil {
-			return err
-		}
-		if envelope.Type == "" {
-			return protocolError("responses", "missing event type")
-		}
-		switch envelope.Type {
-		case "response.created", "response.in_progress", "response.refusal.delta", "response.output_text.delta", "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.output_item.added", "response.function_call_arguments.delta", "response.function_call_arguments.done", "response.output_item.done", "response.incomplete", "response.completed":
-		default:
-			continue
-		}
+	if _, err := c.scanSSE(resp.Body, "responses", func(data string) error {
 		var ev responsesEvent
-		if err := decodeStreamJSON(ctx, "responses", data, &ev); err != nil {
+		ok, err := decodeTypedEvent(ctx, "responses", data, responsesAllowedEvents, &ev)
+		if err != nil || !ok {
 			return err
-		}
-		if ev.Type == "" {
-			return protocolError("responses", "missing event type")
 		}
 		if u := ev.Response.Usage; u != nil {
 			usage = u.sharedUsage()
@@ -1173,8 +1184,11 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 			}
 		}
 		if sawCompleted {
-			break
+			return errStopSSE
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// A stream that ends without response.completed was cut off
 	// mid-reply; fail loudly instead of running a half-accumulated
