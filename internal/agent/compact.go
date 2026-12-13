@@ -373,14 +373,21 @@ func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
 }
 
 func (p *checkpointPreparation) apply(ctx context.Context, c *Config, candidate []llm.Message, defs []llm.ToolDef) ([]llm.Message, error) {
-	fits := func(msgs []llm.Message) bool {
+	fitsBudget := func(msgs []llm.Message, limit int) bool {
 		if p.closing != nil {
 			msgs = append(msgs[:len(msgs):len(msgs)], *p.closing)
 		}
-		return c.checkpointContextFits(msgs, defs)
+		return c.checkpointContextFitsBudget(msgs, defs, limit)
 	}
+	budget := c.contextBudget()
+	fits := func(msgs []llm.Message) bool { return fitsBudget(msgs, budget) }
+	// When guidance previews must be shortened to fit a checkpoint, target
+	// 85% of the trigger budget so the very next tool step does not
+	// immediately re-trigger compaction thrashing.
+	headroom := int(float64(budget) * 0.85)
+	fitsHeadroom := func(msgs []llm.Message) bool { return fitsBudget(msgs, headroom) }
 	if p.guidance != nil {
-		candidate = p.guidance.prepareCheckpoint(ctx, candidate, fits)
+		candidate = p.guidance.prepareCheckpoint(ctx, candidate, fits, fitsHeadroom)
 	}
 	if !fits(candidate) {
 		return nil, fmt.Errorf("preserved checkpoint exceeds context input budget; reduce the task or select a larger context window")
@@ -622,6 +629,10 @@ func (c *Config) FreshTurnFits(task, turnContext llm.Message) bool {
 }
 
 func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) bool {
+	return c.checkpointContextFitsBudget(msgs, defs, c.contextBudget())
+}
+
+func (c *Config) checkpointContextFitsBudget(msgs []llm.Message, defs []llm.ToolDef, budget int) bool {
 	if c.ContextLimit <= 0 {
 		return true
 	}
@@ -629,7 +640,7 @@ func (c *Config) checkpointContextFits(msgs []llm.Message, defs []llm.ToolDef) b
 	if !slices.ContainsFunc(msgs, func(m llm.Message) bool { return m.Role == "system" }) {
 		request = append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, msgs...)
 	}
-	return estimatePromptTokens(c.promptView(request), defs) < c.contextBudget()
+	return estimatePromptTokens(c.promptView(request), defs) < budget
 }
 
 // commitCheckpointNamed validates before writing either the archive or the

@@ -207,7 +207,7 @@ func attachGuidanceDelivery(m *llm.Message, delivery tools.GuidanceDelivery) {
 // prepareCheckpoint rebuilds the live instructions before any durable rewrite.
 // It also carries the latest tool result the model has not seen yet, after
 // checking it again against the current source and target.
-func (g *guidanceTurn) prepareCheckpoint(ctx context.Context, msgs []llm.Message, fits func([]llm.Message) bool) []llm.Message {
+func (g *guidanceTurn) prepareCheckpoint(ctx context.Context, msgs []llm.Message, fits, fitsHeadroom func([]llm.Message) bool) []llm.Message {
 	g.rootKey, g.rootStatus = "", ""
 	clear(g.shown)
 	root, rootErr := g.resolveRoot(ctx)
@@ -259,13 +259,24 @@ func (g *guidanceTurn) prepareCheckpoint(ctx context.Context, msgs []llm.Message
 	if fits(candidate) {
 		return candidate
 	}
-	// Keep unread bytes first. Even with no room for source text, include
-	// its digest and exact next offset so the model can ask for it.
+	// Keep unread bytes first. When shortening previews to fit a checkpoint,
+	// prefer leaving headroom for the next step (fitsHeadroom) while falling
+	// back to the largest preview that fits the hard budget (fits).
+	var bestFit []llm.Message
 	for preview := maxGuidancePreviewBytes / 2; ; preview /= 2 {
 		candidate = build(preview, chunkBytes)
-		if fits(candidate) || preview == 0 {
+		if fitsHeadroom != nil && fitsHeadroom(candidate) {
+			return candidate
+		}
+		if bestFit == nil && fits(candidate) {
+			bestFit = candidate
+		}
+		if preview == 0 {
 			break
 		}
+	}
+	if bestFit != nil {
+		return bestFit
 	}
 	for chunkBytes > 0 && !fits(candidate) {
 		chunkBytes /= 2
