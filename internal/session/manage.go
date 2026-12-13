@@ -25,53 +25,82 @@ type Info struct {
 // runs, and the list is for picking a recent one, not an archive.
 const maxListSessions = 30
 
-func activeSessionEntries(dir string, entries []os.DirEntry) ([]string, map[string]*Header, error) {
-	// Registries identify arbitrary archive names without relying on a suffix.
-	headers := map[string]*Header{}
+func activeSessionEntries(dir string, entries []os.DirEntry) ([]string, error) {
+	// Registries live at <dir>/<outputID>/artifacts.json. Track every non-dot
+	// entry that could be a metadata directory (or a symlink/non-jsonl collision
+	// that loadArtifactRegistry must report). If none exist, no registry exists
+	// anywhere in dir and we do not need to open every .jsonl header up front.
+	maybeMetaDir := map[string]bool{}
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), ".jsonl") || entry.IsDir() {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		h, err := readArtifactHeader(filepath.Join(dir, entry.Name()))
-		if err == nil {
-			headers[entry.Name()] = h
+		if entry.IsDir() || !entry.Type().IsRegular() || !strings.HasSuffix(name, ".jsonl") {
+			maybeMetaDir[strings.ToLower(name)] = true
 		}
 	}
+
 	archives := map[string]bool{}
 	promoted := map[string]bool{}
-	seen := map[string]bool{}
-	for _, h := range headers {
-		if h == nil || h.OutputID == "" || seen[h.OutputID] {
-			continue
+	headers := map[string]*Header{}
+	if len(maybeMetaDir) > 0 {
+		for _, entry := range entries {
+			if !strings.HasSuffix(entry.Name(), ".jsonl") || entry.IsDir() {
+				continue
+			}
+			h, err := readArtifactHeader(filepath.Join(dir, entry.Name()))
+			if err == nil {
+				headers[entry.Name()] = h
+			}
 		}
-		seen[h.OutputID] = true
-		r, err := loadArtifactRegistry(h)
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, name := range r.Promoted {
-			promoted[name] = true
-		}
-		for _, name := range r.Archives {
-			ah, exists := headers[name]
-			if exists && (matchesArchive(h, ah)) {
-				archives[name] = true
+		seen := map[string]bool{}
+		for _, h := range headers {
+			if h == nil || h.OutputID == "" || seen[h.OutputID] {
+				continue
+			}
+			seen[h.OutputID] = true
+			if !maybeMetaDir[strings.ToLower(h.OutputID)] {
+				continue
+			}
+			r, err := loadArtifactRegistry(h)
+			if err != nil {
+				return nil, err
+			}
+			for _, name := range r.Promoted {
+				promoted[name] = true
+			}
+			for _, name := range r.Archives {
+				ah, exists := headers[name]
+				if exists && matchesArchive(h, ah) {
+					archives[name] = true
+				}
 			}
 		}
 	}
-	var ids []string
+
+	ids := make([]string, 0, len(entries))
 	for _, en := range entries {
 		name := en.Name()
 		if en.IsDir() || !strings.HasSuffix(name, ".jsonl") || archives[name] {
 			continue
 		}
 		id := strings.TrimSuffix(name, ".jsonl")
-		if headers[name] == nil && strings.HasSuffix(id, "-audit") || !promoted[name] && legacyArchiveName(id) {
+		if strings.HasSuffix(id, "-audit") {
+			h, ok := headers[name]
+			if !ok {
+				h, _ = readArtifactHeader(filepath.Join(dir, name))
+			}
+			if h == nil {
+				continue
+			}
+		}
+		if !promoted[name] && legacyArchiveName(id) {
 			continue
 		}
 		ids = append(ids, id)
 	}
-	return ids, headers, nil
+	return ids, nil
 }
 
 // List returns the sessions in Dir(), newest first. Audit sidecars
@@ -94,7 +123,7 @@ func List() ([]Info, error) {
 		}
 		return nil, err
 	}
-	ids, _, err := activeSessionEntries(dir, entries)
+	ids, err := activeSessionEntries(dir, entries)
 	if err != nil {
 		return nil, err
 	}
