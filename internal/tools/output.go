@@ -101,6 +101,17 @@ func (s *bashOutputSink) Write(p []byte) (int, error) {
 	}
 	s.bytes += int64(len(p))
 	written := len(p)
+	// Fast path: once head is full, if p contains more than BashOutputTailLines
+	// newlines, every line before the final BashOutputTailLines complete lines
+	// is overwritten in tailRing. Count their newlines in bulk with SIMD
+	// bytes.Count and only parse the tiny tail slice.
+	if len(s.head) == BashOutputHeadLines && len(p) > 1024 {
+		if cut := findTailWindowStart(p, BashOutputTailLines); cut >= 0 {
+			s.lines += bytes.Count(p[:cut], newlineByte)
+			s.pending = s.pending[:0]
+			p = p[cut:]
+		}
+	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
 		part := p
@@ -126,6 +137,24 @@ func (s *bashOutputSink) Write(p []byte) (int, error) {
 		p = p[i+1:]
 	}
 	return written, nil
+}
+
+var newlineByte = []byte{'\n'}
+
+// findTailWindowStart returns the byte offset just after the (tailLines+1)-th
+// newline from the end of p, or -1 if p contains <= tailLines newlines.
+// All lines ending before the returned offset are guaranteed to be evicted
+// from tailRing by the tailLines complete lines that follow.
+func findTailWindowStart(p []byte, tailLines int) int {
+	end := len(p)
+	for n := 0; n <= tailLines; n++ {
+		i := bytes.LastIndexByte(p[:end], '\n')
+		if i < 0 {
+			return -1
+		}
+		end = i
+	}
+	return end + 1
 }
 
 // addLineBytes records one complete line. Callers hold s.mu.
