@@ -554,20 +554,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		deny = true
 	}
 
-	// MaxTokens: env > model > config > default 16384. All three
-	// modes send it now: chat as max_tokens, responses as
-	// max_output_tokens, anthropic as max_tokens.
-	maxTokens := 0
-	if v := os.Getenv("ANTHROPIC_MAX_TOKENS"); v != "" {
-		fmt.Sscanf(v, "%d", &maxTokens)
-	} else if mdl.MaxTokens != nil {
-		maxTokens = *mdl.MaxTokens
-	} else if cfg.AnthropicMaxTokens != nil {
-		maxTokens = *cfg.AnthropicMaxTokens
-	}
-	if maxTokens <= 0 {
-		maxTokens = config.DefaultMaxTokens
-	}
+	maxTokens := resolveMaxTokens(mdl, cfg)
 
 	if trusted {
 		a.LSP = lsp.NewManager(absRoot, cfg.LSPServers)
@@ -614,21 +601,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		Headless:            p.Headless,
 	}
 
-	contextLimit := p.ContextLimit
-	if contextLimit <= 0 {
-		if v := os.Getenv("OPENAI_CONTEXT_LIMIT"); v != "" {
-			fmt.Sscanf(v, "%d", &contextLimit)
-		}
-	}
-	if contextLimit <= 0 && mdl.ContextWindow != nil {
-		contextLimit = *mdl.ContextWindow
-	}
-	if contextLimit <= 0 && cfg.ContextLimit != nil {
-		contextLimit = *cfg.ContextLimit
-	}
-	if contextLimit <= 0 {
-		contextLimit = config.DefaultContextWindow
-	}
+	contextLimit := resolveContextLimit(p.ContextLimit, mdl, cfg)
 	a.ContextLimit = contextLimit
 	a.Cfg.ContextLimit = contextLimit
 
@@ -833,30 +806,8 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	if err != nil {
 		return "", "", "", fmt.Errorf("provider %q: %w", provName, err)
 	}
-	maxTokens := 0
-	if v := os.Getenv("ANTHROPIC_MAX_TOKENS"); v != "" {
-		fmt.Sscanf(v, "%d", &maxTokens)
-	} else if mdl.MaxTokens != nil {
-		maxTokens = *mdl.MaxTokens
-	} else if cfg.AnthropicMaxTokens != nil {
-		maxTokens = *cfg.AnthropicMaxTokens
-	}
-	if maxTokens <= 0 {
-		maxTokens = config.DefaultMaxTokens
-	}
-	contextLimit := 0
-	if v := os.Getenv("OPENAI_CONTEXT_LIMIT"); v != "" {
-		fmt.Sscanf(v, "%d", &contextLimit)
-	}
-	if contextLimit <= 0 && mdl.ContextWindow != nil {
-		contextLimit = *mdl.ContextWindow
-	}
-	if contextLimit <= 0 && cfg.ContextLimit != nil {
-		contextLimit = *cfg.ContextLimit
-	}
-	if contextLimit <= 0 {
-		contextLimit = config.DefaultContextWindow
-	}
+	maxTokens := resolveMaxTokens(mdl, cfg)
+	contextLimit := resolveContextLimit(0, mdl, cfg)
 	timeout, idle := clientTimeouts(mdl)
 	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
 	a.Cfg.Exec.ImageInput = slices.Contains(mdl.Input, "image")
@@ -870,6 +821,40 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		a.Cfg.ProviderName = ""
 	}
 	return provName, mdl.ID, apiMode, nil
+}
+
+func resolveMaxTokens(mdl config.Model, cfg *config.File) int {
+	maxTokens := 0
+	if v := os.Getenv("ANTHROPIC_MAX_TOKENS"); v != "" {
+		fmt.Sscanf(v, "%d", &maxTokens)
+	} else if mdl.MaxTokens != nil {
+		maxTokens = *mdl.MaxTokens
+	} else if cfg.AnthropicMaxTokens != nil {
+		maxTokens = *cfg.AnthropicMaxTokens
+	}
+	if maxTokens <= 0 {
+		return config.DefaultMaxTokens
+	}
+	return maxTokens
+}
+
+func resolveContextLimit(flagLimit int, mdl config.Model, cfg *config.File) int {
+	limit := flagLimit
+	if limit <= 0 {
+		if v := os.Getenv("OPENAI_CONTEXT_LIMIT"); v != "" {
+			fmt.Sscanf(v, "%d", &limit)
+		}
+	}
+	if limit <= 0 && mdl.ContextWindow != nil {
+		limit = *mdl.ContextWindow
+	}
+	if limit <= 0 && cfg.ContextLimit != nil {
+		limit = *cfg.ContextLimit
+	}
+	if limit <= 0 {
+		return config.DefaultContextWindow
+	}
+	return limit
 }
 
 // modelIDs lists a provider's model ids for error messages: the

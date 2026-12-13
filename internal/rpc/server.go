@@ -880,14 +880,7 @@ func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	defer func() { s.approvalsMu.Lock(); delete(s.approvals, id); s.approvalsMu.Unlock() }()
 	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, SubtaskID: req.SubtaskID, StepID: req.StepID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
 	var approved bool
-	err := s.waitInteractiveResult(ctx, "approval", id, func() bool {
-		select {
-		case <-s.done:
-			return true
-		default:
-			return false
-		}
-	}, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "approval", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case ans := <-ch:
 			approved = ans.approved
@@ -938,14 +931,7 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 		Prompt: req.InputPreview, RepeatCount: req.RepeatCount, Threshold: req.Threshold,
 	})
 	dec := deny
-	err := s.waitInteractiveResult(ctx, "continuation", id, func() bool {
-		select {
-		case <-s.done:
-			return true
-		default:
-			return false
-		}
-	}, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "continuation", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case d := <-ch:
 			dec = d
@@ -1019,14 +1005,7 @@ func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, 
 	defer func() { s.questionsMu.Lock(); delete(s.questions, id); s.questionsMu.Unlock() }()
 	s.writeEvent(Event{Type: "question_request", ID: id, Questions: req.Questions})
 	var ans agent.QuestionAnswers
-	err := s.waitInteractiveResult(ctx, "question", id, func() bool {
-		select {
-		case <-s.done:
-			return true
-		default:
-			return false
-		}
-	}, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "question", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case qa := <-ch:
 			ans = qa.ans
@@ -1040,6 +1019,15 @@ func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, 
 		}
 	})
 	return ans, err
+}
+
+func (s *Server) isServerDone() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) handleQuestionResponse(req Request) {

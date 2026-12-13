@@ -135,6 +135,44 @@ func (e *Executor) WebSearch(ctx context.Context, a WebSearchArgs) (string, erro
 	return strings.TrimRight(b.String(), "\n"), nil
 }
 
+func doSearchJSON(client *http.Client, req *http.Request, label string, dst any) error {
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("%s HTTP %d: %s", label, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("parse %s response: %w", label, err)
+	}
+	return nil
+}
+
+type contentResultsResponse struct {
+	Results []struct {
+		Title   string `json:"title"`
+		URL     string `json:"url"`
+		Content string `json:"content"`
+	} `json:"results"`
+}
+
+func (r *contentResultsResponse) toHits(maxResults int) []searchHit {
+	hits := make([]searchHit, 0, min(len(r.Results), maxResults))
+	for _, item := range r.Results {
+		hits = append(hits, searchHit{Title: item.Title, URL: item.URL, Snippet: item.Content})
+		if len(hits) >= maxResults {
+			break
+		}
+	}
+	return hits
+}
+
 func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, query string, maxResults int) ([]searchHit, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -150,18 +188,6 @@ func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, quer
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Subscription-Token", apiKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("brave search HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
 	var parsed struct {
 		Web struct {
 			Results []struct {
@@ -171,10 +197,10 @@ func searchBrave(ctx context.Context, client *http.Client, baseURL, apiKey, quer
 			} `json:"results"`
 		} `json:"web"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse brave response: %w", err)
+	if err := doSearchJSON(client, req, "brave search", &parsed); err != nil {
+		return nil, err
 	}
-	hits := make([]searchHit, 0, len(parsed.Web.Results))
+	hits := make([]searchHit, 0, min(len(parsed.Web.Results), maxResults))
 	for _, r := range parsed.Web.Results {
 		hits = append(hits, searchHit{Title: r.Title, URL: r.URL, Snippet: r.Description})
 		if len(hits) >= maxResults {
@@ -195,36 +221,11 @@ func searchTavily(ctx context.Context, client *http.Client, baseURL, apiKey, que
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
+	var parsed contentResultsResponse
+	if err := doSearchJSON(client, req, "tavily search", &parsed); err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("tavily search HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var parsed struct {
-		Results []struct {
-			Title   string `json:"title"`
-			URL     string `json:"url"`
-			Content string `json:"content"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse tavily response: %w", err)
-	}
-	hits := make([]searchHit, 0, len(parsed.Results))
-	for _, r := range parsed.Results {
-		hits = append(hits, searchHit{Title: r.Title, URL: r.URL, Snippet: r.Content})
-		if len(hits) >= maxResults {
-			break
-		}
-	}
-	return hits, nil
+	return parsed.toHits(maxResults), nil
 }
 
 func searchSearXNG(ctx context.Context, client *http.Client, baseURL, query string, maxResults int) ([]searchHit, error) {
@@ -245,34 +246,9 @@ func searchSearXNG(ctx context.Context, client *http.Client, baseURL, query stri
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
+	var parsed contentResultsResponse
+	if err := doSearchJSON(client, req, "searxng", &parsed); err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("searxng HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	var parsed struct {
-		Results []struct {
-			Title   string `json:"title"`
-			URL     string `json:"url"`
-			Content string `json:"content"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, fmt.Errorf("parse searxng response: %w", err)
-	}
-	hits := make([]searchHit, 0, len(parsed.Results))
-	for _, r := range parsed.Results {
-		hits = append(hits, searchHit{Title: r.Title, URL: r.URL, Snippet: r.Content})
-		if len(hits) >= maxResults {
-			break
-		}
-	}
-	return hits, nil
+	return parsed.toHits(maxResults), nil
 }
