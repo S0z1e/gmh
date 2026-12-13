@@ -4,11 +4,17 @@ package skills
 
 import (
 	"fmt"
+	"io"
 	"velorax/internal/fileguard"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+)
+
+const (
+	maxSkillFrontmatterBytes = 64 * 1024
+	maxSkillBodyBytes        = 2 << 20
 )
 
 type Skill struct {
@@ -20,7 +26,12 @@ type Skill struct {
 // parseFrontmatter extracts name/description from a YAML frontmatter block.
 // Format: ---\nname: x\ndescription: y\n---\n<body>
 func parseFrontmatter(path string) (Skill, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return Skill{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSkillFrontmatterBytes))
 	if err != nil {
 		return Skill{}, err
 	}
@@ -92,9 +103,17 @@ func DiscoverForTrust(root string, trusted bool) []Skill {
 }
 
 func (s Skill) Body() (string, error) {
-	data, err := os.ReadFile(s.Path)
+	f, err := os.Open(s.Path)
 	if err != nil {
 		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxSkillBodyBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxSkillBodyBytes {
+		return "", fmt.Errorf("skill %q exceeds %d-byte limit", s.Name, maxSkillBodyBytes)
 	}
 	return string(data), nil
 }

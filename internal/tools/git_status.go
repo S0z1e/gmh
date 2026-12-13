@@ -43,7 +43,7 @@ func (e *Executor) gitStatus(ctx context.Context) (ToolResult, error) {
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("Git status requires git on PATH: %w", err)
 	}
-	shadow, err := os.MkdirTemp("", "gmh-git-status-*")
+	shadow, err := os.MkdirTemp("", "velorax-git-status-*")
 	if err != nil {
 		return ToolResult{}, err
 	}

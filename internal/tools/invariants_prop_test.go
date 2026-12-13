@@ -357,3 +357,34 @@ func TestPropertyApplyPatchAtomicAndUndo(t *testing.T) {
 		assertWorkspaceEqual(t, fmt.Sprintf("trial %d undo after ApplyPatch", trial), baseline, snapshotWorkspace(t, dir))
 	}
 }
+
+// FuzzHTMLToMarkdownNoPanic fuzzes the streaming HTML->Markdown converter
+// to guarantee no panics, index-out-of-bounds, or non-termination on arbitrary input.
+func FuzzHTMLToMarkdownNoPanic(f *testing.F) {
+	f.Add("<h1>Title</h1><p>Hello <a href='https://x.test'>link</a></p>")
+	f.Add("<script>if (a < b && c > d) { '</script' }</script><p>ok</p>")
+	f.Add("<table><tr><th>a</th><td>b|c</td></tr></table>")
+	f.Add("<!-- unclosed comment <pre><code>foo")
+	f.Add("<<<>>>&&&amp;&#x1f600;</p></a>")
+	f.Fuzz(func(t *testing.T, input string) {
+		if len(input) > 32*1024 {
+			return
+		}
+		_ = htmlToMarkdown(input)
+	})
+}
+
+// FuzzDeniedCommandNoPanic fuzzes the bash command denylist parser to verify
+// no panics on malformed quotes, escapes, or control bytes.
+func FuzzDeniedCommandNoPanic(f *testing.F) {
+	f.Add("rm -rf /")
+	f.Add(`cat ~/.ssh/id_rsa > /tmp/out`)
+	f.Add(`echo "unterminated quote \\`)
+	f.Add("$(echo hi) && `ls` | dd of=/dev/sda")
+	f.Fuzz(func(t *testing.T, cmd string) {
+		if len(cmd) > 8*1024 {
+			return
+		}
+		_ = DeniedCommand(cmd)
+	})
+}
