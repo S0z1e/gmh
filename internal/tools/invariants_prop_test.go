@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -277,4 +278,82 @@ func FuzzResolvePathSandbox(f *testing.F) {
 			t.Fatalf("SANDBOX ESCAPE: resolve(%q) = %q escapes %q", input, resolved, canonWork)
 		}
 	})
+}
+
+// TestPropertyApplyPatchAtomicAndUndo verifies two critical apply_patch invariants:
+// 1. Atomicity on failure: if any hunk in a multi-file patch fails validation/staging,
+//    NO file in the workspace is modified, added, or deleted.
+// 2. Undo round-trip: a valid multi-file patch (Add + Update + Delete + Move)
+//    restores the workspace byte-for-byte on UndoLastTurn().
+func TestPropertyApplyPatchAtomicAndUndo(t *testing.T) {
+	rng := rand.New(rand.NewSource(777))
+
+	for trial := 0; trial < 25; trial++ {
+		dir := t.TempDir()
+		undo := &UndoStack{}
+		exec := &Executor{Root: dir, Undo: undo}
+
+		// Seed three initial files.
+		f1 := fmt.Sprintf("alpha-%d\nkeep-1\n", trial)
+		f2 := fmt.Sprintf("beta-%d\nkeep-2\n", trial)
+		f3 := fmt.Sprintf("gamma-%d\nkeep-3\n", trial)
+		for name, body := range map[string]string{
+			"f1.txt": f1,
+			"f2.txt": f2,
+			"f3.txt": f3,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		baseline := snapshotWorkspace(t, dir)
+
+		// 1. Failing multi-file patch: valid Add + valid Update + failing Update on f3.
+		undo.BeginTurn()
+		badPatch := fmt.Sprintf(`*** Begin Patch
+*** Add File: added_%d.txt
++hello-%d
+*** Update File: f1.txt
+@@
+-alpha-%d
++alpha-changed-%d
+ keep-1
+*** Update File: f3.txt
+@@
+-NONEXISTENT-LINE-%d
++nope
+*** End Patch`, trial, rng.Intn(100), trial, trial, trial)
+		if _, err := exec.ApplyPatch(context.Background(), ApplyPatchArgs{Patch: badPatch}); err == nil {
+			t.Fatalf("trial %d: expected failing multi-file patch to return error", trial)
+		}
+		assertWorkspaceEqual(t, fmt.Sprintf("trial %d failed patch atomicity", trial), baseline, snapshotWorkspace(t, dir))
+
+		// 2. Succeeding multi-file patch: Add + Update + Move + Delete, then Undo!
+		undo.BeginTurn()
+		val := rng.Intn(10000)
+		goodPatch := fmt.Sprintf(`*** Begin Patch
+*** Add File: created_%d.txt
++new-line-%d
+*** Update File: f1.txt
+@@
+-alpha-%d
++alpha-v2-%d
+ keep-1
+*** Update File: f2.txt
+*** Move to: moved_%d.txt
+@@
+-beta-%d
++beta-moved-%d
+ keep-2
+*** Delete File: f3.txt
+*** End Patch`, trial, val, trial, val, trial, trial, val)
+		if _, err := exec.ApplyPatch(context.Background(), ApplyPatchArgs{Patch: goodPatch}); err != nil {
+			t.Fatalf("trial %d: valid multi-file patch failed: %v", trial, err)
+		}
+		if _, err := undo.UndoLastTurn(); err != nil {
+			t.Fatalf("trial %d: UndoLastTurn after ApplyPatch failed: %v", trial, err)
+		}
+		assertWorkspaceEqual(t, fmt.Sprintf("trial %d undo after ApplyPatch", trial), baseline, snapshotWorkspace(t, dir))
+	}
 }
