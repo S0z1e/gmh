@@ -299,7 +299,7 @@ func finishStore(id string, existing bool, writer *os.File, preflight func(*os.F
 	return &Store{ID: id, Path: path, file: f, writer: writer}, nil
 }
 
-func (s *Store) Append(m llm.Message) error {
+func (s *Store) withOpenManagementLock(fn func() error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := lockManagement()
@@ -307,25 +307,28 @@ func (s *Store) Append(m llm.Message) error {
 		return err
 	}
 	defer unlock()
-
 	if s.closed || s.file == nil {
 		return os.ErrClosed
 	}
-	m, err = persistImages(m)
-	if err != nil {
-		return err
-	}
-	b, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	if len(b)+1 >= maxRecordBytes {
-		return fmt.Errorf("session message exceeds the %d-byte record limit", maxRecordBytes)
-	}
-	if err := s.writeRecord(m.Role, b); err != nil {
-		return err
-	}
-	return nil
+	return fn()
+}
+
+func (s *Store) Append(m llm.Message) error {
+	return s.withOpenManagementLock(func() error {
+		var err error
+		m, err = persistImages(m)
+		if err != nil {
+			return err
+		}
+		b, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		if len(b)+1 >= maxRecordBytes {
+			return fmt.Errorf("session message exceeds the %d-byte record limit", maxRecordBytes)
+		}
+		return s.writeRecord(m.Role, b)
+	})
 }
 
 // writeRecord runs under mu. A successful append is synced before the caller
@@ -430,26 +433,18 @@ func (s *Store) MarkCompact(summary string) error {
 // MarkCompactMessages commits replacement context (a summary or pruned history)
 // in a single record.
 func (s *Store) MarkCompactMessages(msgs []llm.Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	unlock, err := lockManagement()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	if s.closed || s.file == nil {
-		return os.ErrClosed
-	}
-	msgs, err = persistMessageImages(msgs)
-	if err != nil {
-		return err
-	}
-	b, err := marshalCheckpoint(msgs)
-	if err != nil {
-		return err
-	}
-	return s.writeRecord(compactMarkerRole, b)
+	return s.withOpenManagementLock(func() error {
+		var err error
+		msgs, err = persistMessageImages(msgs)
+		if err != nil {
+			return err
+		}
+		b, err := marshalCheckpoint(msgs)
+		if err != nil {
+			return err
+		}
+		return s.writeRecord(compactMarkerRole, b)
+	})
 }
 
 // CheckpointFits reports whether a replacement can be loaded as one session
@@ -599,70 +594,62 @@ func Rollback(msgs []llm.Message, n int) ([]llm.Message, int) {
 // the recovery path — the same shape as compaction, which archives
 // before replacing history with a summary.
 func (s *Store) Rewrite(msgs []llm.Message) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	unlock, err := lockManagement()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	if s.closed || s.file == nil {
-		return os.ErrClosed
-	}
-	if err := s.finishRecordRollback(); err != nil {
-		return err
-	}
-	msgs, err = persistMessageImages(msgs)
-	if err != nil {
-		return err
-	}
-	var b strings.Builder
-	if s.header != nil {
-		line, err := json.Marshal(s.header)
+	return s.withOpenManagementLock(func() error {
+		if err := s.finishRecordRollback(); err != nil {
+			return err
+		}
+		var err error
+		msgs, err = persistMessageImages(msgs)
 		if err != nil {
 			return err
 		}
-		b.Write(line)
-		b.WriteByte('\n')
-	}
-	for _, m := range msgs {
-		line, err := json.Marshal(m)
+		var b strings.Builder
+		if s.header != nil {
+			line, err := json.Marshal(s.header)
+			if err != nil {
+				return err
+			}
+			b.Write(line)
+			b.WriteByte('\n')
+		}
+		for _, m := range msgs {
+			line, err := json.Marshal(m)
+			if err != nil {
+				return err
+			}
+			b.Write(line)
+			b.WriteByte('\n')
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(s.Path), ".session-rewrite-*")
 		if err != nil {
 			return err
 		}
-		b.Write(line)
-		b.WriteByte('\n')
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.Path), ".session-rewrite-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(b.String()); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := s.file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp.Name(), s.Path); err != nil {
-		s.file, _ = privatefile.Open(s.Path, os.O_RDWR)
-		return err
-	}
-	f, err := privatefile.Open(s.Path, os.O_RDWR)
-	if err != nil {
-		return err
-	}
-	s.file = f
-	return nil
+		defer os.Remove(tmp.Name())
+		if _, err := tmp.WriteString(b.String()); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Sync(); err != nil {
+			tmp.Close()
+			return err
+		}
+		if err := tmp.Close(); err != nil {
+			return err
+		}
+		if err := s.file.Close(); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp.Name(), s.Path); err != nil {
+			s.file, _ = privatefile.Open(s.Path, os.O_RDWR)
+			return err
+		}
+		f, err := privatefile.Open(s.Path, os.O_RDWR)
+		if err != nil {
+			return err
+		}
+		s.file = f
+		return nil
+	})
 }
 
 func (s *Store) Close() error {
