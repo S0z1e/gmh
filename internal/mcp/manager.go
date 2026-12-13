@@ -47,61 +47,87 @@ func Connect(ctx context.Context, configs map[string]ServerConfig, workDir strin
 	}
 	sort.Strings(names)
 
-	for _, name := range names {
+	type connectResult struct {
+		name     string
+		client   *Client
+		toolList []Tool
+		err      error
+		skipped  bool
+	}
+	results := make([]connectResult, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
 		cfg := configs[name]
 		if cfg.Disabled {
+			results[i].skipped = true
 			continue
 		}
-		timeout := DefaultCallTimeout
-		if cfg.TimeoutSeconds > 0 {
-			timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
-		}
-		var (
-			transport Transport
-			err       error
-		)
-		switch {
-		case strings.TrimSpace(cfg.URL) != "":
-			transport, err = NewHTTPTransport(cfg.URL, cfg.Headers, &http.Client{Timeout: timeout})
-		case strings.TrimSpace(cfg.Command) != "":
-			transport, err = StartStdio(cfg.Command, cfg.Args, cfg.Env, workDir)
-		default:
-			err = errors.New("must specify either command (stdio) or url (http)")
-		}
-		if err != nil {
-			m.errs = append(m.errs, fmt.Errorf("mcp server %q: %w", name, err))
+		wg.Add(1)
+		go func(idx int, serverName string, sc ServerConfig) {
+			defer wg.Done()
+			timeout := DefaultCallTimeout
+			if sc.TimeoutSeconds > 0 {
+				timeout = time.Duration(sc.TimeoutSeconds) * time.Second
+			}
+			var (
+				transport Transport
+				err       error
+			)
+			switch {
+			case strings.TrimSpace(sc.URL) != "":
+				transport, err = NewHTTPTransport(sc.URL, sc.Headers, &http.Client{Timeout: timeout})
+			case strings.TrimSpace(sc.Command) != "":
+				transport, err = StartStdio(sc.Command, sc.Args, sc.Env, workDir)
+			default:
+				err = errors.New("must specify either command (stdio) or url (http)")
+			}
+			if err != nil {
+				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
+				return
+			}
+			client := NewClient(transport, timeout)
+			if err := client.Initialize(ctx); err != nil {
+				_ = client.Close()
+				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
+				return
+			}
+			toolList, err := client.ListTools(ctx)
+			if err != nil {
+				_ = client.Close()
+				results[idx] = connectResult{name: serverName, err: fmt.Errorf("mcp server %q: %w", serverName, err)}
+				return
+			}
+			results[idx] = connectResult{name: serverName, client: client, toolList: toolList}
+		}(i, name, cfg)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if r.skipped {
 			continue
 		}
-		client := NewClient(transport, timeout)
-		if err := client.Initialize(ctx); err != nil {
-			_ = client.Close()
-			m.errs = append(m.errs, fmt.Errorf("mcp server %q: %w", name, err))
+		if r.err != nil {
+			m.errs = append(m.errs, r.err)
 			continue
 		}
-		toolList, err := client.ListTools(ctx)
-		if err != nil {
-			_ = client.Close()
-			m.errs = append(m.errs, fmt.Errorf("mcp server %q: %w", name, err))
-			continue
-		}
-		m.clients[name] = client
-		for _, tool := range toolList {
-			localName := exposedToolName(name, tool.Name)
+		m.clients[r.name] = r.client
+		for _, tool := range r.toolList {
+			localName := exposedToolName(r.name, tool.Name)
 			schema := normalizeSchema(tool.InputSchema)
 			desc := tool.Description
 			if desc == "" {
-				desc = fmt.Sprintf("MCP tool %s from server %s", tool.Name, name)
+				desc = fmt.Sprintf("MCP tool %s from server %s", tool.Name, r.name)
 			} else {
-				desc = fmt.Sprintf("[mcp:%s] %s", name, desc)
+				desc = fmt.Sprintf("[mcp:%s] %s", r.name, desc)
 			}
 			def := llm.Tool(localName, desc, string(schema))
 			if _, dup := m.tools[localName]; !dup {
 				m.order = append(m.order, localName)
 			}
 			m.tools[localName] = boundTool{
-				serverName: name,
+				serverName: r.name,
 				remoteName: tool.Name,
-				client:     client,
+				client:     r.client,
 				def:        def,
 			}
 		}
