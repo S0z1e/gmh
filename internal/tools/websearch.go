@@ -36,13 +36,21 @@ type searchHit struct {
 	Snippet string
 }
 
+func resolveEnvRef(val string) string {
+	val = strings.TrimSpace(val)
+	if strings.HasPrefix(val, "${") && strings.HasSuffix(val, "}") && len(val) > 3 {
+		return os.Getenv(val[2 : len(val)-1])
+	}
+	if strings.HasPrefix(val, "$") && len(val) > 1 {
+		return os.Getenv(val[1:])
+	}
+	return val
+}
+
 func resolveWebSearchConfig(cfg *WebSearchConfig) (provider, apiKey, baseURL string) {
 	if cfg != nil {
 		provider = strings.ToLower(strings.TrimSpace(cfg.Provider))
-		apiKey = strings.TrimSpace(cfg.APIKey)
-		if strings.HasPrefix(apiKey, "$") {
-			apiKey = os.Getenv(strings.TrimPrefix(apiKey, "$"))
-		}
+		apiKey = resolveEnvRef(cfg.APIKey)
 		baseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
 	}
 	if provider == "" {
@@ -94,7 +102,19 @@ func (e *Executor) WebSearch(ctx context.Context, a WebSearchArgs) (string, erro
 	if provider == "" {
 		return "", fmt.Errorf("websearch is not configured: set webSearch in config.json or one of BRAVE_API_KEY, TAVILY_API_KEY, SEARXNG_URL")
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	if baseURL != "" {
+		u, parseErr := url.Parse(baseURL)
+		if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", fmt.Errorf("websearch (%s): baseUrl must be an http(s) URL with a host", provider)
+		}
+	}
+	client := &http.Client{
+		Timeout: 20 * time.Second,
+		// Do not forward search API credentials across HTTP redirects.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var (
 		hits []searchHit
 		err  error

@@ -61,4 +61,47 @@ func TestWebSearchBackends(t *testing.T) {
 			t.Fatal("expected unconfigured error")
 		}
 	})
+
+	t.Run("braced_env_ref", func(t *testing.T) {
+		t.Setenv("TEST_BRAVE_KEY", "braced-secret")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Subscription-Token") != "braced-secret" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Write([]byte(`{"web":{"results":[{"title":"OK","url":"https://ok.dev","description":"desc"}]}}`))
+		}))
+		defer srv.Close()
+		e := &Executor{Root: t.TempDir(), WebSearchConfig: &WebSearchConfig{Provider: "brave", APIKey: "${TEST_BRAVE_KEY}", BaseURL: srv.URL}}
+		out, err := e.WebSearch(context.Background(), WebSearchArgs{Query: "go"})
+		if err != nil || !strings.Contains(out, "[OK](https://ok.dev)") {
+			t.Fatalf("braced env ref = %q, %v", out, err)
+		}
+	})
+
+	t.Run("refuses_redirect_and_bad_scheme", func(t *testing.T) {
+		targetHits := 0
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+			w.Write([]byte(`{"web":{"results":[]}}`))
+		}))
+		defer target.Close()
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, http.StatusFound)
+		}))
+		defer redir.Close()
+
+		e := &Executor{Root: t.TempDir(), WebSearchConfig: &WebSearchConfig{Provider: "brave", APIKey: "secret", BaseURL: redir.URL}}
+		if _, err := e.WebSearch(context.Background(), WebSearchArgs{Query: "go"}); err == nil {
+			t.Fatal("expected error on redirect")
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target received %d hits, want 0 (credentials must not follow redirects)", targetHits)
+		}
+
+		bad := &Executor{Root: t.TempDir(), WebSearchConfig: &WebSearchConfig{Provider: "searxng", BaseURL: "file:///etc/passwd"}}
+		if _, err := bad.WebSearch(context.Background(), WebSearchArgs{Query: "go"}); err == nil || !strings.Contains(err.Error(), "http(s)") {
+			t.Fatalf("expected scheme error, got %v", err)
+		}
+	})
 }
