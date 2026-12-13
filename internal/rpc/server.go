@@ -267,7 +267,6 @@ func (s *Server) run() error {
 	for _, ev := range preReady {
 		s.writeEvent(ev)
 	}
-	s.emitPendingAppNotices()
 	go s.readLoop()
 	s.agentLoop()
 	s.writeMu.Lock()
@@ -895,7 +894,7 @@ func (s *Server) ask(req agent.ApprovalRequest) (bool, error) {
 	defer func() { s.approvalsMu.Lock(); delete(s.approvals, id); s.approvalsMu.Unlock() }()
 	s.writeEvent(Event{Type: "approval_request", ID: id, Tool: req.ToolName, ToolCallID: req.ToolCallID, InvocationID: req.InvocationID, SubtaskID: req.SubtaskID, StepID: req.StepID, TargetPath: req.TargetPath, Args: parseToolArgs(req.Arguments), Prompt: req.Prompt()})
 	var approved bool
-	err := s.waitInteractiveResult(ctx, "approval", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "approval", id, s.isDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case ans := <-ch:
 			approved = ans.approved
@@ -946,7 +945,7 @@ func (s *Server) confirmContinuation(req agent.ContinuationRequest) (agent.Conti
 		Prompt: req.InputPreview, RepeatCount: req.RepeatCount, Threshold: req.Threshold,
 	})
 	dec := deny
-	err := s.waitInteractiveResult(ctx, "continuation", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "continuation", id, s.isDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case d := <-ch:
 			dec = d
@@ -1020,7 +1019,7 @@ func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, 
 	defer func() { s.questionsMu.Lock(); delete(s.questions, id); s.questionsMu.Unlock() }()
 	s.writeEvent(Event{Type: "question_request", ID: id, Questions: req.Questions})
 	var ans agent.QuestionAnswers
-	err := s.waitInteractiveResult(ctx, "question", id, s.isServerDone, func(timeoutCh <-chan time.Time) (bool, error) {
+	err := s.waitInteractiveResult(ctx, "question", id, s.isDone, func(timeoutCh <-chan time.Time) (bool, error) {
 		select {
 		case qa := <-ch:
 			ans = qa.ans
@@ -1034,15 +1033,6 @@ func (s *Server) askQuestion(req agent.QuestionRequest) (agent.QuestionAnswers, 
 		}
 	})
 	return ans, err
-}
-
-func (s *Server) isServerDone() bool {
-	select {
-	case <-s.done:
-		return true
-	default:
-		return false
-	}
 }
 
 func (s *Server) handleQuestionResponse(req Request) {
@@ -1190,8 +1180,6 @@ func (s *Server) onEvent(ev agent.Event) {
 		s.writeEvent(Event{Type: "step_discard", Text: ev.Text})
 	}
 }
-
-func (s *Server) emitPendingAppNotices() {}
 
 // agentLoop runs one work item at a time until shutdown.
 func (s *Server) agentLoop() {
@@ -1383,153 +1371,127 @@ func (s *Server) doControl(req Request) {
 		s.turnCtx, s.turnCancel = nil, nil
 		s.turnMu.Unlock()
 	}()
+	data, refresh, err := s.execControl(ctx, req)
+	if refresh {
+		s.refreshState()
+	}
+	s.respond(req, data, err)
+	if req.Type == "quit" && err == nil {
+		s.shutdown()
+	}
+}
+
+func (s *Server) execControl(ctx context.Context, req Request) (data map[string]any, refresh bool, err error) {
 	switch req.Type {
 	case "prune_artifacts":
 		report, err := session.PruneArtifacts(ctx, time.Now())
-		s.respond(req, map[string]any{
-			"deleted_blobs": report.DeletedBlobs, "reclaimed_bytes": report.ReclaimedBytes,
-		}, err)
+		return map[string]any{"deleted_blobs": report.DeletedBlobs, "reclaimed_bytes": report.ReclaimedBytes}, false, err
 	case "clear":
 		if err := s.runner.ClearHistory(); err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"ok": true}, nil)
+		return map[string]any{"ok": true}, true, nil
 	case "compact":
 		s.runner.Handle(ctx, "/compact")
-		s.refreshState()
-		if err := s.runner.LastErr; err != nil {
-			s.respond(req, nil, err)
-			return
+		if s.runner.LastErr != nil {
+			return nil, true, s.runner.LastErr
 		}
-		s.respond(req, map[string]any{"ok": true}, nil)
+		return map[string]any{"ok": true}, true, nil
 	case "undo":
 		paths, err := s.app.Undo.UndoLastTurn()
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.respond(req, map[string]any{"restored": paths}, nil)
+		return map[string]any{"restored": paths}, false, nil
 	case "rollback":
-		n := req.Count
-		if n <= 0 {
-			n = 1
-		}
+		n := max(req.Count, 1)
 		dropped, archive, err := s.runner.Rollback(n)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"rolled_back": n, "dropped": dropped, "messages": len(s.app.History), "archive": archive}, nil)
+		return map[string]any{"rolled_back": n, "dropped": dropped, "messages": len(s.app.History), "archive": archive}, true, nil
 	case "new_session":
 		id, err := s.runner.NewSession()
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"session": id}, nil)
+		return map[string]any{"session": id}, true, nil
 	case "skill":
 		n, err := s.runner.LoadSkill(req.Name)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"loaded": true, "bytes": n}, nil)
+		return map[string]any{"loaded": true, "bytes": n}, true, nil
 	case "attach_image":
 		img, err := s.app.AttachImage(req.Path)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.respond(req, map[string]any{
+		return map[string]any{
 			"attached": true, "path": img.Path, "media_type": img.MediaType,
 			"bytes": img.Bytes, "width": img.Width, "height": img.Height,
-		}, nil)
+		}, false, nil
 	case "attach_file":
 		file, err := s.app.AttachFile(req.Path)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		data := textAttachmentMetadata(file)
-		data["attached"] = true
-		s.respond(req, data, nil)
+		meta := textAttachmentMetadata(file)
+		meta["attached"] = true
+		return meta, false, nil
 	case "list_pending_files":
 		files := make([]map[string]any, 0, len(s.app.PendingFiles))
 		for _, file := range s.app.PendingFiles {
 			files = append(files, textAttachmentMetadata(file))
 		}
-		s.respond(req, map[string]any{"files": files}, nil)
+		return map[string]any{"files": files}, false, nil
 	case "set_model":
 		provName, modelID, api, err := s.app.SwitchModel(req.Provider, req.Model)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"provider": provName, "model": modelID, "api": api}, nil)
+		return map[string]any{"provider": provName, "model": modelID, "api": api}, true, nil
 	case "rename_session":
 		if req.Name == "" || req.New == "" {
-			s.respond(req, nil, fmt.Errorf("rename_session needs {\"name\": old, \"new\": new}"))
-			return
+			return nil, false, fmt.Errorf("rename_session needs {\"name\": old, \"new\": new}")
 		}
 		if err := s.app.RenameSession(req.Name, req.New); err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"renamed": true, "from": req.Name, "to": req.New}, nil)
+		return map[string]any{"renamed": true, "from": req.Name, "to": req.New}, true, nil
 	case "resume_session":
 		if req.Session == "" {
-			s.respond(req, nil, fmt.Errorf("resume_session needs {\"session\": id}"))
-			return
+			return nil, false, fmt.Errorf("resume_session needs {\"session\": id}")
 		}
 		n, err := s.runner.ResumeSession(req.Session)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{
-			"session": req.Session, "messages": n,
-			"resumed_message": s.app.ResumedMessage,
-		}, nil)
+		return map[string]any{"session": req.Session, "messages": n, "resumed_message": s.app.ResumedMessage}, true, nil
 	case "delete_session":
 		if req.Session == "" {
-			s.respond(req, nil, fmt.Errorf("delete_session needs {\"session\": id}"))
-			return
+			return nil, false, fmt.Errorf("delete_session needs {\"session\": id}")
 		}
 		if s.app.Store != nil && s.app.Store.Owns(req.Session) {
-			s.respond(req, nil, fmt.Errorf("cannot delete the current session %q (resume or start another session first)", s.app.Store.ID))
-			return
+			return nil, false, fmt.Errorf("cannot delete the current session %q (resume or start another session first)", s.app.Store.ID)
 		}
 		if err := session.DeleteSession(req.Session); err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.respond(req, map[string]any{"deleted": true, "session": req.Session}, nil)
+		return map[string]any{"deleted": true, "session": req.Session}, false, nil
 	case "set_tool_mode":
 		if err := s.app.SetToolMode(agent.ToolMode(req.Mode)); err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"tool_mode": string(s.app.ToolMode())}, nil)
+		return map[string]any{"tool_mode": string(s.app.ToolMode())}, true, nil
 	case "quit":
 		if err := s.app.Close(); err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.respond(req, map[string]any{"ok": true}, nil)
-		s.shutdown()
+		return map[string]any{"ok": true}, false, nil
 	case "stop_job":
 		if req.JobID == "" {
-			s.respond(req, nil, fmt.Errorf("stop_job needs {\"job_id\": id}"))
-			return
+			return nil, false, fmt.Errorf("stop_job needs {\"job_id\": id}")
 		}
 		res, err := s.app.Cfg.Exec.StopJob(req.JobID)
 		if s.app.Store != nil {
@@ -1537,25 +1499,18 @@ func (s *Server) doControl(req Request) {
 				s.app.History = append(s.app.History, saved...)
 			}
 		}
-		s.refreshState()
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, true, err
 		}
-		s.respond(req, map[string]any{
-			"job_id": req.JobID, "text": res.Text,
-			"exit_code": res.ExitCode, "output_file": res.OutputFile,
-		}, nil)
+		return map[string]any{"job_id": req.JobID, "text": res.Text, "exit_code": res.ExitCode, "output_file": res.OutputFile}, true, nil
 	case "command":
 		out, err := s.runner.RunCommand(ctx, req.Name, req.Message)
 		if err != nil {
-			s.respond(req, nil, err)
-			return
+			return nil, false, err
 		}
-		s.refreshState()
-		s.respond(req, map[string]any{"ok": true, "output": out}, nil)
+		return map[string]any{"ok": true, "output": out}, true, nil
 	default:
-		s.respond(req, nil, fmt.Errorf("unknown control request %q", req.Type))
+		return nil, false, fmt.Errorf("unknown control request %q", req.Type)
 	}
 }
 
@@ -1634,9 +1589,7 @@ func (s *Server) isDetached() bool {
 // (VELORAX_RPC_DETACH_GRACE_SECONDS, default five seconds; zero cancels at
 // once). A slow client that stays connected never reaches detach: deltas are
 // coalesced or dropped first.
-func (s *Server) detach() {
-	s.workMu.Lock()
-	s.detached = true
+func (s *Server) closeWorkQueueLocked() {
 	if !s.closed {
 		s.closed = true
 		s.work = nil
@@ -1644,6 +1597,18 @@ func (s *Server) detach() {
 		s.steeringQueue = nil
 		s.workReady.Signal()
 	}
+}
+
+func (s *Server) failAllDialogs(err error) {
+	s.failApprovals(err)
+	s.failContinuations(err)
+	s.failQuestions(err)
+}
+
+func (s *Server) detach() {
+	s.workMu.Lock()
+	s.detached = true
+	s.closeWorkQueueLocked()
 	s.workMu.Unlock()
 	if s.detachCancels.Load() {
 		s.turnMu.Lock()
@@ -1661,9 +1626,7 @@ func (s *Server) detach() {
 			}
 		})
 	}
-	s.failApprovals(agent.ErrApprovalDetached)
-	s.failContinuations(agent.ErrApprovalDetached)
-	s.failQuestions(agent.ErrApprovalDetached)
+	s.failAllDialogs(agent.ErrApprovalDetached)
 }
 
 func (s *Server) shutdown() {
@@ -1675,23 +1638,13 @@ func (s *Server) shutdown() {
 	s.doneOnce.Do(func() { close(s.done) })
 	s.turnMu.Unlock()
 	s.workMu.Lock()
-	if !s.closed {
-		s.closed = true
-		s.work = nil
-		s.steeringTurn = ""
-		s.steeringQueue = nil
-		s.workReady.Signal()
-	}
+	s.closeWorkQueueLocked()
 	s.workMu.Unlock()
 	if s.isDetached() {
-		s.failApprovals(agent.ErrApprovalDetached)
-		s.failContinuations(agent.ErrApprovalDetached)
-		s.failQuestions(agent.ErrApprovalDetached)
+		s.failAllDialogs(agent.ErrApprovalDetached)
 		return
 	}
-	s.failApprovals(errShutdown)
-	s.failContinuations(errShutdown)
-	s.failQuestions(errShutdown)
+	s.failAllDialogs(errShutdown)
 }
 
 func (s *Server) isDone() bool {
