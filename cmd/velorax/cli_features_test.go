@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -102,6 +103,32 @@ func TestPrintModePipedStdinAndJSONOutput(t *testing.T) {
 		commit = ""
 		if got := versionString(); got != "velorax v1.2.3" {
 			t.Fatalf("versionString() = %q", got)
+		}
+	})
+
+	t.Run("repl_interrupter_cancels_turn_then_repl", func(t *testing.T) {
+		replCtx, replCancel := context.WithCancel(context.Background())
+		defer replCancel()
+		var buf bytes.Buffer
+		intr := &replInterrupter{replCancel: replCancel, out: &buf}
+
+		turnCtx, endTurn := intr.beginTurn(replCtx)
+		if !intr.interrupt() {
+			t.Fatal("expected interrupt during active turn to return true")
+		}
+		if turnCtx.Err() == nil {
+			t.Fatal("expected active turn context to be cancelled")
+		}
+		if replCtx.Err() != nil {
+			t.Fatal("REPL context must stay alive when cancelling an active turn")
+		}
+		endTurn()
+
+		if intr.interrupt() {
+			t.Fatal("expected interrupt while idle to exit REPL, not cancel turn")
+		}
+		if replCtx.Err() == nil {
+			t.Fatal("expected idle interrupt to cancel REPL context")
 		}
 	})
 }

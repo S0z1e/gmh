@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
@@ -127,52 +128,7 @@ func main() {
 
 	ctx := context.Background()
 	if *printMode != "" && outFmt == "json" {
-		runner.Print = func(string, ...any) {}
-		var mu sync.Mutex
-		var streamed strings.Builder
-		var finalText string
-		var finalUsage llm.Usage
-		var terminalReason agent.TerminalReason
-		var taskOutcome agent.TaskOutcome
-		a.SetOnEvent(func(ev agent.Event) {
-			mu.Lock()
-			defer mu.Unlock()
-			switch ev.Kind {
-			case agent.EventTextDelta:
-				streamed.WriteString(ev.Text)
-			case agent.EventDone, agent.EventError:
-				if ev.Text != "" {
-					finalText = ev.Text
-				}
-				finalUsage = ev.Usage
-				if ev.TerminalReason != "" {
-					terminalReason = ev.TerminalReason
-				}
-				if ev.TaskOutcome != "" {
-					taskOutcome = ev.TaskOutcome
-				}
-			}
-		})
-		runner.Handle(ctx, printPrompt)
-		if finalText == "" {
-			finalText = streamed.String()
-		}
-		out := printJSONResult{
-			Session:        a.Store.ID,
-			Model:          a.Cfg.Client.Model,
-			API:            a.Cfg.Client.API,
-			Text:           finalText,
-			TerminalReason: string(terminalReason),
-			TaskOutcome:    string(taskOutcome),
-			Usage:          finalUsage,
-		}
-		if runner.LastErr != nil {
-			out.Error = runner.LastErr.Error()
-		}
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(out)
-		if runner.LastErr != nil {
+		if runPrintJSON(ctx, a, runner, printPrompt, os.Stdout) != nil {
 			if err := a.Close(); err != nil {
 				fmt.Fprintf(os.Stderr, "close session jobs: %v\n", err)
 			}
@@ -188,12 +144,7 @@ func main() {
 		fmt.Println(a.ResumedMessage)
 	}
 
-	// Plain renderer: the CLI is one consumer of the loop's event stream.
-	// It prints streamed text as it arrives and ends the line at the next
-	// boundary event (tool call, usage, done, error) — the same output
-	// shape as before the event seam.
 	a.SetOnEvent(newCLIEventRenderer(os.Stdout, *printMode == ""))
-
 	fmt.Println(startupBanner(a))
 
 	if *printMode != "" {
@@ -207,31 +158,137 @@ func main() {
 		return
 	}
 
-	// REPL
+	runREPL(a, runner)
+}
+
+func runPrintJSON(ctx context.Context, a *app.App, runner *app.Runner, prompt string, w io.Writer) error {
+	runner.Print = func(string, ...any) {}
+	var mu sync.Mutex
+	var streamed strings.Builder
+	var finalText string
+	var finalUsage llm.Usage
+	var terminalReason agent.TerminalReason
+	var taskOutcome agent.TaskOutcome
+	a.SetOnEvent(func(ev agent.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch ev.Kind {
+		case agent.EventTextDelta:
+			streamed.WriteString(ev.Text)
+		case agent.EventDone, agent.EventError:
+			if ev.Text != "" {
+				finalText = ev.Text
+			}
+			finalUsage = ev.Usage
+			if ev.TerminalReason != "" {
+				terminalReason = ev.TerminalReason
+			}
+			if ev.TaskOutcome != "" {
+				taskOutcome = ev.TaskOutcome
+			}
+		}
+	})
+	runner.Handle(ctx, prompt)
+	if finalText == "" {
+		finalText = streamed.String()
+	}
+	out := printJSONResult{
+		Session:        a.Store.ID,
+		Model:          a.Cfg.Client.Model,
+		API:            a.Cfg.Client.API,
+		Text:           finalText,
+		TerminalReason: string(terminalReason),
+		TaskOutcome:    string(taskOutcome),
+		Usage:          finalUsage,
+	}
+	if runner.LastErr != nil {
+		out.Error = runner.LastErr.Error()
+	}
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(out)
+	return runner.LastErr
+}
+
+// replInterrupter routes Ctrl+C to the active turn when busy, or cancels the
+// REPL loop cleanly when idle at the prompt.
+type replInterrupter struct {
+	mu         sync.Mutex
+	turnCancel context.CancelFunc
+	replCancel context.CancelFunc
+	out        io.Writer
+}
+
+func (r *replInterrupter) beginTurn(parent context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	r.mu.Lock()
+	r.turnCancel = cancel
+	r.mu.Unlock()
+	return ctx, func() {
+		r.mu.Lock()
+		r.turnCancel = nil
+		r.mu.Unlock()
+		cancel()
+	}
+}
+
+func (r *replInterrupter) interrupt() (cancelledTurn bool) {
+	r.mu.Lock()
+	tc := r.turnCancel
+	rc := r.replCancel
+	r.mu.Unlock()
+	if tc != nil {
+		if r.out != nil {
+			fmt.Fprintln(r.out, "\n[cancelled turn — returning to prompt]")
+		}
+		tc()
+		return true
+	}
+	if rc != nil {
+		rc()
+	}
+	return false
+}
+
+func runREPL(a *app.App, runner *app.Runner) {
 	fmt.Println("Type a task, /help for commands, /status for session info, /todo for tasks, /undo to revert last turn's edits, or /quit to exit.")
 	scanner := input.New(os.Stdin)
 	defer scanner.Close()
-	// The approval prompt shares the REPL's scanner: the scanner
-	// buffers piped stdin ahead, so a fresh reader on os.Stdin in
-	// the loop's default ask would see EOF after the first task
-	// line. (The TUI and RPC paths set their own Ask and never
-	// reach this code; -p has no manual approval prompt.)
 	a.Cfg.Ask = askFromScanner(scanner)
-	// Doom-loop continuation prompt, on the same scanner (see above):
-	// once / always this session / stop. Editing the input is a GUI
-	// feature; the CLI offers the three decisions.
 	a.Cfg.ConfirmContinuation = confirmContinuationFromScanner(scanner)
-	// Structured questions, on the same scanner: one line per
-	// question — option numbers (comma-separated for multi-select),
-	// or free text for "Other".
 	a.Cfg.AskQuestion = askQuestionFromScanner(scanner)
+
+	replCtx, replCancel := context.WithCancel(context.Background())
+	defer replCancel()
+	intr := &replInterrupter{replCancel: replCancel, out: os.Stderr}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt)
+	stopSig := make(chan struct{})
+	defer func() {
+		signal.Stop(sigCh)
+		close(stopSig)
+	}()
+	go func() {
+		for {
+			select {
+			case <-sigCh:
+				intr.interrupt()
+			case <-stopSig:
+				return
+			}
+		}
+	}()
+
 	for {
 		fmt.Print("> ")
-		line, err := scanner.Read(ctx)
+		line, err := scanner.Read(replCtx)
 		if err != nil {
 			break
 		}
-		if runner.Handle(ctx, strings.TrimSpace(line)) {
+		turnCtx, endTurn := intr.beginTurn(replCtx)
+		quit := runner.Handle(turnCtx, strings.TrimSpace(line))
+		endTurn()
+		if quit {
 			break
 		}
 	}
