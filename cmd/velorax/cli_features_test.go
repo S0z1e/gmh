@@ -1,0 +1,107 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+
+	"velorax/internal/session"
+)
+
+func runPrintModeWithStdin(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestPrintModeProcessHelper$", "--"}, args...)...)
+	cmd.Env = append(os.Environ(), "VELORAX_PRINT_HELPER=1")
+	cmd.Stdin = strings.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	return stdout.String(), err
+}
+
+func TestPrintModePipedStdinAndJSONOutput(t *testing.T) {
+	srv, _ := startCLIFreshStepServer(t, 0)
+	root, cfgPath := writeCLITestConfig(t, srv.URL)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	t.Run("json_output_with_piped_context", func(t *testing.T) {
+		out, err := runPrintModeWithStdin(t, "diff --git a/x.go b/x.go\n",
+			"-config", cfgPath, "-root", root, "-output-format", "json", "-p", "review this")
+		if err != nil {
+			t.Fatalf("err=%v stdout=%s", err, out)
+		}
+		// Test helper exits via Go's testing runner which appends "PASS\n" after main().
+		line, rest, _ := strings.Cut(out, "\n")
+		if strings.TrimSpace(rest) != "PASS" {
+			t.Fatalf("unexpected trailing stdout after JSON line: %q", rest)
+		}
+		var res printJSONResult
+		if err := json.Unmarshal([]byte(line), &res); err != nil {
+			t.Fatalf("stdout is not pure JSON: %v\nraw=%q", err, out)
+		}
+		if res.Text != "cli-done" || res.Model != "m" || res.API != "chat" || res.Session == "" || res.Error != "" {
+			t.Fatalf("unexpected JSON result: %+v", res)
+		}
+		if res.Usage.TotalTokens != 23 {
+			t.Fatalf("usage = %+v, want TotalTokens=23", res.Usage)
+		}
+		hist, err := session.Load(res.Session)
+		if err != nil || len(hist) == 0 || !strings.Contains(hist[0].Content, "[stdin]\ndiff --git a/x.go b/x.go") {
+			t.Fatalf("expected piped stdin in saved prompt, got %+v, err=%v", hist, err)
+		}
+	})
+
+	t.Run("dash_reads_prompt_from_stdin", func(t *testing.T) {
+		out, err := runPrintModeWithStdin(t, "task from pipe\n",
+			"-config", cfgPath, "-root", root, "-output-format", "json", "-p", "-")
+		if err != nil {
+			t.Fatalf("err=%v stdout=%s", err, out)
+		}
+		line, _, _ := strings.Cut(out, "\n")
+		var res printJSONResult
+		if err := json.Unmarshal([]byte(line), &res); err != nil {
+			t.Fatalf("parse json: %v (%q)", err, out)
+		}
+		if res.Text != "cli-done" {
+			t.Fatalf("text = %q, want cli-done", res.Text)
+		}
+		hist, err := session.Load(res.Session)
+		if err != nil || len(hist) == 0 || hist[0].Content != "task from pipe" {
+			t.Fatalf("expected prompt from stdin, got %+v, err=%v", hist, err)
+		}
+	})
+
+	t.Run("doctor_reports_valid_config", func(t *testing.T) {
+		var buf bytes.Buffer
+		if err := runDoctor(&buf, root, cfgPath); err != nil {
+			t.Fatalf("runDoctor failed: %v\n%s", err, buf.String())
+		}
+		got := buf.String()
+		if !strings.Contains(got, "config status:  OK") || !strings.Contains(got, "mock (api=chat model=m): OK") {
+			t.Fatalf("unexpected doctor output:\n%s", got)
+		}
+	})
+
+	t.Run("version_string_with_commit", func(t *testing.T) {
+		origVer, origCommit := version, commit
+		defer func() { version, commit = origVer, origCommit }()
+		version, commit = "v1.2.3", "abc1234"
+		if got := versionString(); got != "velorax v1.2.3 (abc1234)" {
+			t.Fatalf("versionString() = %q", got)
+		}
+		commit = ""
+		if got := versionString(); got != "velorax v1.2.3" {
+			t.Fatalf("versionString() = %q", got)
+		}
+	})
+}

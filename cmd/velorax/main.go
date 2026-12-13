@@ -16,25 +16,53 @@ import (
 	"velorax/internal/agent"
 	"velorax/internal/app"
 	"velorax/internal/input"
+	"velorax/internal/llm"
 	"velorax/internal/rpc"
 	"velorax/internal/session"
 )
 
-// version is set at release build time via -ldflags "-X main.version=...".
-var version = "dev"
+// version and commit are set at release build time via -ldflags.
+var (
+	version = "dev"
+	commit  = ""
+)
+
+const maxPipedStdinBytes = 256 << 10
+
+func versionString() string {
+	if commit != "" {
+		return fmt.Sprintf("velorax %s (%s)", version, commit)
+	}
+	return "velorax " + version
+}
 
 func main() {
 	var (
-		printMode     = flag.String("p", "", "print mode: run one task and exit")
+		printMode     = flag.String("p", "", "print mode: run one task and exit (use '-' to read task from stdin; piped stdin is appended as context)")
+		outputFormat  = flag.String("output-format", "text", "print mode output format: text or json")
 		viewSessionID = flag.String("view-session", "", "read a session as JSONL without opening a writer or loading providers")
 		rpcMode       = flag.Bool("rpc", false, "RPC mode: JSONL over stdin/stdout for a GUI (see README); stdout carries protocol data only")
 		showVersion   = flag.Bool("version", false, "print version and exit")
+		doctorMode    = flag.Bool("doctor", false, "check configuration, providers, sandbox, and local tool dependencies")
 	)
 	cf := app.RegisterCommonFlags(flag.CommandLine)
 	flag.Parse()
 	if *showVersion {
-		fmt.Printf("velorax %s\n", version)
+		fmt.Println(versionString())
 		return
+	}
+	if *doctorMode {
+		if err := runDoctor(os.Stdout, *cf.Root, *cf.Config); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	outFmt := strings.ToLower(strings.TrimSpace(*outputFormat))
+	if outFmt != "text" && outFmt != "json" {
+		fatal(fmt.Errorf("invalid -output-format %q: use text or json", *outputFormat))
+	}
+	if outFmt == "json" && *printMode == "" {
+		fatal(fmt.Errorf("-output-format json requires -p"))
 	}
 	if flag.NArg() > 0 {
 		if *printMode != "" {
@@ -53,6 +81,15 @@ func main() {
 
 	if *rpcMode && *printMode != "" {
 		fatal(fmt.Errorf("--rpc conflicts with -p"))
+	}
+
+	var printPrompt string
+	if *printMode != "" {
+		var err error
+		printPrompt, err = resolvePrintPrompt(*printMode, os.Stdin)
+		if err != nil {
+			fatal(err)
+		}
 	}
 
 	startupCtx, stopStartup := app.StartupInterruptContext()
@@ -88,6 +125,62 @@ func main() {
 		return
 	}
 
+	ctx := context.Background()
+	if *printMode != "" && outFmt == "json" {
+		runner.Print = func(string, ...any) {}
+		var mu sync.Mutex
+		var streamed strings.Builder
+		var finalText string
+		var finalUsage llm.Usage
+		var terminalReason agent.TerminalReason
+		var taskOutcome agent.TaskOutcome
+		a.SetOnEvent(func(ev agent.Event) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch ev.Kind {
+			case agent.EventTextDelta:
+				streamed.WriteString(ev.Text)
+			case agent.EventDone, agent.EventError:
+				if ev.Text != "" {
+					finalText = ev.Text
+				}
+				finalUsage = ev.Usage
+				if ev.TerminalReason != "" {
+					terminalReason = ev.TerminalReason
+				}
+				if ev.TaskOutcome != "" {
+					taskOutcome = ev.TaskOutcome
+				}
+			}
+		})
+		runner.Handle(ctx, printPrompt)
+		if finalText == "" {
+			finalText = streamed.String()
+		}
+		out := printJSONResult{
+			Session:        a.Store.ID,
+			Model:          a.Cfg.Client.Model,
+			API:            a.Cfg.Client.API,
+			Text:           finalText,
+			TerminalReason: string(terminalReason),
+			TaskOutcome:    string(taskOutcome),
+			Usage:          finalUsage,
+		}
+		if runner.LastErr != nil {
+			out.Error = runner.LastErr.Error()
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(out)
+		if runner.LastErr != nil {
+			if err := a.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "close session jobs: %v\n", err)
+			}
+			os.Exit(1)
+		}
+		return
+	}
+
 	if !a.WorkspaceTrusted {
 		fmt.Fprintln(os.Stderr, "Workspace untrusted: project config and plugins disabled. Use --workspace-trust trust to enable them.")
 	}
@@ -101,11 +194,10 @@ func main() {
 	// shape as before the event seam.
 	a.SetOnEvent(newCLIEventRenderer(os.Stdout, *printMode == ""))
 
-	ctx := context.Background()
 	fmt.Println(startupBanner(a))
 
 	if *printMode != "" {
-		runner.Handle(ctx, *printMode)
+		runner.Handle(ctx, printPrompt)
 		if runner.LastErr != nil {
 			if err := a.Close(); err != nil {
 				fmt.Fprintf(os.Stderr, "close session jobs: %v\n", err)
@@ -315,6 +407,55 @@ func startupBanner(a *app.App) string {
 func fatal(err error) {
 	fmt.Fprintln(os.Stderr, "velorax:", err)
 	os.Exit(1)
+}
+
+type printJSONResult struct {
+	Session        string    `json:"session"`
+	Model          string    `json:"model"`
+	API            string    `json:"api"`
+	Text           string    `json:"text"`
+	TerminalReason string    `json:"terminal_reason,omitempty"`
+	TaskOutcome    string    `json:"task_outcome,omitempty"`
+	Usage          llm.Usage `json:"usage"`
+	Error          string    `json:"error,omitempty"`
+}
+
+func resolvePrintPrompt(flagVal string, stdin *os.File) (string, error) {
+	readPiped := func() (string, error) {
+		if stdin == nil {
+			return "", nil
+		}
+		info, err := stdin.Stat()
+		if err != nil || info.Mode()&os.ModeCharDevice != 0 {
+			return "", nil
+		}
+		data, err := io.ReadAll(io.LimitReader(stdin, maxPipedStdinBytes+1))
+		if err != nil {
+			return "", fmt.Errorf("read stdin: %w", err)
+		}
+		if len(data) > maxPipedStdinBytes {
+			return "", fmt.Errorf("stdin exceeds %d-byte limit", maxPipedStdinBytes)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	if strings.TrimSpace(flagVal) == "-" {
+		piped, err := readPiped()
+		if err != nil {
+			return "", err
+		}
+		if piped == "" {
+			return "", fmt.Errorf("-p - requires non-empty input on stdin")
+		}
+		return piped, nil
+	}
+	piped, err := readPiped()
+	if err != nil {
+		return "", err
+	}
+	if piped == "" {
+		return flagVal, nil
+	}
+	return flagVal + "\n\n[stdin]\n" + piped, nil
 }
 
 // viewSession has no writable Store, provider configuration or tool executor.

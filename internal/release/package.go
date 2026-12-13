@@ -37,21 +37,40 @@ type Manifest struct {
 type Build func(context.Context, Target, string, string) error
 
 func BuildGo(ctx context.Context, t Target, pkg, dest string) error {
-	return buildGoWithVersion(ctx, t, pkg, dest, "")
+	return buildGoWithVersion(ctx, t, pkg, dest, "", "")
 }
 
-// BuildGoVersion returns a Build function that injects main.version into the
-// compiled binary via -ldflags while keeping the build trimmed and reproducible.
+// BuildGoVersion returns a Build function that injects main.version (and the
+// current short git commit SHA when available) via -ldflags while keeping the
+// build trimmed and reproducible.
 func BuildGoVersion(version string) Build {
+	commit := gitShortCommit()
 	return func(ctx context.Context, t Target, pkg, dest string) error {
-		return buildGoWithVersion(ctx, t, pkg, dest, version)
+		return buildGoWithVersion(ctx, t, pkg, dest, version, commit)
 	}
 }
 
-func buildGoWithVersion(ctx context.Context, t Target, pkg, dest, version string) error {
+func gitShortCommit() string {
+	out, err := exec.Command("git", "rev-parse", "--short", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	sha := strings.TrimSpace(string(out))
+	for _, r := range sha {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return ""
+		}
+	}
+	return sha
+}
+
+func buildGoWithVersion(ctx context.Context, t Target, pkg, dest, version, commit string) error {
 	ldflags := "-s -w"
 	if version != "" {
 		ldflags += " -X main.version=" + version
+	}
+	if commit != "" {
+		ldflags += " -X main.commit=" + commit
 	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags="+ldflags, "-o", dest, pkg)
 	for _, v := range os.Environ() {
