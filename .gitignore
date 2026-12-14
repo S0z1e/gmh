@@ -7,3 +7,4 @@
 *.prof
 /tmp/
 .agents/plugins/*/data/
+velorax.exe
