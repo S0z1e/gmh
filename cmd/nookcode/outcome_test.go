@@ -17,7 +17,7 @@ func TestPrintModeProcessHelper(t *testing.T) {
 	if os.Getenv("NOOK_PRINT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"nook-cli"}, flag.Args()...)
+	os.Args = append([]string{"nookcode"}, flag.Args()...)
 	main()
 }
 

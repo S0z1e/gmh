@@ -1,11 +1,11 @@
 .env
 /harness
-/nook-cli
+/nookcode
 /nook-eval
 /nook-package
 *.test
 *.prof
 /tmp/
 .agents/plugins/*/data/
-nook-cli.exe
+nookcode.exe
 .alma-snapshots

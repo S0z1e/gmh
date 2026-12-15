@@ -8,7 +8,7 @@ Two files, merged field by field after the workspace is explicitly trusted
 - global: `~/.nook/config.json`
 - project: `<root>/.nook.json`
 
-Workspaces start untrusted. Run `nook-cli --workspace-trust trust` to save
+Workspaces start untrusted. Run `nookcode --workspace-trust trust` to save
 trust for this canonical directory.
 Future runs reuse the decision. `--workspace-trust untrust` revokes it.
 Decisions live under `~/.nook/trust/`, bind the directory identity,
@@ -191,7 +191,7 @@ With that file in place, `harness` needs nothing but the keys — no
 Switch providers without editing the file:
 `harness -provider example-chat`. Switch models:
 `harness -model example-chat-model-2`. Point at one file
-explicitly: `nook-cli -config /path/to/config.json`.
+explicitly: `nookcode -config /path/to/config.json`.
 
 ## Per-turn step limit
 

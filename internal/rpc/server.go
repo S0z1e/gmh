@@ -249,7 +249,7 @@ func (s *Server) run() error {
 		s.writeEvent(Event{Type: "compacted", Messages: messages, SummaryTokens: summaryTokens})
 	}
 	s.refreshState()
-	fmt.Fprintf(os.Stderr, "nook-cli rpc ready: session %s (stdin/stdout JSONL)\n", s.app.Store.ID)
+	fmt.Fprintf(os.Stderr, "nookcode rpc ready: session %s (stdin/stdout JSONL)\n", s.app.Store.ID)
 	readyMaxSteps := s.state.maxSteps
 	s.writeEvent(Event{
 		Type: "ready", Protocol: protocolVersion,
@@ -1890,7 +1890,7 @@ func (s *Server) sendFrameLocked(v any, critical bool) bool {
 	}
 	line, err := encodeLine(v)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "nook-cli rpc encode error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "nookcode rpc encode error: %v\n", err)
 		return false
 	}
 	if s.output == nil {

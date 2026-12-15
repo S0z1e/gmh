@@ -16,7 +16,7 @@ It supports:
 You need Go and an API key. Set the key in an environment variable or in your provider's `apiKey` config field.
 
 ```bash
-go build -o nook-cli ./cmd/nook-cli
+go build -o nookcode ./cmd/nookcode
 ```
 
 Copy the example config into place (see [docs/configuration.md](docs/configuration.md) for the full format):
@@ -28,23 +28,23 @@ cp config.example.json ~/.nook/config.json
 Then run it in the project you want it to work in:
 
 ```bash
-./nook-cli -root /path/to/project
+./nookcode -root /path/to/project
 
 # One task, headless, then exit (also supports piped stdin & JSON output):
-./nook-cli -root /path/to/project -p "look at this project and add a test"
-git diff | ./nook-cli -root /path/to/project -p "review this diff" -output-format json
+./nookcode -root /path/to/project -p "look at this project and add a test"
+git diff | ./nookcode -root /path/to/project -p "review this diff" -output-format json
 
 # Resume a session:
-./nook-cli --resume <session-id> -root /path/to/project
+./nookcode --resume <session-id> -root /path/to/project
 
 # Drive from a GUI over JSONL stdio:
-./nook-cli --rpc -root /path/to/project
+./nookcode --rpc -root /path/to/project
 
 # Check environment, config, providers, sandbox & local tools:
-./nook-cli -doctor -root /path/to/project
+./nookcode -doctor -root /path/to/project
 
 # Print version:
-./nook-cli -version
+./nookcode -version
 ```
 
 Flags and env vars override the config file (flag > env > model > project file > global file > default). Four API shapes are supported: `-api chat`, `-api responses`, `-api anthropic`, and `-api gemini` (`google-generative-ai`).

@@ -97,11 +97,11 @@ func TestPrintModePipedStdinAndJSONOutput(t *testing.T) {
 		origVer, origCommit := version, commit
 		defer func() { version, commit = origVer, origCommit }()
 		version, commit = "v1.2.3", "abc1234"
-		if got := versionString(); got != "nook-cli v1.2.3 (abc1234)" {
+		if got := versionString(); got != "nookcode v1.2.3 (abc1234)" {
 			t.Fatalf("versionString() = %q", got)
 		}
 		commit = ""
-		if got := versionString(); got != "nook-cli v1.2.3" {
+		if got := versionString(); got != "nookcode v1.2.3" {
 			t.Fatalf("versionString() = %q", got)
 		}
 	})

@@ -1,6 +1,6 @@
 # RPC mode (JSONL over stdio, for a GUI)
 
-`nook-cli --rpc` is the machine frontend: one JSON object per line on
+`nookcode --rpc` is the machine frontend: one JSON object per line on
 stdin (requests) and stdout (responses and events), LF terminated,
 split on LF only, so a GUI
 written against this protocol needs only small changes. stdout
@@ -8,7 +8,7 @@ carries protocol data only; diagnostics go to stderr. `-p` conflicts
 with `--rpc`.
 
 ```bash
-nook-cli --rpc -root /path/to/project -mode ask-for-approval
+nookcode --rpc -root /path/to/project -mode ask-for-approval
 ```
 
 The first line on stdout is a `ready` event:

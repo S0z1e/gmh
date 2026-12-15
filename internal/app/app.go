@@ -1,5 +1,5 @@
 // Package app holds the setup and turn-running logic shared by the plain
-// CLI (cmd/nook-cli) and the TUI (cmd/nook-tui). It never imports any
+// CLI (cmd/nookcode) and the TUI (cmd/nook-tui). It never imports any
 // UI code: the caller supplies the event renderer and the line printer.
 package app
 

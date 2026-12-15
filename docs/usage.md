@@ -561,13 +561,13 @@
   that turn and returns to the prompt; pressing `Ctrl+C` while idle exits
   cleanly.
 - Headless & diagnostic CLI flags:
-  - `nook-cli -p "<task>"` runs one task and exits; piped stdin is automatically
-    appended as context (`git diff | nook-cli -p "review this"`), and
-    `nook-cli -p -` reads the entire task from stdin.
-  - `nook-cli -p "<task>" -output-format json` emits pure structured JSON
+  - `nookcode -p "<task>"` runs one task and exits; piped stdin is automatically
+    appended as context (`git diff | nookcode -p "review this"`), and
+    `nookcode -p -` reads the entire task from stdin.
+  - `nookcode -p "<task>" -output-format json` emits pure structured JSON
     (`session`, `model`, `api`, `text`, `terminal_reason`, `usage`, `error`)
     on stdout for scripting and CI pipelines.
-  - `nook-cli -doctor` validates configuration, provider credentials, workspace
+  - `nookcode -doctor` validates configuration, provider credentials, workspace
     trust, OS sandbox availability, and local tool/LSP binaries.
-  - `nook-cli -version` prints the build version and commit SHA.
-  - `nook-cli --rpc` runs the JSONL stdio server for GUIs (see [docs/rpc.md](rpc.md)).
+  - `nookcode -version` prints the build version and commit SHA.
+  - `nookcode --rpc` runs the JSONL stdio server for GUIs (see [docs/rpc.md](rpc.md)).

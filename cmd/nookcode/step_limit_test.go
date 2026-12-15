@@ -18,7 +18,7 @@ func TestPrintStepLimitProcessHelper(t *testing.T) {
 	if os.Getenv("NOOK_STEP_LIMIT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"nook-cli"}, strings.Split(os.Getenv("NOOK_STEP_LIMIT_ARGS"), "|")...)
+	os.Args = append([]string{"nookcode"}, strings.Split(os.Getenv("NOOK_STEP_LIMIT_ARGS"), "|")...)
 	main()
 }
 

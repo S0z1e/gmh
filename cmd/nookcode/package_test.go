@@ -32,7 +32,7 @@ func TestPackagedRelease(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		t.Fatalf("parse manifest.json: %v", err)
 	}
-	binary := "nook-cli"
+	binary := "nookcode"
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
@@ -53,7 +53,7 @@ func TestPackagedRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s -version: %v\n%s", binary, err, out)
 	}
-	wantVersion := "nook-cli " + manifest.Version
+	wantVersion := "nookcode " + manifest.Version
 	if !strings.Contains(string(out), wantVersion) {
 		t.Fatalf("%s -version = %q, want substring %q", binary, string(out), wantVersion)
 	}

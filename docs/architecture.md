@@ -1,7 +1,7 @@
 # Layout
 
 ```
-cmd/nook-cli/main.go          // CLI: -p print mode, REPL, --resume, --rpc, -version
+cmd/nookcode/main.go          // CLI: -p print mode, REPL, --resume, --rpc, -version
 cmd/nook-eval/main.go     // deterministic & live scenario evaluation harness
 cmd/nook-package/main.go  // reproducible cross-platform release archive builder
 internal/llm/client.go       // OpenAI Chat & Responses client, streaming, tool-call accumulation

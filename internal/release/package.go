@@ -111,7 +111,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 	if t.OS == "windows" {
 		ext = ".exe"
 	}
-	names := []string{"nook-cli" + ext}
+	names := []string{"nookcode" + ext}
 	for _, name := range names {
 		path := filepath.Join(staging, name)
 		if err := build(ctx, t, "./cmd/"+strings.TrimSuffix(name, ext), path); err != nil {
@@ -144,7 +144,7 @@ func Package(ctx context.Context, t Target, version, out string, build Build) (s
 	if t.OS == "windows" {
 		suffix = ".zip"
 	}
-	final := filepath.Join(out, "nook-cli-"+version+"-"+t.OS+"-"+t.Arch+suffix)
+	final := filepath.Join(out, "nookcode-"+version+"-"+t.OS+"-"+t.Arch+suffix)
 	f, err := os.CreateTemp(out, ".archive-*")
 	if err != nil {
 		return "", err
