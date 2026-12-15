@@ -17,7 +17,7 @@ func TestBashEnvMergeAndValidation(t *testing.T) {
 			t.Fatal("invalid environment name accepted")
 		}
 	}
-	if err := Validate(&File{BashEnv: []string{"PATH", "VELORAX_VENDOR_KEY_1"}}); err != nil {
+	if err := Validate(&File{BashEnv: []string{"PATH", "NOOK_VENDOR_KEY_1"}}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestClearDropsEarlierMessagesOnLoad(t *testing.T) {

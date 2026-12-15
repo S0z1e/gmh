@@ -1,10 +1,10 @@
 package session
 
 import (
+	"nook/internal/llm"
 	"os"
 	"runtime"
 	"testing"
-	"velorax/internal/llm"
 )
 
 func TestSessionArtifactsArePrivate(t *testing.T) {

@@ -12,6 +12,12 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"nook/internal/agent"
+	"nook/internal/app"
+	"nook/internal/fileguard"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/verification"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -19,12 +25,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-	"velorax/internal/agent"
-	"velorax/internal/app"
-	"velorax/internal/fileguard"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
 )
 
 // LiveOptions is deliberately opt-in. Limits cover the whole ten-task run;

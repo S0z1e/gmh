@@ -15,14 +15,14 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/textutil"
-	"velorax/internal/toolargs"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/approvalmode"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/textutil"
+	"nook/internal/toolargs"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 // DefaultMaxSteps bounds agent steps per turn when Config.MaxSteps is 0 (omitted).

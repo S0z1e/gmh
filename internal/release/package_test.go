@@ -97,10 +97,10 @@ func TestPackageContract(t *testing.T) {
 			if target.OS == "windows" {
 				ext = ".exe"
 			}
-			if !strings.HasPrefix(filepath.Base(path), "velorax-v1.2.3-") {
+			if !strings.HasPrefix(filepath.Base(path), "nook-cli-v1.2.3-") {
 				t.Fatalf("unexpected archive name: %s", path)
 			}
-			for _, name := range []string{"velorax" + ext} {
+			for _, name := range []string{"nook-cli" + ext} {
 				b, ok := files[name]
 				if !ok {
 					t.Fatalf("missing sibling %s", name)

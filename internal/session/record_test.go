@@ -9,7 +9,7 @@ import (
 	"reflect"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 type interruptedRecordFile struct {

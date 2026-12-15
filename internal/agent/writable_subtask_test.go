@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/approvalmode"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func initTestGitRepo(t *testing.T) string {

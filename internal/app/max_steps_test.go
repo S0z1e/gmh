@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/agent"
+	"nook/internal/agent"
 )
 
 func TestMaxStepsFlag(t *testing.T) {
@@ -106,7 +106,7 @@ func TestAppMaxStepsResolutionAndExecution(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg := fmt.Sprintf(`{%s"providers":{"mock":{"apiKey":"$OPENAI_API_KEY","baseUrl":%q,"api":"chat","model":"mock"}}}`, extraCfg, srv.URL)
-		if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(cfg), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, Mode: "auto", MaxSteps: param})

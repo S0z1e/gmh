@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func setupBenchSessions(b *testing.B, count, msgsPerSession int) string {

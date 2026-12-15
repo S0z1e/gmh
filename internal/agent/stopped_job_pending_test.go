@@ -3,15 +3,15 @@ package agent
 import (
 	"context"
 	"errors"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 )
 
 func TestStoppedJobNextBatchWaitsForStoppedOutcome(t *testing.T) {

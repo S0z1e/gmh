@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestToolsForMode(t *testing.T) {

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestStoppedJobSuccessEventRequiresSavedOutcome(t *testing.T) {

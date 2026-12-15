@@ -9,7 +9,7 @@ import (
 	"sync"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestImageBlobsSurviveEveryTranscriptWriter(t *testing.T) {

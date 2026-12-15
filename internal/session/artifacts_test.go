@@ -3,11 +3,11 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"nook/internal/llm"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
-	"velorax/internal/llm"
 )
 
 func artifactFixture(t *testing.T, id string) (*Store, []string) {

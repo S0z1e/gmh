@@ -5,11 +5,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/llm"
 	"os"
 	"strings"
 	"testing"
 	"time"
-	"velorax/internal/llm"
 )
 
 func TestConcurrentQueriesUsePublishedState(t *testing.T) {

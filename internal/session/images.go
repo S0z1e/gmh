@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 const maxImageBlobBytes = 10 << 20

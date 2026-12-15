@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestRequestTraceOverRPCAndAudit(t *testing.T) {

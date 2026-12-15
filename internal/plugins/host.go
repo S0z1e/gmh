@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moejs"
-	"velorax/internal/toolargs"
+	"nook/internal/toolargs"
 )
 
 // installHostAPI installs the single `harness` global the plugin

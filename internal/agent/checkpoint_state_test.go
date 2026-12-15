@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 func preservedState(t *testing.T, history []llm.Message) checkpoint.State {

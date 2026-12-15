@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestRequestTraceIncludesRetryAttempts(t *testing.T) {

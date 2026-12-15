@@ -26,7 +26,7 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/endpoint"
+	"nook/internal/endpoint"
 )
 
 type Message struct {

@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/failureguard"
-	"velorax/internal/hooks"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/approvalmode"
+	"nook/internal/failureguard"
+	"nook/internal/hooks"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 // taskRun holds the mutable per-turn state for one (*Config).runTask execution.

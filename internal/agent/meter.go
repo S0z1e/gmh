@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 const notExecutedKind = "not_executed"

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/agent"
-	"velorax/internal/llm"
-	"velorax/internal/session"
+	"nook/internal/agent"
+	"nook/internal/llm"
+	"nook/internal/session"
 )
 
 func TestTurnContextKeepsWirePrefixAcrossTurnsAndResume(t *testing.T) {

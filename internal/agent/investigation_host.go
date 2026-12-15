@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 const investigationStopGrace = 250 * time.Millisecond

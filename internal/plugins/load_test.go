@@ -84,7 +84,7 @@ func TestLoadMissingDirIsEmpty(t *testing.T) {
 }
 
 func TestLoadKillSwitch(t *testing.T) {
-	t.Setenv("VELORAX_PLUGINS", "0")
+	t.Setenv("NOOK_PLUGINS", "0")
 	root := t.TempDir()
 	writePlugin(t, root, "echo", "", "echo.js", echoPlugin)
 	reg, errs := Load(root, nil)
@@ -240,7 +240,7 @@ func TestLoadFailedAppearsInList(t *testing.T) {
 }
 
 func TestLoadKillSwitchListsDisabled(t *testing.T) {
-	t.Setenv("VELORAX_PLUGINS", "0")
+	t.Setenv("NOOK_PLUGINS", "0")
 	root := t.TempDir()
 	writePlugin(t, root, "echo", "", "echo.js", echoPlugin)
 	reg, errs := Load(root, nil)

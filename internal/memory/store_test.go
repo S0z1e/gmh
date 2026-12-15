@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/memory"
-	"velorax/internal/tools"
+	"nook/internal/memory"
+	"nook/internal/tools"
 )
 
 func TestMemoryStorePersistenceScopingSearchAndPromptIndex(t *testing.T) {

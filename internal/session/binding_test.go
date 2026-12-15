@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/workspace"
+	"nook/internal/llm"
+	"nook/internal/workspace"
 )
 
 func TestBindingHeaderPersistsWithoutEnteringHistory(t *testing.T) {

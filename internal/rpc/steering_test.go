@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
+	"nook/internal/llm"
+	"nook/internal/session"
 )
 
 func TestInlineSteeringAcknowledgesQueuedTurnBeforeStart(t *testing.T) {

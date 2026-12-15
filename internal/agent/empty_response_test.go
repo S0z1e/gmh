@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/llm"
+	"nook/internal/tools"
 	"strings"
 	"testing"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
 )
 
 func TestEmptyAndRefusalAreExplicitFailures(t *testing.T) {

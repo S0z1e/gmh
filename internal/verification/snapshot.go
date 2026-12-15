@@ -14,8 +14,8 @@ import (
 	"strings"
 	"sync"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/workspace"
+	"nook/internal/fileguard"
+	"nook/internal/workspace"
 )
 
 const (

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 func TestGitStatusIsReadOnlyAndHonorsHostApproval(t *testing.T) {

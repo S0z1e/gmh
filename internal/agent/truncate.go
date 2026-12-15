@@ -2,9 +2,9 @@ package agent
 
 import (
 	"fmt"
-	"velorax/internal/textutil"
+	"nook/internal/textutil"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 // Each tool result has one deterministic cap. Between context checkpoints,

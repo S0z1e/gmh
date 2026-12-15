@@ -6,18 +6,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"nook/internal/llm"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
 )
 
 func TestRPCOutputDisconnectCancelsProviderWithoutStdinEOF(t *testing.T) {
-	t.Setenv("VELORAX_RPC_DETACH_GRACE_SECONDS", "0")
-	t.Setenv("VELORAX_RPC_DETACH_CANCEL", "1")
+	t.Setenv("NOOK_RPC_DETACH_GRACE_SECONDS", "0")
+	t.Setenv("NOOK_RPC_DETACH_CANCEL", "1")
 	for _, operation := range []string{"prompt", "compact"} {
 		t.Run(operation, func(t *testing.T) {
 			s, _ := usageRegressionServer(t, false)

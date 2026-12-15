@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/session"
+	"nook/internal/fileguard"
+	"nook/internal/session"
 )
 
 func (r *Runner) printHelp() {

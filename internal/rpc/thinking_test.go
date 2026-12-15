@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 // A turn with thinking reaches the GUI as flat thinking_delta events

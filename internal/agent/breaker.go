@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"velorax/internal/failureguard"
+	"nook/internal/failureguard"
 )
 
 // Failure admission is owned by failureguard. These messages explain its

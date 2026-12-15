@@ -12,14 +12,14 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/lsp"
-	"velorax/internal/tools"
+	"nook/internal/lsp"
+	"nook/internal/tools"
 )
 
 // TestHelperMockLSPServer acts as a real stdio LSP server when invoked with
-// VELORAX_MOCK_LSP_SERVER=1 by the end-to-end test below.
+// NOOK_MOCK_LSP_SERVER=1 by the end-to-end test below.
 func TestHelperMockLSPServer(t *testing.T) {
-	if os.Getenv("VELORAX_MOCK_LSP_SERVER") != "1" {
+	if os.Getenv("NOOK_MOCK_LSP_SERVER") != "1" {
 		return
 	}
 	r := bufio.NewReader(os.Stdin)
@@ -163,7 +163,7 @@ func TestHelperMockLSPServer(t *testing.T) {
 						"kind":          12,
 						"containerName": "Server",
 						"location": map[string]any{
-							"uri":   lsp.PathToURI(os.Getenv("VELORAX_MOCK_LSP_SAMPLE")),
+							"uri":   lsp.PathToURI(os.Getenv("NOOK_MOCK_LSP_SAMPLE")),
 							"range": lsp.Range{Start: lsp.Position{Line: 0, Character: 5}},
 						},
 					},
@@ -194,7 +194,7 @@ func TestLSPManagerAndToolDispatchEndToEnd(t *testing.T) {
 			Args:       []string{"-test.run=^TestHelperMockLSPServer$"},
 			Extensions: []string{".mock"},
 			LanguageID: "mock",
-			Env:        map[string]string{"VELORAX_MOCK_LSP_SERVER": "1", "VELORAX_MOCK_LSP_SAMPLE": sample},
+			Env:        map[string]string{"NOOK_MOCK_LSP_SERVER": "1", "NOOK_MOCK_LSP_SAMPLE": sample},
 		},
 	})
 	defer mgr.Close()

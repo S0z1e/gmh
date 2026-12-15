@@ -15,8 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/llm"
+	"nook/internal/fileguard"
+	"nook/internal/llm"
 )
 
 const (

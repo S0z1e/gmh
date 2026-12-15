@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
 	"os"
 	"path/filepath"
 	"time"
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
 )
 
 const artifactRetention = 7 * 24 * time.Hour

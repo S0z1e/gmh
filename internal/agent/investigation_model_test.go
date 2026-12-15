@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/config"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/approvalmode"
+	"nook/internal/config"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 const anthropicFinding = `data: {"type":"message_start","message":{"usage":{"input_tokens":20,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
@@ -52,7 +52,7 @@ func installInvestigationConfig(t *testing.T, root, global, project string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(home, ".velorax")
+	dir := filepath.Join(home, ".nook")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func installInvestigationConfig(t *testing.T, root, global, project string) {
 		t.Fatal(err)
 	}
 	if project != "" {
-		if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(project), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(project), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -129,7 +129,7 @@ func (c *Client) Initialize(ctx context.Context) error {
 		"protocolVersion": ProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
-			"name":    "velorax",
+			"name":    "nook",
 			"version": "1.0.0",
 		},
 	}

@@ -1,9 +1,9 @@
 package app
 
 import (
+	"nook/internal/llm"
 	"os"
 	"testing"
-	"velorax/internal/llm"
 )
 
 func TestSessionRejectsOtherWorkspace(t *testing.T) {

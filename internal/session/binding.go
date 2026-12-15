@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/privatefile"
-	"velorax/internal/workspace"
+	"nook/internal/privatefile"
+	"nook/internal/workspace"
 )
 
 const headerRole = "__session__"

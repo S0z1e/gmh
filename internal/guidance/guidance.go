@@ -16,9 +16,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/textutil"
-	"velorax/internal/workspace"
+	"nook/internal/fileguard"
+	"nook/internal/textutil"
+	"nook/internal/workspace"
 )
 
 const (

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 const maxExportToolOutput = 4000

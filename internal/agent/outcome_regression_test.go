@@ -7,9 +7,9 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestStopCapReportsUnfinished(t *testing.T) {

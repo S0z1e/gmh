@@ -5,8 +5,8 @@
 // field is id, the rest have defaults or are unset.
 //
 // Files:
-//   - global:  ~/.velorax/config.json
-//   - project: <root>/.velorax.json (wins where it sets a value)
+//   - global:  ~/.nook/config.json
+//   - project: <root>/.nook.json (wins where it sets a value)
 //
 // A provider must be configured by the user: there is no built-in
 // default provider. A config with no providers is a setup error.
@@ -62,12 +62,12 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/hooks"
-	"velorax/internal/lsp"
-	"velorax/internal/mcp"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/approvalmode"
+	"nook/internal/hooks"
+	"nook/internal/lsp"
+	"nook/internal/mcp"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 // Defaults and bounds for optional config fields. A model that omits contextWindow/maxTokens gets these.
@@ -78,11 +78,11 @@ const (
 	MaxApprovalTimeoutSeconds     = math.MaxInt64 / int64(time.Second)
 )
 
-// GlobalFileName is the config file name under ~/.velorax/.
+// GlobalFileName is the config file name under ~/.nook/.
 // ProjectFileName is the config file name under the workspace root.
 const (
 	GlobalFileName  = "config.json"
-	ProjectFileName = ".velorax.json"
+	ProjectFileName = ".nook.json"
 )
 
 // PluginsConfig is the optional plugins section of the config file:
@@ -237,16 +237,16 @@ type File struct {
 	WebSearch *tools.WebSearchConfig `json:"webSearch"`
 }
 
-// GlobalPath returns ~/.velorax/config.json.
+// GlobalPath returns ~/.nook/config.json.
 func GlobalPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".velorax", GlobalFileName), nil
+	return filepath.Join(home, ".nook", GlobalFileName), nil
 }
 
-// ProjectPath returns <root>/.velorax.json.
+// ProjectPath returns <root>/.nook.json.
 func ProjectPath(root string) string {
 	return filepath.Join(root, ProjectFileName)
 }

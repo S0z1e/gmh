@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"os"
 
-	"velorax/internal/endpoint"
+	"nook/internal/endpoint"
 )
 
 type credentialKind uint8

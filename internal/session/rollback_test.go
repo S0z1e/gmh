@@ -3,7 +3,7 @@ package session
 import (
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestIsTurnStart(t *testing.T) {

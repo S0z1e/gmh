@@ -1,5 +1,5 @@
 // Package app holds the setup and turn-running logic shared by the plain
-// CLI (cmd/velorax) and the TUI (cmd/velorax-tui). It never imports any
+// CLI (cmd/nook-cli) and the TUI (cmd/nook-tui). It never imports any
 // UI code: the caller supplies the event renderer and the line printer.
 package app
 
@@ -16,20 +16,20 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/agent"
-	"velorax/internal/approvalmode"
-	"velorax/internal/config"
-	"velorax/internal/guidance"
-	"velorax/internal/hooks"
-	"velorax/internal/llm"
-	"velorax/internal/lsp"
-	"velorax/internal/mcp"
-	"velorax/internal/memory"
-	"velorax/internal/plugins"
-	"velorax/internal/session"
-	"velorax/internal/skills"
-	"velorax/internal/tools"
-	"velorax/internal/workspace"
+	"nook/internal/agent"
+	"nook/internal/approvalmode"
+	"nook/internal/config"
+	"nook/internal/guidance"
+	"nook/internal/hooks"
+	"nook/internal/llm"
+	"nook/internal/lsp"
+	"nook/internal/mcp"
+	"nook/internal/memory"
+	"nook/internal/plugins"
+	"nook/internal/session"
+	"nook/internal/skills"
+	"nook/internal/tools"
+	"nook/internal/workspace"
 )
 
 type Params struct {
@@ -51,15 +51,15 @@ type Params struct {
 	// (defaultProvider when empty).
 	Provider string
 	// ConfigPath names one config file explicitly. Empty means
-	// auto-discover: ~/.velorax/config.json, then
-	// <root>/.velorax.json on top of it.
+	// auto-discover: ~/.nook/config.json, then
+	// <root>/.nook.json on top of it.
 	ConfigPath string
 	// DenyInsteadOfPrompt refuses requests that need approval.
 	DenyInsteadOfPrompt bool
 	// Headless disables interactive approval prompts in -p mode.
 	Headless bool
 	// Sandbox runs bash calls under bwrap (opt-in): the workspace
-	// root is the only writable directory. The flag, VELORAX_SANDBOX
+	// root is the only writable directory. The flag, NOOK_SANDBOX
 	// or the config sandbox field turn it on; Setup fails fast when
 	// bwrap is missing or cannot create a sandbox here.
 	Sandbox bool
@@ -416,7 +416,7 @@ func configureExecutor(a *App, p Params, cfg *config.File, identity workspace.Id
 	executor.BackgroundThreshold = bgThreshold
 	executor.BackgroundMaxLifetime = resolveSecondsSetting(p.BackgroundMaxLifetimeSeconds, false, "OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS", cfg.BackgroundMaxLifetimeSeconds, 0, -1)
 
-	if resolveBoolSetting(p.Sandbox, "VELORAX_SANDBOX", cfg.Sandbox) {
+	if resolveBoolSetting(p.Sandbox, "NOOK_SANDBOX", cfg.Sandbox) {
 		sandboxBin, err := tools.LocateAndProbeSandbox()
 		if err != nil {
 			return nil, err
@@ -570,7 +570,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		Headless:            p.Headless,
 		ContextLimit:        contextLimit,
 	}
-	a.TUITheme = os.Getenv("VELORAX_TUI_THEME")
+	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {
 		a.TUITheme = cfg.TUITheme
 	}

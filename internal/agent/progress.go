@@ -11,11 +11,11 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/failureguard"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
-	"velorax/internal/workdir"
+	"nook/internal/failureguard"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/verification"
+	"nook/internal/workdir"
 )
 
 const maxProgressCaptures = 64

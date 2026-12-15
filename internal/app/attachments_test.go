@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/agent"
-	"velorax/internal/tools"
+	"nook/internal/agent"
+	"nook/internal/tools"
 )
 
 func TestAttachFileRejectsBinaryAndBoundsQueue(t *testing.T) {

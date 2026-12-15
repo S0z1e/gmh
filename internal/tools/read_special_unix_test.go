@@ -13,7 +13,7 @@ import (
 )
 
 func TestReadFIFORejectsWithoutOpeningWait(t *testing.T) {
-	if dir := os.Getenv("VELORAX_READ_FIFO_PROBE"); dir != "" {
+	if dir := os.Getenv("NOOK_READ_FIFO_PROBE"); dir != "" {
 		e := &Executor{Root: dir}
 		if _, err := e.Read(ReadArgs{Path: "fifo"}); err == nil {
 			t.Fatal("FIFO accepted")
@@ -27,7 +27,7 @@ func TestReadFIFORejectsWithoutOpeningWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestReadFIFORejectsWithoutOpeningWait$")
-	cmd.Env = append(os.Environ(), "VELORAX_READ_FIFO_PROBE="+dir, "GORACE=atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), "NOOK_READ_FIFO_PROBE="+dir, "GORACE=atexit_sleep_ms=0")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil || err != nil {
 		t.Fatalf("FIFO read blocked/failed: %v,%v,%s", ctx.Err(), err, out)

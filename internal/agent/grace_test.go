@@ -12,8 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // Step-cap grace period: with MaxSteps 2 the model calls the same

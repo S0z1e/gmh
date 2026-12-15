@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/textutil"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/textutil"
 )
 
 // Compaction (P0-2d). When the context used by the last LLM call reaches

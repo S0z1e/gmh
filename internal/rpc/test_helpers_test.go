@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/agent"
-	"velorax/internal/app"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/agent"
+	"nook/internal/app"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 type usageRegressionTransport func(*http.Request) (*http.Response, error)

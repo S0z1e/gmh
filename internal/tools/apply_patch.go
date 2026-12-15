@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	"velorax/internal/fileguard"
+	"nook/internal/fileguard"
 )
 
 const ApplyPatchTool = "apply_patch"

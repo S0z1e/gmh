@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/app"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/app"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestRPCShutdownStopsJobsAndSavesResults(t *testing.T) {
@@ -52,7 +52,7 @@ func TestRPCQuitCanRetryFailedResultSave(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			root := t.TempDir()
 			config := `{"providers":{"mock":{"apiKey":"test","baseUrl":"https://example.invalid","api":"chat","model":"mock"}}}`
-			if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(config), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(config), 0600); err != nil {
 				t.Fatal(err)
 			}
 			a, err := app.Setup(app.Params{WorkspaceTrust: "trust", Root: root, Mode: "auto"})

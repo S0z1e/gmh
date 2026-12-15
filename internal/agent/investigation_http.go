@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 var errChildTransportLimit = errors.New("configured provider transport calls are still running")

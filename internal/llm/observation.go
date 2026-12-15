@@ -3,7 +3,7 @@ package llm
 import (
 	"time"
 
-	"velorax/internal/checkpoint"
+	"nook/internal/checkpoint"
 )
 
 // ToolObservation is durable harness metadata, omitted by every provider wire

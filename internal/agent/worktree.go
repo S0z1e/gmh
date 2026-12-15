@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/textutil"
+	"nook/internal/textutil"
 )
 
 const (

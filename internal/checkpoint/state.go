@@ -17,8 +17,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"velorax/internal/textutil"
-	"velorax/internal/verification"
+	"nook/internal/textutil"
+	"nook/internal/verification"
 )
 
 const (

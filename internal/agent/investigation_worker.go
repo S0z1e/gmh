@@ -11,13 +11,13 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/guidance"
-	"velorax/internal/llm"
-	"velorax/internal/plugins"
-	"velorax/internal/session"
-	"velorax/internal/textutil"
-	"velorax/internal/tools"
-	"velorax/internal/workspace"
+	"nook/internal/guidance"
+	"nook/internal/llm"
+	"nook/internal/plugins"
+	"nook/internal/session"
+	"nook/internal/textutil"
+	"nook/internal/tools"
+	"nook/internal/workspace"
 )
 
 const investigationArg = "--internal-foreground-investigation"

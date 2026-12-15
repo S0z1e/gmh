@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 // Thinking streams as its own events: one thinking_delta per

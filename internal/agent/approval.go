@@ -6,8 +6,8 @@ import (
 	"os"
 	"strings"
 
-	"velorax/internal/input"
-	"velorax/internal/tools"
+	"nook/internal/input"
+	"nook/internal/tools"
 )
 
 var defaultPromptInput = input.New(os.Stdin)

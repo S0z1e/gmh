@@ -2,8 +2,8 @@ package verification
 
 import (
 	"fmt"
+	"nook/internal/workspace"
 	"os"
-	"velorax/internal/workspace"
 )
 
 func checkOpenedRoot(root *os.Root, identity workspace.Identity) error {

@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/mcp"
-	"velorax/internal/tools"
+	"nook/internal/mcp"
+	"nook/internal/tools"
 )
 
 // TestHelperMCPStdioServer acts as a real subprocess stdio MCP server when
-// invoked with VELORAX_TEST_MCP_STDIO=1.
+// invoked with NOOK_TEST_MCP_STDIO=1.
 func TestHelperMCPStdioServer(t *testing.T) {
-	if os.Getenv("VELORAX_TEST_MCP_STDIO") != "1" {
+	if os.Getenv("NOOK_TEST_MCP_STDIO") != "1" {
 		return
 	}
 	sc := bufio.NewScanner(os.Stdin)
@@ -220,8 +220,8 @@ func TestMCPStdioAndHTTPManagerEndToEnd(t *testing.T) {
 			Command: os.Args[0],
 			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
 			Env: map[string]string{
-				"VELORAX_TEST_MCP_STDIO": "1",
-				"ECHO_PREFIX":            "hi:",
+				"NOOK_TEST_MCP_STDIO": "1",
+				"ECHO_PREFIX":         "hi:",
 			},
 		},
 		"remote": {
@@ -292,9 +292,9 @@ func TestMCPStdioAutoReconnectOnCrash(t *testing.T) {
 			Command: exe,
 			Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
 			Env: map[string]string{
-				"VELORAX_TEST_MCP_STDIO": "1",
-				"ECHO_PREFIX":            "restarted:",
-				"MCP_CRASH_ONCE_MARKER":  marker,
+				"NOOK_TEST_MCP_STDIO":   "1",
+				"ECHO_PREFIX":           "restarted:",
+				"MCP_CRASH_ONCE_MARKER": marker,
 			},
 			TimeoutSeconds: 10,
 		},

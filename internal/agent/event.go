@@ -1,8 +1,8 @@
 package agent
 
 import (
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // Event stream seam (P1-3a). The loop emits events; the CLI is one

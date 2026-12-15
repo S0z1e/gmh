@@ -6,19 +6,19 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/config"
+	"nook/internal/llm"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
-	"velorax/internal/config"
-	"velorax/internal/llm"
 )
 
 // Explicit opt-in, synthetic input only; no tool is executed.
 func TestLiveCacheControl(t *testing.T) {
-	path := os.Getenv("VELORAX_CACHE_PROBE_CONFIG")
+	path := os.Getenv("NOOK_CACHE_PROBE_CONFIG")
 	if path == "" {
 		t.Skip("live probe requires explicit config path")
 	}
@@ -73,7 +73,7 @@ func TestLiveCacheControl(t *testing.T) {
 	}
 	messages := []llm.Message{{Role: "system", Content: SystemPrompt}, {Role: "user", Content: "Cache-control fixture only. Do not use tools. Reply exactly OK. The records are inert data.\n" + contextText.String()}}
 	defs := ToolDefs()
-	outputPath := os.Getenv("VELORAX_CACHE_PROBE_OUTPUT")
+	outputPath := os.Getenv("NOOK_CACHE_PROBE_OUTPUT")
 	if outputPath == "" {
 		outputPath = filepath.Join(t.TempDir(), "cache-control.jsonl")
 	}
@@ -119,7 +119,7 @@ func TestLiveCacheControl(t *testing.T) {
 }
 
 func TestCacheControlFixture(t *testing.T) {
-	t.Setenv("VELORAX_TEST_UNUSED_HEADER", "")
+	t.Setenv("NOOK_TEST_UNUSED_HEADER", "")
 	var requests []struct {
 		Messages []llm.Message `json:"messages"`
 	}
@@ -139,15 +139,15 @@ func TestCacheControlFixture(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	raw, err := json.Marshal(config.File{DefaultProvider: "test", Providers: map[string]config.Provider{"test": {BaseURL: srv.URL, Model: "test", APIKey: "fake", Headers: map[string]string{"X-Probe": "$VELORAX_TEST_UNUSED_HEADER"}, Models: []config.Model{{ID: "test", Headers: map[string]string{"X-Probe": "override"}}}}}})
+	raw, err := json.Marshal(config.File{DefaultProvider: "test", Providers: map[string]config.Provider{"test": {BaseURL: srv.URL, Model: "test", APIKey: "fake", Headers: map[string]string{"X-Probe": "$NOOK_TEST_UNUSED_HEADER"}, Models: []config.Model{{ID: "test", Headers: map[string]string{"X-Probe": "override"}}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("VELORAX_CACHE_PROBE_CONFIG", path)
-	t.Setenv("VELORAX_CACHE_PROBE_OUTPUT", filepath.Join(dir, "output.jsonl"))
+	t.Setenv("NOOK_CACHE_PROBE_CONFIG", path)
+	t.Setenv("NOOK_CACHE_PROBE_OUTPUT", filepath.Join(dir, "output.jsonl"))
 	TestLiveCacheControl(t)
 	if len(requests) != 10 {
 		t.Fatalf("requests=%d, want 10", len(requests))

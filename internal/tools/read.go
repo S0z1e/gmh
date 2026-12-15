@@ -7,10 +7,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"nook/internal/fileguard"
 	"os"
 	"strings"
 	"unicode/utf8"
-	"velorax/internal/fileguard"
 )
 
 const maxReadSnapshotBytes = 8 << 20

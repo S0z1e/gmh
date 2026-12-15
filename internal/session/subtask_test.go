@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestSubtaskTranscriptFollowsParentArtifactLifetime(t *testing.T) {

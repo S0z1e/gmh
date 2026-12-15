@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"velorax/internal/agent"
-	"velorax/internal/session"
+	"nook/internal/agent"
+	"nook/internal/session"
 )
 
 func (a *App) releasePreviousSession(old *session.Store, _ string) {

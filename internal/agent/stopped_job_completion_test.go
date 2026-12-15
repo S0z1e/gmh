@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestStoppedJobShortSiblingRetainsMetadata(t *testing.T) {

@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"nook/internal/privatefile"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-	"velorax/internal/privatefile"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 type Store struct {
@@ -192,7 +192,7 @@ func Dir() string {
 	if err != nil {
 		home = "."
 	}
-	return filepath.Join(home, ".velorax", "sessions")
+	return filepath.Join(home, ".nook", "sessions")
 }
 
 // createAutoStore runs under the management lock. A generated name is

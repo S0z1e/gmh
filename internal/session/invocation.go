@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 const invocationMarkerRole = "__tool_invocation__"

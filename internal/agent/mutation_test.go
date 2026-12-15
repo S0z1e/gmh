@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 func mutationFixture(t *testing.T) string {
@@ -19,12 +19,12 @@ func mutationFixture(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	for _, path := range []string{".velorax.json", ".git/config", "real-plugins/plugin.js", "public", "public-dir/config"} {
+	for _, path := range []string{".nook.json", ".git/config", "real-plugins/plugin.js", "public", "public-dir/config"} {
 		if err := os.WriteFile(filepath.Join(root, path), []byte("KEEP"), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for alias, target := range map[string]string{"settings": ".velorax.json", "git-link": ".git", "plugins-link": ".agents/plugins", ".agents/plugins": "../real-plugins", "nested/settings": "../.velorax.json"} {
+	for alias, target := range map[string]string{"settings": ".nook.json", "git-link": ".git", "plugins-link": ".agents/plugins", ".agents/plugins": "../real-plugins", "nested/settings": "../.nook.json"} {
 		if err := os.Symlink(target, filepath.Join(root, alias)); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
@@ -34,7 +34,7 @@ func mutationFixture(t *testing.T) string {
 
 func TestProtectedMutationAliasesRequireApprovalInAutoMode(t *testing.T) {
 	for _, tc := range []struct{ path, target string }{
-		{"settings", ".velorax.json"}, {"nested/./settings", ".velorax.json"}, {"git-link/config", ".git/config"}, {"plugins-link/plugin.js", "real-plugins/plugin.js"}, {"real-plugins/plugin.js", "real-plugins/plugin.js"},
+		{"settings", ".nook.json"}, {"nested/./settings", ".nook.json"}, {"git-link/config", ".git/config"}, {"plugins-link/plugin.js", "real-plugins/plugin.js"}, {"real-plugins/plugin.js", "real-plugins/plugin.js"},
 	} {
 		for _, name := range []string{"write", "edit"} {
 			t.Run(name+tc.path, func(t *testing.T) {
@@ -65,9 +65,9 @@ func TestProtectedMutationAliasesRequireApprovalInAutoMode(t *testing.T) {
 
 func TestMutationRetargetedDuringApprovalIsRefused(t *testing.T) {
 	for _, tc := range []struct{ path, link, initial, replacement string }{
-		{"alias", "alias", "public", ".velorax.json"},
+		{"alias", "alias", "public", ".nook.json"},
 		{"alias-dir/config", "alias-dir", "public-dir", ".git"},
-		{"alias", "alias", ".velorax.json", "public"},
+		{"alias", "alias", ".nook.json", "public"},
 	} {
 		for _, name := range []string{"write", "edit"} {
 			t.Run(name+tc.initial, func(t *testing.T) {
@@ -94,7 +94,7 @@ func TestMutationRetargetedDuringApprovalIsRefused(t *testing.T) {
 				if !strings.Contains(body, "target changed") {
 					t.Fatalf("retargeting not refused: %s", body)
 				}
-				for _, path := range []string{".velorax.json", ".git/config", "public", "public-dir/config"} {
+				for _, path := range []string{".nook.json", ".git/config", "public", "public-dir/config"} {
 					data, err := os.ReadFile(filepath.Join(root, path))
 					if err != nil || string(data) != "KEEP" {
 						t.Fatalf("wrong mutation %s: %q %v", path, data, err)
@@ -110,19 +110,19 @@ func TestDanglingProtectedAliasesRequireApproval(t *testing.T) {
 		name, path, target string
 		links              map[string]string
 	}{
-		{"config", "settings", "real-config", map[string]string{"settings": ".velorax.json", ".velorax.json": "real-config"}},
+		{"config", "settings", "real-config", map[string]string{"settings": ".nook.json", ".nook.json": "real-config"}},
 		{"plugins", "plugins-alias/p.js", "real-plugins/p.js", map[string]string{"plugins-alias": ".agents/plugins", ".agents/plugins": "../real-plugins"}},
 		{"git", "git-alias/config", "real-git/config", map[string]string{"git-alias": ".git", ".git": "real-git"}},
 		{"agents-parent", "plugins-alias/p.js", "real-agents/plugins/p.js", map[string]string{"plugins-alias": ".agents/plugins", ".agents": "real-agents"}},
-		{"reverse-config", "alias", "real-config", map[string]string{"alias": "real-config", ".velorax.json": "real-config"}},
+		{"reverse-config", "alias", "real-config", map[string]string{"alias": "real-config", ".nook.json": "real-config"}},
 		{"reverse-plugins", "alias/p.js", "real-plugins/p.js", map[string]string{"alias": "real-plugins", ".agents/plugins": "../real-plugins"}},
 		{"direct-plugins", "real-plugins/p.js", "real-plugins/p.js", map[string]string{".agents/plugins": "../real-plugins"}},
 		{"reverse-git", "alias/config", "real-git/config", map[string]string{"alias": "real-git", ".git": "real-git"}},
-		{"normalized-config", "cafe\u0301", "cafe\u0301", map[string]string{".velorax.json": "caf\u00e9"}},
+		{"normalized-config", "cafe\u0301", "cafe\u0301", map[string]string{".nook.json": "caf\u00e9"}},
 		{"normalized-plugins", "cafe\u0301/p.js", "cafe\u0301/p.js", map[string]string{".agents/plugins": "../caf\u00e9"}},
-		{"sigma", "\u03c2", "\u03c2", map[string]string{".velorax.json": "\u03a3"}},
-		{"sharp-s", "ss", "ss", map[string]string{".velorax.json": "\u00df"}},
-		{"long-s", "s", "s", map[string]string{".velorax.json": "\u017f"}},
+		{"sigma", "\u03c2", "\u03c2", map[string]string{".nook.json": "\u03a3"}},
+		{"sharp-s", "ss", "ss", map[string]string{".nook.json": "\u00df"}},
+		{"long-s", "s", "s", map[string]string{".nook.json": "\u017f"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -165,7 +165,7 @@ func TestLongProtectedSymlinkChain(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		name, next := fmt.Sprint("alias", i), fmt.Sprint("alias", i+1)
 		if i == 0 {
-			name = ".velorax.json"
+			name = ".nook.json"
 		}
 		if i == 11 {
 			next = "actual"

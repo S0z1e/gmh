@@ -12,9 +12,9 @@ import (
 	"math"
 	"strings"
 
-	"velorax/internal/agent"
-	"velorax/internal/llm"
-	"velorax/internal/textutil"
+	"nook/internal/agent"
+	"nook/internal/llm"
+	"nook/internal/textutil"
 )
 
 // Request is one line from the GUI. ID is echoed in the response when

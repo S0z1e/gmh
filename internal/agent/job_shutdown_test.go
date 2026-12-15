@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestSaveJobResultsRetriesWithoutLosingOrDuplicatingOutcome(t *testing.T) {

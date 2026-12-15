@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 type boundTool struct {

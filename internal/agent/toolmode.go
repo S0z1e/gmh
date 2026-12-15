@@ -1,7 +1,7 @@
 package agent
 
 import (
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 // ToolMode is the loop's active tool set. It is NOT Config.Mode, the

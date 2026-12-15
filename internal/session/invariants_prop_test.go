@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 // TestPropertyRollbackInvariants verifies all algebraic invariants of Rollback:

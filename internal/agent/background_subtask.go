@@ -7,9 +7,9 @@ import (
 	"sync"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 // The two background slots are independent of the existing foreground call.

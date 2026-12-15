@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/agent"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/agent"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestREPLHelpStatusAndExport(t *testing.T) {

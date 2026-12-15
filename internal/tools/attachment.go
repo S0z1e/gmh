@@ -7,8 +7,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/llm"
+	"nook/internal/fileguard"
+	"nook/internal/llm"
 )
 
 const MaxTextAttachmentBytes = 64 << 10

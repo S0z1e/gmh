@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 func verificationConfig(t *testing.T, command string) *Config {

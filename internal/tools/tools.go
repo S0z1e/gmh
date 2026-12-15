@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"nook/internal/textutil"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,15 +19,14 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"velorax/internal/textutil"
 
-	"velorax/internal/fileguard"
-	"velorax/internal/guidance"
-	"velorax/internal/hooks"
-	"velorax/internal/llm"
-	"velorax/internal/skills"
-	"velorax/internal/toolargs"
-	"velorax/internal/workdir"
+	"nook/internal/fileguard"
+	"nook/internal/guidance"
+	"nook/internal/hooks"
+	"nook/internal/llm"
+	"nook/internal/skills"
+	"nook/internal/toolargs"
+	"nook/internal/workdir"
 )
 
 const (
@@ -1101,7 +1101,7 @@ func protectedSpelling(root, path string) bool {
 		}
 		rel = strings.Join(parts, "/")
 	}
-	return rel == ".velorax.json" ||
+	return rel == ".nook.json" ||
 		rel == ".git" || strings.HasPrefix(rel, ".git/") ||
 		rel == ".agents/plugins" || strings.HasPrefix(rel, ".agents/plugins/")
 }

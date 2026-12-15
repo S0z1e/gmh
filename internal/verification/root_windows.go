@@ -1,8 +1,8 @@
 package verification
 
 import (
+	"nook/internal/workspace"
 	"os"
-	"velorax/internal/workspace"
 )
 
 func openSnapshotRoot(identity workspace.Identity) (*os.Root, error) {

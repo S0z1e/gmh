@@ -24,7 +24,7 @@
 // no network in Phase 1. Plugin tools run JS only, so they need no
 // approval in suggest mode.
 //
-// Loading is disabled with VELORAX_PLUGINS=0 (or false). A missing
+// Loading is disabled with NOOK_PLUGINS=0 (or false). A missing
 // plugins directory loads nothing, no error. A plugin that fails to
 // load is skipped with a warning; it never fails Setup. Load also
 // records what it discovered (Registry.Infos): every plugin
@@ -48,8 +48,8 @@ import (
 
 	"github.com/MoeForge/moejs"
 
-	"velorax/internal/llm"
-	"velorax/internal/toolargs"
+	"nook/internal/llm"
+	"nook/internal/toolargs"
 )
 
 const (
@@ -259,7 +259,7 @@ func (r *Registry) Has(name string) bool {
 }
 
 // Load discovers and loads plugins from <root>/.agents/plugins/.
-// VELORAX_PLUGINS=0 (or false) disables loading. A missing plugins
+// NOOK_PLUGINS=0 (or false) disables loading. A missing plugins
 // directory loads nothing. Each failure is reported, one error per
 // bad plugin, and the bad plugin is skipped; Load never fails the
 // run. Directories are loaded in sorted order, so a tool-name clash
@@ -284,7 +284,7 @@ func Discover(ctx context.Context, root string, disabled []string, trusted bool)
 	defer cancel()
 	dir := filepath.Join(root, ".agents", "plugins")
 	reg := &Registry{dir: dir, byTool: map[string]*Tool{}, byCommand: map[string]*Command{}}
-	v := os.Getenv("VELORAX_PLUGINS")
+	v := os.Getenv("NOOK_PLUGINS")
 	loadingOff := v == "0" || strings.EqualFold(v, "false")
 	entries, err := readStartupDir(ctx, dir)
 	if err != nil {
@@ -314,7 +314,7 @@ func Discover(ctx context.Context, root string, disabled []string, trusted bool)
 		if disabled {
 			reason := ""
 			if loadingOff {
-				reason = "plugin loading disabled (VELORAX_PLUGINS=0)"
+				reason = "plugin loading disabled (NOOK_PLUGINS=0)"
 			}
 			reg.infos = append(reg.infos, result.manifest.info(name, "disabled", reason))
 			continue

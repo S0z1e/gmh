@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"velorax/internal/agent"
+	"nook/internal/agent"
 )
 
 func TestToolEventsPreserveInvocationIdentity(t *testing.T) {

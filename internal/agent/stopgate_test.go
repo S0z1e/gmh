@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/hooks"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/hooks"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // TestStopHookBlocksOnceThenEnds: the stop hook vetoes the first

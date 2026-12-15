@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // fakePluginRunner stands in for the plugin registry in loop tests:

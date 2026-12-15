@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestBackgroundSubtasksRecoverByInvocation(t *testing.T) {

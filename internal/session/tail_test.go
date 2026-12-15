@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 type failedRecordReader struct {

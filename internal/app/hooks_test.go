@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/hooks"
+	"nook/internal/hooks"
 )
 
 func TestShellHooksSessionStartAndTrustGating(t *testing.T) {
@@ -18,17 +18,17 @@ func TestShellHooksSessionStartAndTrustGating(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("VELORAX_PLUGINS", "0")
+	t.Setenv("NOOK_PLUGINS", "0")
 
 	root := t.TempDir()
 	logFile := filepath.Join(root, "session-hooks.jsonl")
 
 	// Untrusted workspace must NOT load project shell hooks.
 	projCfg := `{"hooks":{"SessionStart":[{"command":"cat >> ` + logFile + `"}]}}`
-	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(projCfg), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(projCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	globalDir := filepath.Join(home, ".velorax")
+	globalDir := filepath.Join(home, ".nook")
 	if err := os.MkdirAll(globalDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

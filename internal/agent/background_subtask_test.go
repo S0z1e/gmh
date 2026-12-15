@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestSubtaskCancellationRacesSettlementByID(t *testing.T) {

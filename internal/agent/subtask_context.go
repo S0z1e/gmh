@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"strings"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/textutil"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/textutil"
 )
 
 // A previous checkpoint can already hold the newest receipt. Across the

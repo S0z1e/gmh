@@ -14,7 +14,7 @@ import (
 )
 
 func TestGlobFallbackFIFOIsNonblocking(t *testing.T) {
-	if root := os.Getenv("VELORAX_GLOB_FIFO_PROBE"); root != "" {
+	if root := os.Getenv("NOOK_GLOB_FIFO_PROBE"); root != "" {
 		e := &Executor{Root: root}
 		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel()
@@ -31,7 +31,7 @@ func TestGlobFallbackFIFOIsNonblocking(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGlobFallbackFIFOIsNonblocking$", "-test.v")
-	cmd.Env = append(os.Environ(), "VELORAX_GLOB_FIFO_PROBE="+root, "PATH="+t.TempDir(), "GORACE=atexit_sleep_ms=0")
+	cmd.Env = append(os.Environ(), "NOOK_GLOB_FIFO_PROBE="+root, "PATH="+t.TempDir(), "GORACE=atexit_sleep_ms=0")
 	out, err := cmd.CombinedOutput()
 	t.Logf("child result: %s", out)
 	if ctx.Err() != nil || err != nil {

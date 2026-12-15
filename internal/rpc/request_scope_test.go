@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/agent"
-	"velorax/internal/app"
+	"nook/internal/agent"
+	"nook/internal/app"
 )
 
 // TestReplayedRequestIDsFromEarlierProcessAreRejected verifies that
@@ -126,7 +126,7 @@ func TestReplayedRequestIDsFromEarlierProcessAreRejected(t *testing.T) {
 			srv2 := httptest.NewServer(fakeHandler(t, tc.steps2))
 			t.Cleanup(srv2.Close)
 			cfg := `{"providers": {"mock": {"apiKey": "$OPENAI_API_KEY", "baseUrl": "` + srv2.URL + `/v1", "api": "chat", "models": [{"id": "mock", "input": ["text", "image"]}]}}}`
-			if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(cfg), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			a2, err := app.Setup(app.Params{

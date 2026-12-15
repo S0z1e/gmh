@@ -15,11 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/workdir"
+	"nook/internal/approvalmode"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/workdir"
 )
 
 func TestApprovalReceivesCompleteInvocation(t *testing.T) {
@@ -170,8 +170,8 @@ func TestFullAccessSkipsProtectedApproval(t *testing.T) {
 			return false, nil
 		},
 	}
-	events, _ := runTwoTurns(t, cfg, toolCallSSE("protected", "write", `{"path":".velorax.json","content":"{}"}`))
-	if _, err := os.Stat(filepath.Join(root, ".velorax.json")); err != nil {
+	events, _ := runTwoTurns(t, cfg, toolCallSSE("protected", "write", `{"path":".nook.json","content":"{}"}`))
+	if _, err := os.Stat(filepath.Join(root, ".nook.json")); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range events {

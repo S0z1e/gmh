@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestCanonicalToolKeyIgnoresArgOrder(t *testing.T) {

@@ -2,10 +2,10 @@ package app
 
 import (
 	"context"
+	"nook/internal/session"
+	"nook/internal/tools"
 	"os"
 	"testing"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 )
 
 func TestRejectedBashAuditRetainsLease(t *testing.T) {

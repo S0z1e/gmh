@@ -7,14 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 )
 
 func TestCompactsInsideToolLoop(t *testing.T) {

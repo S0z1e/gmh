@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/session"
+	"nook/internal/session"
 )
 
 func delegation(task string) fakeStep {
@@ -63,7 +63,7 @@ func TestRPCStopUnresponsiveInvestigation(t *testing.T) {
 				steps = append(steps, fakeStep{kind: "text", text: "Parent continued"})
 			}
 			steps = append(steps, delegation("inspect again"), fakeStep{kind: "text", text: "Second finding"}, fakeStep{kind: "text", text: "Second answer"})
-			t.Setenv("VELORAX_PLUGINS", "1")
+			t.Setenv("NOOK_PLUGINS", "1")
 			a, runner, root := setupTestApp(t, "suggest", steps, func(root string) {
 				writeTestPlugin(t, root, "policy", `harness.on("tool_call", input => {
 					if (input.tool === "read" && input.args.path === "stalled")

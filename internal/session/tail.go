@@ -12,8 +12,8 @@ import (
 	"strings"
 	"sync"
 
-	"velorax/internal/llm"
-	"velorax/internal/privatefile"
+	"nook/internal/llm"
+	"nook/internal/privatefile"
 )
 
 // scanRecords ignores only a damaged, unterminated final record. Complete

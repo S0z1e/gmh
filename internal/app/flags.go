@@ -4,7 +4,7 @@ import (
 	"flag"
 	"strings"
 
-	"velorax/internal/approvalmode"
+	"nook/internal/approvalmode"
 )
 
 // StringList is a repeatable flag.Value collecting string arguments.
@@ -48,14 +48,14 @@ func RegisterCommonFlags(fs *flag.FlagSet) *CommonFlags {
 		Model:          fs.String("model", "", "model id (default OPENAI_MODEL or config defaultModel)"),
 		API:            fs.String("api", "", "chat/openai-completions, responses/openai-responses, anthropic/anthropic-messages, or gemini/google-generative-ai (default OPENAI_API_MODE or config)"),
 		Provider:       fs.String("provider", "", "provider from the config file (default config defaultProvider)"),
-		Config:         fs.String("config", "", "config file (default: ~/.velorax/config.json + <root>/.velorax.json)"),
+		Config:         fs.String("config", "", "config file (default: ~/.nook/config.json + <root>/.nook.json)"),
 		MaxSteps:       RegisterMaxStepsFlag(fs),
 		Resume:         fs.String("resume", "", "resume session id"),
 		RebindSession:  fs.Bool("rebind-session", false, "explicitly bind resumed or legacy history to this workspace"),
 		SessionID:      fs.String("session", "", "session id (default: timestamp)"),
 		CtxLimit:       fs.Int("context-limit", 0, "context window in tokens for the compaction trigger (default: env OPENAI_CONTEXT_LIMIT, model contextWindow, config contextLimit, or 128000)"),
 		Deny:           fs.Bool("deny-instead-of-prompt", false, "refuse tool calls that need approval (also env OPENAI_DENY_INSTEAD_OF_PROMPT=1)"),
-		Sandbox:        fs.Bool("sandbox", false, "run bash calls under bwrap (bubblewrap): the workspace is the only writable directory (also env VELORAX_SANDBOX=1 or config sandbox)"),
+		Sandbox:        fs.Bool("sandbox", false, "run bash calls under bwrap (bubblewrap): the workspace is the only writable directory (also env NOOK_SANDBOX=1 or config sandbox)"),
 		BashTO:         fs.Int("bash-timeout", 0, "default bash timeout in seconds (default 120, or env OPENAI_BASH_TIMEOUT_SECONDS)"),
 		BgThresh:       fs.Int("bg-threshold", -1, "seconds a bash call runs before it is backgrounded (-1 = env OPENAI_BG_THRESHOLD_SECONDS or 120s default, 0 = never)"),
 		BgMaxLifetime:  fs.Int("bg-max-lifetime", -1, "max lifetime in seconds for background:true jobs without a per-call timeout (-1 = env OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS, config, or 7200s default, 0 = unlimited)"),

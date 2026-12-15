@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"velorax/internal/guidance"
-	"velorax/internal/llm"
-	"velorax/internal/textutil"
-	"velorax/internal/tools"
+	"nook/internal/guidance"
+	"nook/internal/llm"
+	"nook/internal/textutil"
+	"nook/internal/tools"
 )
 
 const guidanceDeferredKind = "guidance_deferred"

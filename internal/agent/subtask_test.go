@@ -13,15 +13,15 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/guidance"
-	"velorax/internal/llm"
-	"velorax/internal/plugins"
-	"velorax/internal/session"
-	"velorax/internal/skills"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
-	"velorax/internal/workspace"
+	"nook/internal/checkpoint"
+	"nook/internal/guidance"
+	"nook/internal/llm"
+	"nook/internal/plugins"
+	"nook/internal/session"
+	"nook/internal/skills"
+	"nook/internal/tools"
+	"nook/internal/verification"
+	"nook/internal/workspace"
 )
 
 func subtaskConfig(t *testing.T) *Config {
@@ -73,7 +73,7 @@ func setSubtaskGuidance(t *testing.T, c *Config, text string) {
 
 func installInvestigationPlugin(t *testing.T, c *Config, source string) string {
 	t.Helper()
-	t.Setenv("VELORAX_PLUGINS", "1")
+	t.Setenv("NOOK_PLUGINS", "1")
 	dir := filepath.Join(c.Exec.Root, ".agents", "plugins", "policy")
 	if err := os.MkdirAll(filepath.Join(dir, "data"), 0700); err != nil {
 		t.Fatal(err)

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
+	"nook/internal/llm"
+	"nook/internal/tools"
+	"nook/internal/verification"
 )
 
 const maxVerificationFeedback = 3

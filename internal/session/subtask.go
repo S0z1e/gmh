@@ -11,7 +11,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 const SubtaskResultKind = "subtask_result"

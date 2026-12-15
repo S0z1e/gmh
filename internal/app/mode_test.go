@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/agent"
-	"velorax/internal/llm"
+	"nook/internal/agent"
+	"nook/internal/llm"
 )
 
 // installPlanPlugin copies the shipped plan pilot into the test root.

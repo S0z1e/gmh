@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 type streamedStep struct {

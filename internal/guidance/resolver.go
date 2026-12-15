@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"velorax/internal/workspace"
+	"nook/internal/workspace"
 )
 
 // Resolver is constructed only for a workspace the caller has already trusted.

@@ -1,8 +1,8 @@
 package session
 
 import (
+	"nook/internal/llm"
 	"testing"
-	"velorax/internal/llm"
 )
 
 func TestLoadRepairsInterruptedBatch(t *testing.T) {

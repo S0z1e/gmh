@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func writeMsgs(t *testing.T, s *Store, contents ...string) {

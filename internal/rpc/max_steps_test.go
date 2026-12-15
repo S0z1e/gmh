@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/agent"
-	"velorax/internal/app"
+	"nook/internal/agent"
+	"nook/internal/app"
 )
 
 func setupFreshStepRPCApp(t *testing.T, extraCfg string, maxStepsParam int, toolSteps int) (*app.App, *app.Runner, *atomic.Int32) {
@@ -52,7 +52,7 @@ func setupFreshStepRPCApp(t *testing.T, extraCfg string, maxStepsParam int, tool
 		t.Fatal(err)
 	}
 	cfg := fmt.Sprintf(`{%s"providers":{"mock":{"apiKey":"$OPENAI_API_KEY","baseUrl":%q,"api":"chat","model":"mock"}}}`, extraCfg, srv.URL+"/v1")
-	if err := os.WriteFile(filepath.Join(root, ".velorax.json"), []byte(cfg), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".nook.json"), []byte(cfg), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := app.Setup(app.Params{

@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func toolMsg(content string) llm.Message {

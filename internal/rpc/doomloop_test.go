@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"nook/internal/agent"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"velorax/internal/agent"
-	"velorax/internal/tools"
 )
 
 func TestInvalidContinuationRemainsAnswerable(t *testing.T) {

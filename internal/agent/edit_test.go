@@ -13,8 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // Line-edit recovery: the model first fails an oldText edit (stale

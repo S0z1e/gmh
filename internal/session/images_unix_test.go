@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestNonRegularImageBlobsDoNotBlockHydration(t *testing.T) {

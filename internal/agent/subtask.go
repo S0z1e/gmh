@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/plugins"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/plugins"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 const (

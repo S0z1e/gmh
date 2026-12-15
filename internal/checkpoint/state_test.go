@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"velorax/internal/verification"
+	"nook/internal/verification"
 )
 
 func testEvidence(code int, note string) verification.Evidence {

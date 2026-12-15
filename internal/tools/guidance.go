@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"path/filepath"
 
-	"velorax/internal/guidance"
-	"velorax/internal/llm"
+	"nook/internal/guidance"
+	"nook/internal/llm"
 )
 
 const GuidanceTool = "read_guidance"

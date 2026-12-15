@@ -2,12 +2,12 @@ package app
 
 import (
 	"context"
+	"nook/internal/llm"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
 )
 
 func TestSessionJobsStayWithOwner(t *testing.T) {

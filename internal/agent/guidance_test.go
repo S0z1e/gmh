@@ -8,12 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/guidance"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
-	"velorax/internal/verification"
-	"velorax/internal/workspace"
+	"nook/internal/guidance"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
+	"nook/internal/verification"
+	"nook/internal/workspace"
 )
 
 func guidanceFixture(t *testing.T) *Config {

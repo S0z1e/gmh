@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/llm"
-	"velorax/internal/plugins"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/llm"
+	"nook/internal/plugins"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 // The loop must emit its event stream in order for a tool-call turn:
@@ -862,8 +862,8 @@ func TestProtectedWorkspacePathRequiresApprovalInAutoMode(t *testing.T) {
 		Exec: &tools.Executor{Root: t.TempDir()},
 		Mode: "auto",
 	}
-	if !cfg.ApprovalRequired(cfg.Mode, ApprovalRequest{ToolName: "write", Arguments: `{"path":".velorax.json","content":"{}"}`}) {
-		t.Fatal(".velorax.json must require approval even in auto mode")
+	if !cfg.ApprovalRequired(cfg.Mode, ApprovalRequest{ToolName: "write", Arguments: `{"path":".nook.json","content":"{}"}`}) {
+		t.Fatal(".nook.json must require approval even in auto mode")
 	}
 	if !cfg.ApprovalRequired(cfg.Mode, ApprovalRequest{ToolName: "edit", Arguments: `{"path":".git/hooks/pre-commit","oldText":"a","newText":"b"}`}) {
 		t.Fatal(".git/hooks must require approval even in auto mode")

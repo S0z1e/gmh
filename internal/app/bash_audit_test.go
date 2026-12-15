@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/tools"
+	"nook/internal/tools"
 )
 
 func TestPersistedBashExecutionAudit(t *testing.T) {

@@ -148,7 +148,7 @@ func TestApplyPatchRejectsEscapeAndPreservesCRLF(t *testing.T) {
 	}
 
 	// Protected path extraction includes Move to target.
-	protPatch := "*** Begin Patch\n*** Update File: safe.txt\n*** Move to: .velorax.json\n*** End Patch"
+	protPatch := "*** Begin Patch\n*** Update File: safe.txt\n*** Move to: .nook.json\n*** End Patch"
 	paths := PatchTargetPaths(protPatch)
 	found := false
 	for _, p := range paths {

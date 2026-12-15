@@ -12,9 +12,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"velorax/internal/config"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/config"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 func TestUntrustedWorkspaceCannotOverrideProviderOrApproval(t *testing.T) {

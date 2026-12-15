@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/config"
-	"velorax/internal/endpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/textutil"
-	"velorax/internal/tools"
+	"nook/internal/config"
+	"nook/internal/endpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/textutil"
+	"nook/internal/tools"
 )
 
 const (

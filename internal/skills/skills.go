@@ -5,11 +5,11 @@ package skills
 import (
 	"fmt"
 	"io"
+	"nook/internal/fileguard"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"velorax/internal/fileguard"
 )
 
 const (
@@ -64,7 +64,7 @@ func parseFrontmatter(path string) (Skill, error) {
 }
 
 // Discover scans root/.agents/skills/*/SKILL.md and, if present,
-// ~/.config/velorax/skills/*/SKILL.md. Project skills win on name clash.
+// ~/.config/nook/skills/*/SKILL.md. Project skills win on name clash.
 func Discover(root string) []Skill {
 	return DiscoverForTrust(root, true)
 }
@@ -97,7 +97,7 @@ func DiscoverForTrust(root string, trusted bool) []Skill {
 		add(filepath.Join(root, ".agents", "skills"))
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		add(filepath.Join(home, ".config", "velorax", "skills"))
+		add(filepath.Join(home, ".config", "nook", "skills"))
 	}
 	return out
 }

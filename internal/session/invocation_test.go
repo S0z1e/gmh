@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/llm"
+	"nook/internal/llm"
 )
 
 func TestInvocationReplayScopesIDsToTheirAssistantBatch(t *testing.T) {

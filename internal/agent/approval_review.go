@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"velorax/internal/approvalmode"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/approvalmode"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 const reviewTimeout = 45 * time.Second

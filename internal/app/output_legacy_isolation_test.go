@@ -3,13 +3,13 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"nook/internal/agent"
+	"nook/internal/session"
+	"nook/internal/tools"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"velorax/internal/agent"
-	"velorax/internal/session"
-	"velorax/internal/tools"
 )
 
 func legacyFixtureOutputDir(t *testing.T, s *session.Store) string {

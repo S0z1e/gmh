@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"os"
 
-	"velorax/internal/workdir"
-	"velorax/internal/workspace"
+	"nook/internal/workdir"
+	"nook/internal/workspace"
 )
 
 // BashDirectory records the path and directory identity presented for review.

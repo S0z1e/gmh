@@ -371,7 +371,7 @@ func TestLoadForProjectOverridesGlobal(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	globalDir := filepath.Join(home, ".velorax")
+	globalDir := filepath.Join(home, ".nook")
 	if err := os.MkdirAll(globalDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestLoadForProjectOverridesGlobal(t *testing.T) {
 	}`)
 	// A project file may name a provider only the global file defines.
 	root := t.TempDir()
-	write(t, root, ".velorax.json", `{"defaultProvider": "openconsole"}`)
+	write(t, root, ".nook.json", `{"defaultProvider": "openconsole"}`)
 	f, err := LoadForTrust(root, true)
 	if err != nil {
 		t.Fatal(err)

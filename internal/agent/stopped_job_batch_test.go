@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/checkpoint"
-	"velorax/internal/llm"
-	"velorax/internal/session"
-	"velorax/internal/tools"
+	"nook/internal/checkpoint"
+	"nook/internal/llm"
+	"nook/internal/session"
+	"nook/internal/tools"
 )
 
 func TestStoppedJobLargeBatchKeepsVisibleResults(t *testing.T) {

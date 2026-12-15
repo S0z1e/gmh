@@ -2,12 +2,12 @@ package plugins
 
 import (
 	"context"
+	"nook/internal/llm"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"velorax/internal/llm"
 )
 
 func TestToolCallHookDeny(t *testing.T) {

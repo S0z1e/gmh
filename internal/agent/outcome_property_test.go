@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/failureguard"
-	"velorax/internal/llm"
-	"velorax/internal/tools"
+	"nook/internal/failureguard"
+	"nook/internal/llm"
+	"nook/internal/tools"
 )
 
 // TestPropertyTaskOutcomeAndPruneCheckpointEquivalence covers Bug Group 18

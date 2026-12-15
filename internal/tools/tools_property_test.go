@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/fileguard"
+	"nook/internal/fileguard"
 )
 
 // TestPropertyToolsInvariantsAndCounterexamples covers Bug Groups 11–13 and
