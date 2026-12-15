@@ -9,15 +9,15 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/session"
-	"velorax/internal/workspace"
+	"nook/internal/session"
+	"nook/internal/workspace"
 )
 
 func TestPrintModeProcessHelper(t *testing.T) {
-	if os.Getenv("VELORAX_PRINT_HELPER") != "1" {
+	if os.Getenv("NOOK_PRINT_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"velorax"}, flag.Args()...)
+	os.Args = append([]string{"nook-cli"}, flag.Args()...)
 	main()
 }
 
@@ -28,7 +28,7 @@ func runPrintMode(t *testing.T, args ...string) (string, error) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestPrintModeProcessHelper$", "--"}, args...)...)
-	cmd.Env = append(os.Environ(), "VELORAX_PRINT_HELPER=1")
+	cmd.Env = append(os.Environ(), "NOOK_PRINT_HELPER=1")
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

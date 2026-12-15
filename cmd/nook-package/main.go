@@ -4,9 +4,9 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"nook/internal/release"
 	"os"
 	"strings"
-	"velorax/internal/release"
 )
 
 func main() {

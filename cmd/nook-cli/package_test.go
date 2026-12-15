@@ -14,15 +14,15 @@ import (
 	"testing"
 	"time"
 
-	"velorax/internal/release"
+	"nook/internal/release"
 )
 
-// CI supplies a native extracted release in VELORAX_PACKAGED_DIR. Verify its
+// CI supplies a native extracted release in NOOK_PACKAGED_DIR. Verify its
 // manifest checksum, help output, version flag, and invalid-flag exit code.
 func TestPackagedRelease(t *testing.T) {
-	dir := os.Getenv("VELORAX_PACKAGED_DIR")
+	dir := os.Getenv("NOOK_PACKAGED_DIR")
 	if dir == "" {
-		t.Skip("set VELORAX_PACKAGED_DIR to an extracted native release")
+		t.Skip("set NOOK_PACKAGED_DIR to an extracted native release")
 	}
 	rawManifest, err := os.ReadFile(filepath.Join(dir, "manifest.json"))
 	if err != nil {
@@ -32,7 +32,7 @@ func TestPackagedRelease(t *testing.T) {
 	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
 		t.Fatalf("parse manifest.json: %v", err)
 	}
-	binary := "velorax"
+	binary := "nook-cli"
 	if runtime.GOOS == "windows" {
 		binary += ".exe"
 	}
@@ -53,7 +53,7 @@ func TestPackagedRelease(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s -version: %v\n%s", binary, err, out)
 	}
-	wantVersion := "velorax " + manifest.Version
+	wantVersion := "nook-cli " + manifest.Version
 	if !strings.Contains(string(out), wantVersion) {
 		t.Fatalf("%s -version = %q, want substring %q", binary, string(out), wantVersion)
 	}

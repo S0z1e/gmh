@@ -9,9 +9,9 @@ import (
 	"sort"
 	"strings"
 
-	"velorax/internal/config"
-	"velorax/internal/tools"
-	"velorax/internal/workspace"
+	"nook/internal/config"
+	"nook/internal/tools"
+	"nook/internal/workspace"
 )
 
 func runDoctor(w io.Writer, root, explicitConfig string) error {

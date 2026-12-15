@@ -1,4 +1,4 @@
-// Command velorax is the CLI & RPC agent engine: -p print mode, interactive REPL,
+// Command nook-cli is the CLI & RPC agent engine: -p print mode, interactive REPL,
 // --resume, and --rpc JSONL server.
 package main
 
@@ -14,12 +14,12 @@ import (
 	"strings"
 	"sync"
 
-	"velorax/internal/agent"
-	"velorax/internal/app"
-	"velorax/internal/input"
-	"velorax/internal/llm"
-	"velorax/internal/rpc"
-	"velorax/internal/session"
+	"nook/internal/agent"
+	"nook/internal/app"
+	"nook/internal/input"
+	"nook/internal/llm"
+	"nook/internal/rpc"
+	"nook/internal/session"
 )
 
 // version and commit are set at release build time via -ldflags.
@@ -32,9 +32,9 @@ const maxPipedStdinBytes = 256 << 10
 
 func versionString() string {
 	if commit != "" {
-		return fmt.Sprintf("velorax %s (%s)", version, commit)
+		return fmt.Sprintf("nook-cli %s (%s)", version, commit)
 	}
-	return "velorax " + version
+	return "nook-cli " + version
 }
 
 func main() {
@@ -67,7 +67,7 @@ func main() {
 	}
 	if flag.NArg() > 0 {
 		if *printMode != "" {
-			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: velorax -root /path/to/project -p \"your task\"", flag.Arg(0)))
+			fatal(fmt.Errorf("unexpected positional argument %q in print mode\nusage: nook-cli -root /path/to/project -p \"your task\"", flag.Arg(0)))
 		}
 	}
 	if *viewSessionID != "" {
@@ -457,12 +457,12 @@ func askQuestionFromScanner(scanner *input.Lines) func(agent.QuestionRequest) (a
 
 func startupBanner(a *app.App) string {
 	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
-	return fmt.Sprintf("velorax %s  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
+	return fmt.Sprintf("nook-cli %s  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
 		version, a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
 }
 
 func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "velorax:", err)
+	fmt.Fprintln(os.Stderr, "nook-cli:", err)
 	os.Exit(1)
 }
 

@@ -5,12 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"nook/internal/input"
 	"strings"
 	"sync"
 	"testing"
-	"velorax/internal/input"
 
-	"velorax/internal/agent"
+	"nook/internal/agent"
 )
 
 // The approval answer must come from the same scanner the REPL

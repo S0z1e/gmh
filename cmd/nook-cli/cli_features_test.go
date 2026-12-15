@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"velorax/internal/session"
+	"nook/internal/session"
 )
 
 func runPrintModeWithStdin(t *testing.T, stdin string, args ...string) (string, error) {
@@ -19,7 +19,7 @@ func runPrintModeWithStdin(t *testing.T, stdin string, args ...string) (string, 
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestPrintModeProcessHelper$", "--"}, args...)...)
-	cmd.Env = append(os.Environ(), "VELORAX_PRINT_HELPER=1")
+	cmd.Env = append(os.Environ(), "NOOK_PRINT_HELPER=1")
 	cmd.Stdin = strings.NewReader(stdin)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -97,11 +97,11 @@ func TestPrintModePipedStdinAndJSONOutput(t *testing.T) {
 		origVer, origCommit := version, commit
 		defer func() { version, commit = origVer, origCommit }()
 		version, commit = "v1.2.3", "abc1234"
-		if got := versionString(); got != "velorax v1.2.3 (abc1234)" {
+		if got := versionString(); got != "nook-cli v1.2.3 (abc1234)" {
 			t.Fatalf("versionString() = %q", got)
 		}
 		commit = ""
-		if got := versionString(); got != "velorax v1.2.3" {
+		if got := versionString(); got != "nook-cli v1.2.3" {
 			t.Fatalf("versionString() = %q", got)
 		}
 	})
