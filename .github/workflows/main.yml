@@ -49,13 +49,13 @@ jobs:
         if: runner.os == 'Linux'
         run: go test ./internal/tools -run '^(TestProbeSandbox|TestBashSandboxReal)$' -count=1 -v
       - name: Fixed scenario baseline
-        run: go run ./cmd/velorax-eval > "$RUNNER_TEMP/scenario-baseline.json"
+        run: go run ./cmd/nook-eval > "$RUNNER_TEMP/scenario-baseline.json"
       - name: Build and launch native archive
         run: |
-          go run ./cmd/velorax-package -targets "$(go env GOOS)/$(go env GOARCH)" -version ci -out "$RUNNER_TEMP/release"
+          go run ./cmd/nook-package -targets "$(go env GOOS)/$(go env GOARCH)" -version ci -out "$RUNNER_TEMP/release"
           mkdir -p "$RUNNER_TEMP/extracted"
           tar -xzf "$RUNNER_TEMP"/release/*.tar.gz -C "$RUNNER_TEMP/extracted"
-          VELORAX_PACKAGED_DIR="$RUNNER_TEMP/extracted" go test ./cmd/velorax -run '^TestPackagedRelease$' -count=1 -timeout=60s
+          NOOK_PACKAGED_DIR="$RUNNER_TEMP/extracted" go test ./cmd/nook-cli -run '^TestPackagedRelease$' -count=1 -timeout=60s
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -77,11 +77,11 @@ jobs:
       - name: Build and launch native archive
         shell: pwsh
         run: |
-          go run ./cmd/velorax-package -targets windows/amd64 -version ci -out "$env:RUNNER_TEMP/release"
+          go run ./cmd/nook-package -targets windows/amd64 -version ci -out "$env:RUNNER_TEMP/release"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive "$env:RUNNER_TEMP/release/velorax-ci-windows-amd64.zip" "$env:RUNNER_TEMP/extracted"
-          $env:VELORAX_PACKAGED_DIR = "$env:RUNNER_TEMP/extracted"
-          go test ./cmd/velorax -run '^TestPackagedRelease$' -count=1 -timeout=60s
+          Expand-Archive "$env:RUNNER_TEMP/release/nook-cli-ci-windows-amd64.zip" "$env:RUNNER_TEMP/extracted"
+          $env:NOOK_PACKAGED_DIR = "$env:RUNNER_TEMP/extracted"
+          go test ./cmd/nook-cli -run '^TestPackagedRelease$' -count=1 -timeout=60s
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   archives:
@@ -96,11 +96,11 @@ jobs:
         env:
           RELEASE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
         run: |
-          go run ./cmd/velorax-package -version "$RELEASE_VERSION" -out dist
+          go run ./cmd/nook-package -version "$RELEASE_VERSION" -out dist
           (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS)
       - uses: actions/upload-artifact@v7
         with:
-          name: velorax-archives
+          name: nook-cli-archives
           path: dist/
           retention-days: 30
 
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v7
         with:
-          name: velorax-archives
+          name: nook-cli-archives
           path: dist
       - name: Create release
         env:

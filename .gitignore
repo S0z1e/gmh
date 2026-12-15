@@ -1,10 +1,11 @@
 .env
 /harness
-/velorax
-/velorax-eval
-/velorax-package
+/nook-cli
+/nook-eval
+/nook-package
 *.test
 *.prof
 /tmp/
 .agents/plugins/*/data/
-velorax.exe
+nook-cli.exe
+.alma-snapshots
