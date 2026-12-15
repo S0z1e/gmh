@@ -5,13 +5,13 @@ the `models.json` shape.
 Two files, merged field by field after the workspace is explicitly trusted
 (project wins where it sets a value):
 
-- global: `~/.velorax/config.json`
-- project: `<root>/.velorax.json`
+- global: `~/.nook/config.json`
+- project: `<root>/.nook.json`
 
-Workspaces start untrusted. Run `velorax --workspace-trust trust` to save
+Workspaces start untrusted. Run `nook-cli --workspace-trust trust` to save
 trust for this canonical directory.
 Future runs reuse the decision. `--workspace-trust untrust` revokes it.
-Decisions live under `~/.velorax/trust/`, bind the directory identity,
+Decisions live under `~/.nook/trust/`, bind the directory identity,
 including creation time, and do not apply to child or replacement directories.
 Case/Unicode aliases of the same directory share the decision. Filesystems
 without a creation identity remain untrusted;
@@ -164,7 +164,7 @@ the `providers` map. The `mode` field accepts `ask-for-approval`,
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by
 `turnBudget.maxDurationSeconds`, so an unbounded wait requires
-`maxDurationSeconds: 0` too; `VELORAX_APPROVAL_TIMEOUT_SECONDS`
+`maxDurationSeconds: 0` too; `NOOK_APPROVAL_TIMEOUT_SECONDS`
 overrides the file and warns if invalid), `bgThresholdSeconds` (`0`
 disables backgrounding), `backgroundMaxLifetimeSeconds` (default 7200 / 2 hours;
 `0` disables the lifetime cap; `OPENAI_BACKGROUND_MAX_LIFETIME_SECONDS` and
@@ -191,7 +191,7 @@ With that file in place, `harness` needs nothing but the keys — no
 Switch providers without editing the file:
 `harness -provider example-chat`. Switch models:
 `harness -model example-chat-model-2`. Point at one file
-explicitly: `velorax -config /path/to/config.json`.
+explicitly: `nook-cli -config /path/to/config.json`.
 
 ## Per-turn step limit
 
@@ -219,7 +219,7 @@ disables it.
 
 Configure zero-code shell hooks under `hooks` for lifecycle events:
 `PreToolUse`, `PostToolUse`, `Stop`, and `SessionStart`. Project hooks in
-`<root>/.velorax.json` only run after the workspace is explicitly trusted.
+`<root>/.nook.json` only run after the workspace is explicitly trusted.
 
 ```json
 {

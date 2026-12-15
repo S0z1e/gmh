@@ -1,4 +1,4 @@
-# velorax
+# Nook Code
 
 A slim, powerful coding agent harness in Go. The core (CLI, agent loop, tools, sessions, config, MCP, LSP, memory, shell hooks, RPC) is lightweight and mostly stdlib-only, with an embedded JS plugin runtime (`moejs`).
 
@@ -16,35 +16,35 @@ It supports:
 You need Go and an API key. Set the key in an environment variable or in your provider's `apiKey` config field.
 
 ```bash
-go build -o velorax ./cmd/velorax
+go build -o nook-cli ./cmd/nook-cli
 ```
 
 Copy the example config into place (see [docs/configuration.md](docs/configuration.md) for the full format):
 
 ```bash
-cp config.example.json ~/.velorax/config.json
+cp config.example.json ~/.nook/config.json
 ```
 
 Then run it in the project you want it to work in:
 
 ```bash
-./velorax -root /path/to/project
+./nook-cli -root /path/to/project
 
 # One task, headless, then exit (also supports piped stdin & JSON output):
-./velorax -root /path/to/project -p "look at this project and add a test"
-git diff | ./velorax -root /path/to/project -p "review this diff" -output-format json
+./nook-cli -root /path/to/project -p "look at this project and add a test"
+git diff | ./nook-cli -root /path/to/project -p "review this diff" -output-format json
 
 # Resume a session:
-./velorax --resume <session-id> -root /path/to/project
+./nook-cli --resume <session-id> -root /path/to/project
 
 # Drive from a GUI over JSONL stdio:
-./velorax --rpc -root /path/to/project
+./nook-cli --rpc -root /path/to/project
 
 # Check environment, config, providers, sandbox & local tools:
-./velorax -doctor -root /path/to/project
+./nook-cli -doctor -root /path/to/project
 
 # Print version:
-./velorax -version
+./nook-cli -version
 ```
 
 Flags and env vars override the config file (flag > env > model > project file > global file > default). Four API shapes are supported: `-api chat`, `-api responses`, `-api anthropic`, and `-api gemini` (`google-generative-ai`).
@@ -84,13 +84,13 @@ go test ./...
 ### Release archives
 
 ```bash
-go run ./cmd/velorax-package -version v1.0.0 -out dist
+go run ./cmd/nook-package -version v1.0.0 -out dist
 # Or build just the current target:
-go run ./cmd/velorax-package -targets darwin/arm64 -version dev -out dist
+go run ./cmd/nook-package -targets darwin/arm64 -version dev -out dist
 ```
 
 ### Fixed scenario baseline
 
 ```bash
-go run ./cmd/velorax-eval > /tmp/velorax-scenario-baseline.json
+go run ./cmd/nook-eval > /tmp/nook-scenario-baseline.json
 ```

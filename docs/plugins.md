@@ -76,7 +76,7 @@ its slot until it returns and its candidate is discarded. If all four slots
 are occupied, discovery skips the next candidate and reports the limit.
 
 Other load errors also skip the plugin with a warning on stderr. A missing
-plugins directory loads nothing. Set `VELORAX_PLUGINS=0` (or `false`) to
+plugins directory loads nothing. Set `NOOK_PLUGINS=0` (or `false`) to
 disable plugin loading entirely.
 
 Disable one plugin in the config file (global or project; a project

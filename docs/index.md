@@ -4,7 +4,7 @@ Detail moved out of the README, one topic per file.
 
 | Doc | What it covers |
 | --- | --- |
-| [configuration.md](configuration.md) | `config.json` / `.velorax.json`: providers, models, APIs, effort, cost rates, merge rules |
+| [configuration.md](configuration.md) | `config.json` / `.nook.json`: providers, models, APIs, effort, cost rates, merge rules |
 | [usage.md](usage.md) | Running it: modes, skills, sessions, compaction, commands, the TUI |
 | [safety.md](safety.md) | Suggest mode: what approval enforces, and what it does not promise |
 | [background-bash.md](background-bash.md) | Long bash calls that keep running as jobs |

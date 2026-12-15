@@ -73,7 +73,7 @@ What is enforced:
   dials the target itself. It returns Markdown by default, in
   30,000-character pages (`offset` pages on), and caches a fetched
   page for 15 minutes.
-- `--sandbox` (also `VELORAX_SANDBOX=1` or config `sandbox`) runs bash
+- `--sandbox` (also `NOOK_SANDBOX=1` or config `sandbox`) runs bash
   calls under bwrap (bubblewrap, Linux only): the filesystem outside
   the workspace is hidden behind a fresh tmpfs root, then only /usr
   and /etc come back (read-only), plus /proc, /dev, a fresh /tmp and

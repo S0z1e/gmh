@@ -56,7 +56,7 @@
   rejected in full, with durable unexecuted results. A fresh turn gets fresh counters.
   The deadline includes provider requests, tools, retries, background-result waits
   and approval, continuation, and question waits. Setting
-  `approvalTimeoutSeconds: 0` (or `VELORAX_APPROVAL_TIMEOUT_SECONDS=0`)
+  `approvalTimeoutSeconds: 0` (or `NOOK_APPROVAL_TIMEOUT_SECONDS=0`)
   disables only the RPC dialog timeout; the wait is still bounded by
   `maxDurationSeconds` and is unbounded only when `maxDurationSeconds` is also
   `0`. Custom prompt callbacks must observe the request's `Context`. Detached
@@ -287,7 +287,7 @@
   a small change. Run builds and tests bare,
   never piped through `head`/`tail`, so the exit code is visible.
 - Skills: put `SKILL.md` files under `.agents/skills/<name>/` in the
-  project, or `~/.config/velorax/skills/`. Only name +
+  project, or `~/.config/nook/skills/`. Only name +
   description are loaded at startup; the full text loads on demand
   when the user types `/skill:<name>` or the model calls the
   `load_skill` tool when a task matches a skill. A skill's
@@ -312,7 +312,7 @@
   inspecting submodule working trees or reporting upstream tracking status.
   The working tree scan requires Git 2.32 or later. With older or unrecognized
   versions the tool reports only the branch or detached commit.
-- Sessions live in `~/.velorax/sessions/<id>.jsonl`. A session has
+- Sessions live in `~/.nook/sessions/<id>.jsonl`. A session has
   one transcript writer across processes; opening, renaming or deleting another
   process's active session fails immediately. Closing or crashing releases the
   lease, including after rollback and rename. Lock files in the `.writers/`
@@ -561,13 +561,13 @@
   that turn and returns to the prompt; pressing `Ctrl+C` while idle exits
   cleanly.
 - Headless & diagnostic CLI flags:
-  - `velorax -p "<task>"` runs one task and exits; piped stdin is automatically
-    appended as context (`git diff | velorax -p "review this"`), and
-    `velorax -p -` reads the entire task from stdin.
-  - `velorax -p "<task>" -output-format json` emits pure structured JSON
+  - `nook-cli -p "<task>"` runs one task and exits; piped stdin is automatically
+    appended as context (`git diff | nook-cli -p "review this"`), and
+    `nook-cli -p -` reads the entire task from stdin.
+  - `nook-cli -p "<task>" -output-format json` emits pure structured JSON
     (`session`, `model`, `api`, `text`, `terminal_reason`, `usage`, `error`)
     on stdout for scripting and CI pipelines.
-  - `velorax -doctor` validates configuration, provider credentials, workspace
+  - `nook-cli -doctor` validates configuration, provider credentials, workspace
     trust, OS sandbox availability, and local tool/LSP binaries.
-  - `velorax -version` prints the build version and commit SHA.
-  - `velorax --rpc` runs the JSONL stdio server for GUIs (see [docs/rpc.md](rpc.md)).
+  - `nook-cli -version` prints the build version and commit SHA.
+  - `nook-cli --rpc` runs the JSONL stdio server for GUIs (see [docs/rpc.md](rpc.md)).
