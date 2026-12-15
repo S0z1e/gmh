@@ -293,3 +293,25 @@ func TestSummaryReservesAnthropicDefaultOutput(t *testing.T) {
 		t.Fatalf("default output budget was not reserved before dispatch: %v", err)
 	}
 }
+
+func TestClampOutputLimit(t *testing.T) {
+	cases := []struct {
+		name         string
+		maxTokens    int
+		contextLimit int
+		want         int
+	}{
+		{"equal 4m window", 4194304, 4194304, 1258292},
+		{"normal below window", 65536, 983040, 65536},
+		{"default exceeds small window", 16384, 16000, 4800},
+		{"leaves too little input", 3900, 4000, 1200},
+		{"non-positive unchanged", 0, 128000, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClampOutputLimit(tc.maxTokens, tc.contextLimit); got != tc.want {
+				t.Fatalf("ClampOutputLimit(%d, %d) = %d, want %d", tc.maxTokens, tc.contextLimit, got, tc.want)
+			}
+		})
+	}
+}

@@ -555,7 +555,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	contextLimit := resolveContextLimit(p.ContextLimit, rp.model, cfg)
 	a.ContextLimit = contextLimit
 	a.Cfg = &agent.Config{
-		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
+		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg, contextLimit), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
 		ProviderName:        rp.key,
 		ConfigPath:          p.ConfigPath,
 		Exec:                executor,
@@ -775,8 +775,8 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	if err != nil {
 		return "", "", "", fmt.Errorf("provider %q: %w", provName, err)
 	}
-	maxTokens := resolveMaxTokens(mdl, cfg)
 	contextLimit := resolveContextLimit(0, mdl, cfg)
+	maxTokens := resolveMaxTokens(mdl, cfg, contextLimit)
 	timeout, idle := clientTimeouts(mdl)
 	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
 	a.Cfg.Exec.ImageInput = slices.Contains(mdl.Input, "image")
@@ -792,7 +792,7 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	return provName, mdl.ID, apiMode, nil
 }
 
-func resolveMaxTokens(mdl config.Model, cfg *config.File) int {
+func resolveMaxTokens(mdl config.Model, cfg *config.File, contextLimit int) int {
 	maxTokens := 0
 	if v := os.Getenv("ANTHROPIC_MAX_TOKENS"); v != "" {
 		fmt.Sscanf(v, "%d", &maxTokens)
@@ -802,9 +802,9 @@ func resolveMaxTokens(mdl config.Model, cfg *config.File) int {
 		maxTokens = *cfg.AnthropicMaxTokens
 	}
 	if maxTokens <= 0 {
-		return config.DefaultMaxTokens
+		maxTokens = config.DefaultMaxTokens
 	}
-	return maxTokens
+	return agent.ClampOutputLimit(maxTokens, contextLimit)
 }
 
 func resolveContextLimit(flagLimit int, mdl config.Model, cfg *config.File) int {

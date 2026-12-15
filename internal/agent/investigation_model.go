@@ -101,8 +101,8 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 			detail: fmt.Sprintf("model %q on provider %q: %s", mdl.ID, provName, err.Error()),
 		}, nil
 	}
-	maxTokens := outputLimit(mdl, cfg)
 	contextLimit := contextLimit(mdl, cfg)
+	maxTokens := ClampOutputLimit(outputLimit(mdl, cfg), contextLimit)
 	timeout, idle := modelTimeouts(mdl)
 	client := &llm.Client{
 		BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: api,

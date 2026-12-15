@@ -38,6 +38,24 @@ func ShouldCompact(lastPromptTokens, contextLimit int) bool {
 	return lastPromptTokens >= int(float64(contextLimit)*CompactThreshold)
 }
 
+// ClampOutputLimit ensures maxTokens leaves usable input budget within
+// contextLimit. Some model catalogs set maxTokens equal to contextWindow
+// (meaning a shared total limit); reserving the entire window for output
+// would leave no input budget for prompts or compaction summaries.
+func ClampOutputLimit(maxTokens, contextLimit int) int {
+	if maxTokens <= 0 || contextLimit <= 0 {
+		return maxTokens
+	}
+	if contextLimit-maxTokens > 128 {
+		return maxTokens
+	}
+	safe := contextLimit - int(float64(contextLimit)*CompactThreshold)
+	if safe < 1 {
+		safe = 1
+	}
+	return min(maxTokens, safe)
+}
+
 // BuildCompactPrompt bounds the summary request independently of the next normal
 // request. Structured checkpoint facts and plugin instructions are mandatory;
 // narration uses a bounded recent suffix, with explicit omissions and head/tail.
