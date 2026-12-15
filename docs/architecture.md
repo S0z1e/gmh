@@ -17,7 +17,7 @@ internal/tools/undo.go       // per-turn file snapshot stack for /undo
 internal/tools/todo.go       // structured per-session task checklist (todo_write / /todo)
 internal/tools/sandbox.go    // --sandbox: macOS Seatbelt / Linux bwrap invocation + probe
 internal/tools/webfetch.go   // webfetch tool: http(s) fetch, HTML to Markdown, SSRF protection
-internal/tools/websearch.go  // websearch tool: Brave, Tavily, and SearXNG providers
+internal/tools/websearch.go  // websearch tool: Brave, Tavily, SearXNG, Exa MCP, and DuckDuckGo providers with keyless fallback
 internal/tools/html2md.go    // stdlib streaming HTML to Markdown converter
 internal/tools/ssrf.go       // webfetch SSRF guard: public-IP check, cross-host redirect refusal, IP pinning
 internal/tools/grep.go       // grep tool (ripgrep backend, grep -r fallback)

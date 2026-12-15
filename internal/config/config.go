@@ -685,9 +685,9 @@ func Validate(f *File) error {
 	if f.WebSearch != nil {
 		if p := strings.ToLower(strings.TrimSpace(f.WebSearch.Provider)); p != "" {
 			switch p {
-			case "brave", "tavily", "searxng":
+			case "brave", "tavily", "searxng", "exa", "duckduckgo":
 			default:
-				return fmt.Errorf("webSearch.provider %q is not supported (use brave, tavily, or searxng)", f.WebSearch.Provider)
+				return fmt.Errorf("webSearch.provider %q is not supported (use brave, tavily, searxng, exa, or duckduckgo)", f.WebSearch.Provider)
 			}
 		}
 		if err := validateAPIKeyForm(f.WebSearch.APIKey); err != nil {

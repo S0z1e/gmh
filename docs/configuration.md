@@ -247,8 +247,8 @@ hook's stderr/stdout message.
 
 ## Web Search (`webSearch`)
 
-Enable the `websearch` tool by configuring a provider (`brave`, `tavily`, or
-`searxng`):
+Enable or customize the `websearch` tool by configuring a provider (`brave`,
+`tavily`, `searxng`, `exa`, or `duckduckgo`):
 
 ```json
 {
@@ -259,5 +259,6 @@ Enable the `websearch` tool by configuring a provider (`brave`, `tavily`, or
 }
 ```
 
-For `searxng`, set `"baseUrl": "https://your-searxng.example"` (no API key
-required).
+- For `searxng`, set `"baseUrl": "https://your-searxng.example"` (no API key required).
+- For `exa`, `apiKey` (or `EXA_API_KEY`) is optional; by default it calls the keyless Exa Hosted MCP endpoint (`https://mcp.exa.ai/mcp`) on demand.
+- If no provider or API key is configured, `websearch` automatically falls back to keyless Exa MCP and then DuckDuckGo HTML. Set `"disableFallback": true` to disable automatic fallback.

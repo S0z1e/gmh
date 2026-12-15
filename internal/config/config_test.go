@@ -330,7 +330,7 @@ func TestValidateModelsAndCost(t *testing.T) {
 		// invalid hook matcher regex.
 		`{"hooks": {"PreToolUse": [{"matcher": "[unclosed", "command": "true"}]}}`,
 		// unsupported webSearch provider.
-		`{"webSearch": {"provider": "duckduckgo"}}`,
+		`{"webSearch": {"provider": "unknown-engine"}}`,
 		// non-http webSearch baseUrl.
 		`{"webSearch": {"provider": "searxng", "baseUrl": "ftp://example.com"}}`,
 	}
