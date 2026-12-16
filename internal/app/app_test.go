@@ -1301,3 +1301,138 @@ harness.on("context", (e) => {
 		t.Fatal("rebound prompt did not retain task history with only the new workspace guidance")
 	}
 }
+
+func TestSetupAndSwitchModelPromptCacheConfig(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("OPENAI_MODEL", "")
+	t.Setenv("OPENAI_API_MODE", "")
+
+	// Part 1: File -> Provider -> Model inheritance and explicit false override
+	// across Setup and SwitchModel.
+	root1 := t.TempDir()
+	cfg1 := `{
+		"defaultProvider": "anthropic",
+		"defaultModel": "claude-inherit",
+		"promptCacheRetention": "24h",
+		"disablePromptCache": true,
+		"providers": {
+			"anthropic": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "anthropic-messages",
+				"apiKey": "$OPENAI_API_KEY",
+				"promptCacheRetention": "1h",
+				"disablePromptCache": true,
+				"models": [
+					{"id": "claude-inherit"},
+					{"id": "claude-enabled", "disablePromptCache": false},
+					{"id": "claude-5m", "promptCacheRetention": "5m", "disablePromptCache": false}
+				]
+			},
+			"openai": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "openai-responses",
+				"apiKey": "$OPENAI_API_KEY",
+				"models": [
+					{"id": "gpt-from-file"},
+					{"id": "gpt-mem", "promptCacheRetention": "in_memory", "disablePromptCache": false}
+				]
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(root1, ".nook.json"), []byte(cfg1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a1, err := Setup(Params{WorkspaceTrust: "trust", Root: root1, MaxSteps: 5})
+	if err != nil {
+		t.Fatalf("Setup(root1): %v", err)
+	}
+	defer a1.Store.Close()
+
+	assertClientCache := func(step string, c *llm.Client, wantRet string, wantDisable bool) {
+		t.Helper()
+		if c.PromptCacheRetention != wantRet || c.DisablePromptCache != wantDisable {
+			t.Fatalf("%s: client prompt cache = (retention=%q, disable=%v), want (retention=%q, disable=%v)",
+				step, c.PromptCacheRetention, c.DisablePromptCache, wantRet, wantDisable)
+		}
+	}
+
+	assertClientCache("Setup default anthropic/claude-inherit", a1.Cfg.Client, "1h", true)
+
+	if _, _, _, err := a1.SwitchModel("anthropic", "claude-enabled"); err != nil {
+		t.Fatalf("SwitchModel(claude-enabled): %v", err)
+	}
+	assertClientCache("SwitchModel anthropic/claude-enabled", a1.Cfg.Client, "1h", false)
+
+	if _, _, _, err := a1.SwitchModel("anthropic", "claude-5m"); err != nil {
+		t.Fatalf("SwitchModel(claude-5m): %v", err)
+	}
+	assertClientCache("SwitchModel anthropic/claude-5m", a1.Cfg.Client, "5m", false)
+
+	if _, _, _, err := a1.SwitchModel("openai", "gpt-from-file"); err != nil {
+		t.Fatalf("SwitchModel(gpt-from-file): %v", err)
+	}
+	assertClientCache("SwitchModel openai/gpt-from-file", a1.Cfg.Client, "24h", true)
+
+	if _, _, _, err := a1.SwitchModel("openai", "gpt-mem"); err != nil {
+		t.Fatalf("SwitchModel(gpt-mem): %v", err)
+	}
+	assertClientCache("SwitchModel openai/gpt-mem", a1.Cfg.Client, "in_memory", false)
+
+	// Part 2: Switching from a model with retention/disable set to a plain model
+	// with no defaults clears both fields cleanly.
+	root2 := t.TempDir()
+	cfg2 := `{
+		"defaultProvider": "p",
+		"defaultModel": "custom",
+		"providers": {
+			"p": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "anthropic",
+				"apiKey": "$OPENAI_API_KEY",
+				"models": [
+					{"id": "custom", "promptCacheRetention": "1h", "disablePromptCache": true},
+					{"id": "plain"}
+				]
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(root2, ".nook.json"), []byte(cfg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a2, err := Setup(Params{WorkspaceTrust: "trust", Root: root2, MaxSteps: 5})
+	if err != nil {
+		t.Fatalf("Setup(root2): %v", err)
+	}
+	defer a2.Store.Close()
+	assertClientCache("Setup p/custom", a2.Cfg.Client, "1h", true)
+
+	if _, _, _, err := a2.SwitchModel("p", "plain"); err != nil {
+		t.Fatalf("SwitchModel(plain): %v", err)
+	}
+	assertClientCache("SwitchModel p/plain clears prior model cache settings", a2.Cfg.Client, "", false)
+
+	// Part 3: Invalid promptCacheRetention is rejected during Setup.
+	root3 := t.TempDir()
+	cfg3 := `{
+		"defaultProvider": "p",
+		"providers": {
+			"p": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "responses",
+				"apiKey": "$OPENAI_API_KEY",
+				"model": "m",
+				"promptCacheRetention": "7d"
+			}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(root3, ".nook.json"), []byte(cfg3), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Setup(Params{WorkspaceTrust: "trust", Root: root3, MaxSteps: 5}); err == nil || !strings.Contains(err.Error(), "promptCacheRetention") {
+		t.Fatalf("Setup(invalid retention) = %v, want promptCacheRetention validation error", err)
+	}
+}

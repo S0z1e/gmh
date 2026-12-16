@@ -553,9 +553,10 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 	timeout, idle := clientTimeouts(rp.model)
 	contextLimit := resolveContextLimit(p.ContextLimit, rp.model, cfg)
+	promptCacheRetention, disablePromptCache := resolvePromptCacheConfig(rp.model, cfg)
 	a.ContextLimit = contextLimit
 	a.Cfg = &agent.Config{
-		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg, contextLimit), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle},
+		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg, contextLimit), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), PromptCacheRetention: promptCacheRetention, DisablePromptCache: disablePromptCache, Timeout: timeout, IdleTimeout: idle},
 		ProviderName:        rp.key,
 		ConfigPath:          p.ConfigPath,
 		Exec:                executor,
@@ -778,7 +779,8 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 	contextLimit := resolveContextLimit(0, mdl, cfg)
 	maxTokens := resolveMaxTokens(mdl, cfg, contextLimit)
 	timeout, idle := clientTimeouts(mdl)
-	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), Timeout: timeout, IdleTimeout: idle}
+	promptCacheRetention, disablePromptCache := resolvePromptCacheConfig(mdl, cfg)
+	a.Cfg.Client = &llm.Client{BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: apiMode, MaxTokens: maxTokens, SamplingParams: mdl.SamplingParams, Headers: headers, Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: a.sessionID(), PromptCacheRetention: promptCacheRetention, DisablePromptCache: disablePromptCache, Timeout: timeout, IdleTimeout: idle}
 	a.Cfg.Exec.ImageInput = slices.Contains(mdl.Input, "image")
 	a.Model = mdl
 	a.Provider = provName
@@ -790,6 +792,22 @@ func (a *App) SwitchModel(provider, model string) (provName, modelID, api string
 		a.Cfg.ProviderName = ""
 	}
 	return provName, mdl.ID, apiMode, nil
+}
+
+func resolvePromptCacheConfig(mdl config.Model, cfg *config.File) (retention string, disable bool) {
+	retention = mdl.PromptCacheRetention
+	if strings.TrimSpace(retention) == "" && cfg != nil {
+		retention = cfg.PromptCacheRetention
+	}
+	if norm, err := config.NormalizePromptCacheRetention(retention); err == nil {
+		retention = norm
+	}
+	if mdl.DisablePromptCache != nil {
+		disable = *mdl.DisablePromptCache
+	} else if cfg != nil && cfg.DisablePromptCache != nil {
+		disable = *cfg.DisablePromptCache
+	}
+	return retention, disable
 }
 
 func resolveMaxTokens(mdl config.Model, cfg *config.File, contextLimit int) int {

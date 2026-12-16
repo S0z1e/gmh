@@ -159,6 +159,14 @@ type Model struct {
 	IdleTimeoutSeconds *int              `json:"idleTimeoutSeconds"`
 	SamplingParams     map[string]any    `json:"samplingParams"`
 	Headers            map[string]string `json:"headers"`
+	// PromptCacheRetention is an optional retention policy hint for
+	// prefix caching ("in_memory", "5m", "1h", or "24h"; "" = provider
+	// default). Inherits from Provider and top-level File when unset.
+	PromptCacheRetention string `json:"promptCacheRetention,omitempty"`
+	// DisablePromptCache opts out of explicit prompt-caching breakpoints
+	// (such as Anthropic cache_control). Pointer so an explicit false on
+	// a model overrides true on its provider or top-level config.
+	DisablePromptCache *bool `json:"disablePromptCache,omitempty"`
 	// Input lists the modalities the model accepts ("text", "image").
 	// Default ["text"]. The harness is text-only for now; the
 	// field is parsed and stored so a vision-capable model can be
@@ -184,9 +192,11 @@ type Provider struct {
 	InvestigationModel string `json:"investigationModel,omitempty"`
 	// APIKey is a literal key or a "$NAME" / "${NAME}" environment reference.
 	// "!command" is not supported.
-	APIKey  string            `json:"apiKey"`
-	Headers map[string]string `json:"headers"`
-	Models  []Model           `json:"models"`
+	APIKey               string            `json:"apiKey"`
+	Headers              map[string]string `json:"headers"`
+	PromptCacheRetention string            `json:"promptCacheRetention,omitempty"`
+	DisablePromptCache   *bool             `json:"disablePromptCache,omitempty"`
+	Models               []Model           `json:"models"`
 }
 
 // File is the on-disk shape. Pointer fields distinguish "not set"
@@ -219,6 +229,8 @@ type File struct {
 	Sandbox                      *bool                `json:"sandbox"`
 	ContextLimit                 *int                 `json:"contextLimit"`
 	AnthropicMaxTokens           *int                 `json:"anthropicMaxTokens"`
+	PromptCacheRetention         string               `json:"promptCacheRetention,omitempty"`
+	DisablePromptCache           *bool                `json:"disablePromptCache,omitempty"`
 	TUITheme                     string               `json:"tuiTheme"`
 	// Plugins is the optional plugins section (nil = unset: nothing
 	// is disabled). A project file's section replaces the global
@@ -359,6 +371,7 @@ func Merge(dst, src *File) {
 	overrideString(&dst.API, src.API)
 	overrideString(&dst.Model, src.Model)
 	overrideString(&dst.Mode, src.Mode)
+	overrideString(&dst.PromptCacheRetention, src.PromptCacheRetention)
 	overrideString(&dst.TUITheme, src.TUITheme)
 
 	overridePtr(&dst.MaxSteps, src.MaxSteps)
@@ -370,6 +383,7 @@ func Merge(dst, src *File) {
 	overridePtr(&dst.Sandbox, src.Sandbox)
 	overridePtr(&dst.ContextLimit, src.ContextLimit)
 	overridePtr(&dst.AnthropicMaxTokens, src.AnthropicMaxTokens)
+	overridePtr(&dst.DisablePromptCache, src.DisablePromptCache)
 	overridePtr(&dst.WebSearch, src.WebSearch)
 	overridePtr(&dst.Plugins, src.Plugins)
 
@@ -405,6 +419,8 @@ func Merge(dst, src *File) {
 		overrideString(&dp.Model, sp.Model)
 		overrideString(&dp.InvestigationModel, sp.InvestigationModel)
 		overrideString(&dp.APIKey, sp.APIKey)
+		overrideString(&dp.PromptCacheRetention, sp.PromptCacheRetention)
+		overridePtr(&dp.DisablePromptCache, sp.DisablePromptCache)
 		if len(sp.Headers) > 0 {
 			mergedHeaders := map[string]string{}
 			for k, v := range dp.Headers {
@@ -439,6 +455,16 @@ func (f *File) ProviderNames() []string {
 	return names
 }
 
+func (f *File) applyFileDefaults(p Provider) Provider {
+	if strings.TrimSpace(p.PromptCacheRetention) == "" && strings.TrimSpace(f.PromptCacheRetention) != "" {
+		p.PromptCacheRetention = f.PromptCacheRetention
+	}
+	if p.DisablePromptCache == nil && f.DisablePromptCache != nil {
+		p.DisablePromptCache = f.DisablePromptCache
+	}
+	return p
+}
+
 // Select returns the provider entry to use: the named provider, or
 // the defaultProvider, or the single configured provider, or the
 // top-level shorthand as a synthetic provider, or an empty Provider
@@ -450,15 +476,18 @@ func (f *File) Select(name string) (Provider, bool) {
 	}
 	if name != "" {
 		p, ok := f.Providers[name]
-		return p, ok
+		if !ok {
+			return Provider{}, false
+		}
+		return f.applyFileDefaults(p), true
 	}
 	if len(f.Providers) == 1 {
 		for _, p := range f.Providers {
-			return p, true
+			return f.applyFileDefaults(p), true
 		}
 	}
 	if f.BaseURL != "" || f.API != "" || f.Model != "" {
-		return Provider{BaseURL: f.BaseURL, API: f.API, Model: f.Model, credentials: f.shorthandCredentials}, true
+		return f.applyFileDefaults(Provider{BaseURL: f.BaseURL, API: f.API, Model: f.Model, credentials: f.shorthandCredentials}), true
 	}
 	return Provider{}, true
 }
@@ -516,6 +545,17 @@ func normalizeEffort(effort string) (string, error) {
 	return "", fmt.Errorf("effort %q: use low, medium or high", effort)
 }
 
+// NormalizePromptCacheRetention lowercases a prompt-cache retention policy and
+// rejects anything outside in_memory/5m/1h/24h ("": unset, provider default).
+func NormalizePromptCacheRetention(retention string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(retention))
+	switch norm {
+	case "", "in_memory", "5m", "1h", "24h":
+		return norm, nil
+	}
+	return "", fmt.Errorf("promptCacheRetention %q: use in_memory, 5m, 1h or 24h", retention)
+}
+
 // ResolveModel picks the model for a provider and merges the entry
 // over the provider's flat fields. id "" means "the default": the
 // provider's flat model, else the first models entry. When the
@@ -528,7 +568,16 @@ func (p Provider) ResolveModel(id string) (Model, bool) {
 	// The api is stored canonically (spellings normalised):
 	// validation already rejected anything unrecognised.
 	api, _ := NormalizeAPI(p.API)
-	m := Model{API: api, BaseURL: p.BaseURL}
+	retention := p.PromptCacheRetention
+	if norm, err := NormalizePromptCacheRetention(p.PromptCacheRetention); err == nil {
+		retention = norm
+	}
+	m := Model{
+		API:                  api,
+		BaseURL:              p.BaseURL,
+		PromptCacheRetention: retention,
+		DisablePromptCache:   p.DisablePromptCache,
+	}
 	if id == "" {
 		id = p.Model
 		if id == "" && len(p.Models) > 0 {
@@ -563,6 +612,16 @@ func (p Provider) ResolveModel(id string) (Model, bool) {
 			m.Effort = eff
 		} else {
 			m.Effort = e.Effort
+		}
+		if strings.TrimSpace(e.PromptCacheRetention) != "" {
+			if norm, err := NormalizePromptCacheRetention(e.PromptCacheRetention); err == nil {
+				m.PromptCacheRetention = norm
+			} else {
+				m.PromptCacheRetention = e.PromptCacheRetention
+			}
+		}
+		if e.DisablePromptCache != nil {
+			m.DisablePromptCache = e.DisablePromptCache
 		}
 		m.ContextWindow = e.ContextWindow
 		m.MaxTokens = e.MaxTokens
@@ -667,6 +726,11 @@ func Validate(f *File) error {
 	if f.AnthropicMaxTokens != nil && *f.AnthropicMaxTokens <= 0 {
 		return fmt.Errorf("anthropicMaxTokens must be > 0")
 	}
+	if f.PromptCacheRetention != "" {
+		if _, err := NormalizePromptCacheRetention(f.PromptCacheRetention); err != nil {
+			return err
+		}
+	}
 	if f.TUITheme != "" && f.TUITheme != "default" && f.TUITheme != "terminal" && f.TUITheme != "catppuccin-mocha" {
 		return fmt.Errorf("tuiTheme %q: use default, terminal or catppuccin-mocha", f.TUITheme)
 	}
@@ -718,6 +782,11 @@ func validateProvider(name string, p Provider) error {
 	if err := validateAPIKeyForm(p.APIKey); err != nil {
 		return fmt.Errorf("provider %q: %w", name, err)
 	}
+	if p.PromptCacheRetention != "" {
+		if _, err := NormalizePromptCacheRetention(p.PromptCacheRetention); err != nil {
+			return fmt.Errorf("provider %q: %w", name, err)
+		}
+	}
 	seen := map[string]bool{}
 	for _, m := range p.Models {
 		if err := validateModel(name, m); err != nil {
@@ -754,6 +823,11 @@ func validateModel(provider string, m Model) error {
 	}
 	if _, err := normalizeEffort(m.Effort); err != nil {
 		return fmt.Errorf("provider %q model %q: %w", provider, m.ID, err)
+	}
+	if m.PromptCacheRetention != "" {
+		if _, err := NormalizePromptCacheRetention(m.PromptCacheRetention); err != nil {
+			return fmt.Errorf("provider %q model %q: %w", provider, m.ID, err)
+		}
 	}
 	if m.MaxTokens != nil && *m.MaxTokens <= 0 {
 		return fmt.Errorf("provider %q model %q: maxTokens must be > 0", provider, m.ID)

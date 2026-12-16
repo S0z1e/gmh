@@ -10,7 +10,8 @@
         {
           "id": "example-model",
           "reasoning": true,
-          "contextWindow": 256000
+          "contextWindow": 256000,
+          "promptCacheRetention": "5m"
         },
         {
           "id": "example-reader",

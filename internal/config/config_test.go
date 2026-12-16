@@ -615,3 +615,186 @@ func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptCacheConfigInheritanceMergeAndValidation(t *testing.T) {
+	p := write(t, t.TempDir(), "c.json", `{
+		"defaultProvider": "inherit",
+		"promptCacheRetention": "24h",
+		"disablePromptCache": true,
+		"providers": {
+			"inherit": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "openai-responses",
+				"models": [
+					{"id": "from-file"},
+					{"id": "model-override", "promptCacheRetention": " 1H ", "disablePromptCache": false}
+				]
+			},
+			"prov-override": {
+				"baseUrl": "https://api.example.com/v1",
+				"api": "anthropic-messages",
+				"promptCacheRetention": "IN_MEMORY",
+				"disablePromptCache": false,
+				"models": [
+					{"id": "from-provider"},
+					{"id": "model-disable", "promptCacheRetention": "5m", "disablePromptCache": true}
+				]
+			}
+		}
+	}`)
+	f, err := LoadExplicit(p)
+	if err != nil {
+		t.Fatalf("LoadExplicit: %v", err)
+	}
+
+	assertCache := func(name string, m Model, wantRet string, wantDisable bool) {
+		t.Helper()
+		if m.PromptCacheRetention != wantRet {
+			t.Fatalf("%s: PromptCacheRetention = %q, want %q", name, m.PromptCacheRetention, wantRet)
+		}
+		gotDisable := m.DisablePromptCache != nil && *m.DisablePromptCache
+		if gotDisable != wantDisable {
+			t.Fatalf("%s: DisablePromptCache = %v (ptr=%v), want %v", name, gotDisable, m.DisablePromptCache, wantDisable)
+		}
+	}
+
+	provInherit, ok := f.Select("inherit")
+	if !ok {
+		t.Fatal("Select(inherit) failed")
+	}
+	m, ok := provInherit.ResolveModel("from-file")
+	if !ok {
+		t.Fatal("ResolveModel(from-file) failed")
+	}
+	assertCache("inherit/from-file", m, "24h", true)
+
+	m, ok = provInherit.ResolveModel("model-override")
+	if !ok {
+		t.Fatal("ResolveModel(model-override) failed")
+	}
+	assertCache("inherit/model-override", m, "1h", false)
+
+	provOver, ok := f.Select("prov-override")
+	if !ok {
+		t.Fatal("Select(prov-override) failed")
+	}
+	m, ok = provOver.ResolveModel("from-provider")
+	if !ok {
+		t.Fatal("ResolveModel(from-provider) failed")
+	}
+	assertCache("prov-override/from-provider", m, "in_memory", false)
+
+	m, ok = provOver.ResolveModel("model-disable")
+	if !ok {
+		t.Fatal("ResolveModel(model-disable) failed")
+	}
+	assertCache("prov-override/model-disable", m, "5m", true)
+
+	// Top-level shorthand inherits File-level prompt cache settings too.
+	shortPath := write(t, t.TempDir(), "short.json", `{
+		"baseUrl": "https://api.example.com/v1",
+		"api": "anthropic",
+		"model": "claude",
+		"promptCacheRetention": "1h",
+		"disablePromptCache": true
+	}`)
+	shortCfg, err := LoadExplicit(shortPath)
+	if err != nil {
+		t.Fatalf("LoadExplicit shorthand: %v", err)
+	}
+	shortProv, ok := shortCfg.Select("")
+	if !ok {
+		t.Fatal("Select shorthand failed")
+	}
+	shortMdl, ok := shortProv.ResolveModel("")
+	if !ok {
+		t.Fatal("ResolveModel shorthand failed")
+	}
+	assertCache("shorthand", shortMdl, "1h", true)
+
+	// Merge: explicit false overrides parent true; unset nil/"" preserves global.
+	trueVal, falseVal := true, false
+	global := &File{
+		PromptCacheRetention: "24h",
+		DisablePromptCache:   &trueVal,
+		Providers: map[string]Provider{
+			"p": {
+				BaseURL:              "https://api.example.com/v1",
+				API:                  "anthropic",
+				PromptCacheRetention: "1h",
+				DisablePromptCache:   &trueVal,
+				Models:               []Model{{ID: "m1"}},
+			},
+		},
+	}
+	project := &File{
+		DisablePromptCache: &falseVal,
+		Providers: map[string]Provider{
+			"p": {
+				DisablePromptCache: &falseVal,
+			},
+		},
+	}
+	Merge(global, project)
+	if global.PromptCacheRetention != "24h" || global.DisablePromptCache == nil || *global.DisablePromptCache != false {
+		t.Fatalf("merged File prompt cache = (%q, %v), want (24h, false)", global.PromptCacheRetention, global.DisablePromptCache)
+	}
+	mergedProv, ok := global.Select("p")
+	if !ok {
+		t.Fatal("Select(p) after Merge failed")
+	}
+	mergedMdl, ok := mergedProv.ResolveModel("m1")
+	if !ok {
+		t.Fatal("ResolveModel(m1) after Merge failed")
+	}
+	assertCache("merged/p/m1", mergedMdl, "1h", false)
+
+	// Merging an empty File does not clobber explicit false or retention.
+	Merge(global, &File{})
+	if global.PromptCacheRetention != "24h" || global.DisablePromptCache == nil || *global.DisablePromptCache != false {
+		t.Fatalf("empty Merge clobbered File prompt cache = (%q, %v)", global.PromptCacheRetention, global.DisablePromptCache)
+	}
+
+	// Validation: all canonical values accepted (case/whitespace insensitive).
+	for _, valid := range []string{"", "in_memory", "5m", "1h", "24h", "  1H ", "IN_MEMORY"} {
+		if _, err := NormalizePromptCacheRetention(valid); err != nil {
+			t.Fatalf("NormalizePromptCacheRetention(%q) = %v, want nil", valid, err)
+		}
+	}
+
+	// Validation: invalid promptCacheRetention rejected at File, Provider, and Model levels.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"file-level", `{"promptCacheRetention": "2h"}`},
+		{"provider-level", `{"providers": {"p": {"baseUrl": "https://api.example.com/v1", "api": "chat", "promptCacheRetention": "forever"}}}`},
+		{"model-level", `{"providers": {"p": {"baseUrl": "https://api.example.com/v1", "api": "chat", "models": [{"id": "m", "promptCacheRetention": "10m"}]}}}`},
+	} {
+		t.Run("invalid-"+tc.name, func(t *testing.T) {
+			badPath := write(t, t.TempDir(), "bad.json", tc.raw)
+			if _, err := LoadExplicit(badPath); err == nil || !strings.Contains(err.Error(), "promptCacheRetention") {
+				t.Fatalf("LoadExplicit(%s) = %v, want promptCacheRetention error", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestConfigExampleJSONValid(t *testing.T) {
+	examplePath := filepath.Join("..", "..", "config.example.json")
+	f, err := LoadExplicit(examplePath)
+	if err != nil {
+		t.Fatalf("LoadExplicit(%s): %v", examplePath, err)
+	}
+	prov, ok := f.Select("")
+	if !ok {
+		t.Fatal("config.example.json: Select default provider failed")
+	}
+	mdl, ok := prov.ResolveModel("example-model")
+	if !ok {
+		t.Fatal("config.example.json: ResolveModel(example-model) failed")
+	}
+	if mdl.PromptCacheRetention != "5m" {
+		t.Fatalf("example-model PromptCacheRetention = %q, want 5m", mdl.PromptCacheRetention)
+	}
+}
