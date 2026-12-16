@@ -1217,20 +1217,27 @@ func TestDoCompactRunsSessionBeforeCompactHooks(t *testing.T) {
 	if len(bodies) != 2 {
 		t.Fatalf("requests = %d, want 2 (turn + compact)", len(bodies))
 	}
-	var req struct {
+	var turnReq, req struct {
 		Messages []llm.Message `json:"messages"`
+	}
+	if err := json.Unmarshal(bodies[0], &turnReq); err != nil {
+		t.Fatalf("turn request body not JSON: %v", err)
 	}
 	if err := json.Unmarshal(bodies[1], &req); err != nil {
 		t.Fatalf("compact request body not JSON: %v", err)
 	}
-	if len(req.Messages) != 2 {
-		t.Fatalf("compact request messages = %+v", req.Messages)
+	if len(req.Messages) <= len(turnReq.Messages) {
+		t.Fatalf("compact request did not reuse live prefix: turn=%d compact=%d", len(turnReq.Messages), len(req.Messages))
 	}
-	prompt := req.Messages[1].Content
+	for i := range turnReq.Messages {
+		if req.Messages[i].Role != turnReq.Messages[i].Role || req.Messages[i].Content != turnReq.Messages[i].Content {
+			t.Fatalf("compact request mutated prefix message %d:\nwant: %+v\ngot:  %+v", i, turnReq.Messages[i], req.Messages[i])
+		}
+	}
+	prompt := req.Messages[len(req.Messages)-1].Content
 	sec6 := strings.Index(prompt, "6. Next steps")
 	extra := strings.Index(prompt, "[plugin keeper] Keep the plan: ship it.")
-	conv := strings.Index(prompt, "--- conversation ---")
-	if sec6 < 0 || extra < 0 || conv < 0 || !(sec6 < extra && extra < conv) {
+	if sec6 < 0 || extra < 0 || !(sec6 < extra) {
 		t.Fatalf("compact prompt missing or misplaced the plugin instruction:\n%s", prompt)
 	}
 	if !strings.Contains(strings.Join(printed, "\n"), "[compact]") {

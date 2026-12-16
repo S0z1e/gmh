@@ -34,7 +34,10 @@ func TestCompactionRetriesThroughRPC(t *testing.T) {
 					return
 				}
 				text := "verification complete"
-				if len(request.Messages) > 0 && strings.Contains(request.Messages[0].Content, "compact conversation summaries") {
+				isCompaction := len(request.Messages) > 0 &&
+					(strings.Contains(request.Messages[0].Content, "compact conversation summaries") ||
+						strings.Contains(request.Messages[len(request.Messages)-1].Content, "Context compaction requested."))
+				if isCompaction {
 					if summaryCalls.Add(1) == 1 {
 						w.Header().Set("Retry-After", "1")
 						w.WriteHeader(http.StatusForbidden)

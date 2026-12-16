@@ -251,8 +251,122 @@ func Compact(ctx context.Context, client *llm.Client, history []llm.Message, ext
 type summaryInputError struct{ error }
 
 // Summarize generates a summary using the same bounded retry policy as a step.
+// When called with a live conversation prefix (either via compactMessagesPrepared's
+// context value or a history slice beginning with a system message) and a live
+// client, it first attempts a prefix-preserving forked summary request that
+// reuses the preceding turn's system prompt, tools, and message prefix for a
+// warm KV cache hit, automatically falling back to the toolless flattened
+// buildCompactPrompt request if the fork exceeds budget, errors, truncates,
+// emits tool calls, or returns empty text.
 // Summary drafts stay private: retries must not discard the turn's visible text.
 func (c *Config) Summarize(ctx context.Context, history []llm.Message, extras []string) (string, llm.Usage, error) {
+	if c.Client != nil {
+		if prefix, ok := c.forkPrefixForSummary(ctx, history); ok {
+			summary, forkUsage, ok, err := c.summarizeFork(ctx, prefix.msgs, prefix.defs, extras)
+			if ok {
+				return summary, forkUsage, nil
+			}
+			if err != nil && (ctx.Err() != nil || c.persistErr != nil) {
+				return "", forkUsage, err
+			}
+			flatSummary, flatUsage, flatErr := c.summarizeFlat(ctx, history, extras)
+			forkUsage.Add(flatUsage)
+			return flatSummary, forkUsage, flatErr
+		}
+	}
+	return c.summarizeFlat(ctx, history, extras)
+}
+
+type compactionForkPrefixKey struct{}
+
+type compactionForkPrefix struct {
+	msgs []llm.Message
+	defs []llm.ToolDef
+}
+
+func withCompactionForkPrefix(ctx context.Context, msgs []llm.Message, defs []llm.ToolDef) context.Context {
+	return context.WithValue(ctx, compactionForkPrefixKey{}, compactionForkPrefix{msgs: msgs, defs: defs})
+}
+
+func compactionForkPrefixFrom(ctx context.Context) (compactionForkPrefix, bool) {
+	p, ok := ctx.Value(compactionForkPrefixKey{}).(compactionForkPrefix)
+	return p, ok && len(p.msgs) > 0
+}
+
+func (c *Config) forkPrefixForSummary(ctx context.Context, history []llm.Message) (compactionForkPrefix, bool) {
+	if prefix, ok := compactionForkPrefixFrom(ctx); ok {
+		if slices.ContainsFunc(prefix.msgs, func(m llm.Message) bool { return m.Role != "system" }) {
+			return prefix, true
+		}
+		return compactionForkPrefix{}, false
+	}
+	if len(history) >= 2 && history[0].Role == "system" &&
+		slices.ContainsFunc(history[1:], func(m llm.Message) bool { return m.Role != "system" }) {
+		msgs := history
+		if g := c.newGuidanceTurn(); g != nil {
+			msgs = g.restoreHistory(msgs)
+		}
+		return compactionForkPrefix{msgs: msgs, defs: c.Tools}, true
+	}
+	return compactionForkPrefix{}, false
+}
+
+func buildForkCompactInstruction(extras []string) string {
+	var b strings.Builder
+	b.WriteString("Context compaction requested. Summarise the conversation above into a compact brief the next assistant can continue from. Do NOT call any tools; reply with plain text only. Use exactly these six sections, keep each tight, and drop chatter:\n\n")
+	b.WriteString("1. Goal — what the user asked for and what was done\n")
+	b.WriteString("2. Progress — work completed and verified so far\n")
+	b.WriteString("3. Decisions — choices made and why\n")
+	b.WriteString("4. Relevant files — paths touched or inspected and what changed in each\n")
+	b.WriteString("5. Current state — what is unfinished, deferred, or failed and how errors were resolved\n")
+	b.WriteString("6. Next steps — concrete immediate actions to take next\n")
+	if len(extras) > 0 {
+		b.WriteString("\nAdditional instructions from plugins:\n")
+		for _, e := range extras {
+			b.WriteString(e)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func (c *Config) summarizeFork(ctx context.Context, prefixMsgs []llm.Message, defs []llm.ToolDef, extras []string) (string, llm.Usage, bool, error) {
+	if ctx.Err() != nil {
+		return "", llm.Usage{}, false, ctx.Err()
+	}
+	forkMsgs := make([]llm.Message, len(prefixMsgs)+1)
+	copy(forkMsgs, prefixMsgs)
+	forkMsgs[len(prefixMsgs)] = llm.Message{
+		Role:    "user",
+		Content: buildForkCompactInstruction(extras),
+	}
+	forkView := c.promptView(forkMsgs)
+	if c.ContextLimit > 0 {
+		hardInputLimit := c.ContextLimit - c.Client.OutputTokenLimit()
+		if hardInputLimit <= 0 {
+			return "", llm.Usage{}, false, nil
+		}
+		if estimatePromptTokens(forkView, defs) > hardInputLimit || c.contextTokens(forkView, defs) > hardInputLimit {
+			return "", llm.Usage{}, false, nil
+		}
+	}
+	var msg llm.Message
+	_, spent, err := c.streamStep(ctx, "Compaction", forkView, defs, nil, func(m llm.Message, u llm.Usage) {
+		msg = m
+	}, nil, nil)
+	if err != nil {
+		return "", spent, false, err
+	}
+	if msg.FinishReason == "length" || msg.FinishReason == "max_tokens" || msg.FinishReason == "incomplete" {
+		return "", spent, false, nil
+	}
+	if len(msg.ToolCalls) > 0 || strings.TrimSpace(msg.Content) == "" {
+		return "", spent, false, nil
+	}
+	return msg.Content, spent, true, nil
+}
+
+func (c *Config) summarizeFlat(ctx context.Context, history []llm.Message, extras []string) (string, llm.Usage, error) {
 	const system = "You write compact conversation summaries for a coding agent. Follow the requested sections exactly."
 	limit := c.ContextLimit
 	if limit <= 0 {
@@ -597,15 +711,28 @@ func (c *Config) compactMessagesPrepared(ctx context.Context, msgs []llm.Message
 		}
 	}
 	summaryHistory = append(summaryHistory, facts)
+	livePrefix := make([]llm.Message, 0, len(history)+max(1, len(system)))
+	if len(system) > 0 {
+		livePrefix = append(livePrefix, system...)
+	} else {
+		livePrefix = append(livePrefix, llm.Message{Role: "system", Content: c.System + verificationInstructions(c.Verification)})
+	}
+	livePrefix = append(livePrefix, history...)
+	if !keepTask {
+		if g := c.newGuidanceTurn(); g != nil {
+			livePrefix = g.restoreHistory(livePrefix)
+		}
+	}
+	forkCtx := withCompactionForkPrefix(ctx, livePrefix, c.Tools)
 	var summary string
 	var usage llm.Usage
 	if c.CompactHistory != nil {
-		summary, usage, err = c.CompactHistory(ctx, summaryHistory)
+		summary, usage, err = c.CompactHistory(forkCtx, summaryHistory)
 		if c.persistErr != nil {
 			err = c.persistErr
 		}
 	} else {
-		summary, usage, err = c.Summarize(ctx, summaryHistory, nil)
+		summary, usage, err = c.Summarize(forkCtx, summaryHistory, nil)
 	}
 	if err != nil {
 		return nil, usage, fmt.Errorf("compact before next model call: %w", err)

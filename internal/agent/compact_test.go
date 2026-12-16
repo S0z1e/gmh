@@ -4,15 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"unicode/utf8"
 
 	"nook/internal/checkpoint"
+	"nook/internal/guidance"
 	"nook/internal/llm"
+	"nook/internal/tools"
+	"nook/internal/workspace"
 )
 
 func TestSummaryEvictsOptionalFactsToFitButKeepsUnresolvedFailures(t *testing.T) {
@@ -314,4 +320,446 @@ func TestClampOutputLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func forkCompactTextSSE(api, text string, promptTokens, completionTokens int) string {
+	total := promptTokens + completionTokens
+	switch api {
+	case "chat":
+		chunk, _ := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"delta": map[string]any{"content": text}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": promptTokens, "completion_tokens": completionTokens, "total_tokens": total},
+		})
+		return fmt.Sprintf("data: %s\n\ndata: [DONE]\n\n", chunk)
+	case "responses":
+		delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": text})
+		done, _ := json.Marshal(map[string]any{
+			"type": "response.completed",
+			"response": map[string]any{
+				"output": []any{},
+				"usage":  map[string]any{"input_tokens": promptTokens, "output_tokens": completionTokens, "total_tokens": total},
+			},
+		})
+		return fmt.Sprintf("data: %s\n\ndata: %s\n\n", delta, done)
+	case "anthropic":
+		start, _ := json.Marshal(map[string]any{
+			"type":    "message_start",
+			"message": map[string]any{"usage": map[string]any{"input_tokens": promptTokens, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}},
+		})
+		delta, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": text}})
+		msgDelta, _ := json.Marshal(map[string]any{
+			"type":  "message_delta",
+			"delta": map[string]any{"stop_reason": "end_turn"},
+			"usage": map[string]any{"output_tokens": completionTokens},
+		})
+		return fmt.Sprintf("data: %s\n\n", start) +
+			"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+			fmt.Sprintf("data: %s\n\n", delta) +
+			"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+			fmt.Sprintf("data: %s\n\n", msgDelta) +
+			"data: {\"type\":\"message_stop\"}\n\n"
+	default:
+		panic("unsupported api: " + api)
+	}
+}
+
+func TestForkCompactionPreservesWirePrefixAcrossAPIs(t *testing.T) {
+	for _, api := range []string{"chat", "responses", "anthropic"} {
+		t.Run(api, func(t *testing.T) {
+			var bodies []string
+			call := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, string(b))
+				w.Header().Set("Content-Type", "text/event-stream")
+				call++
+				switch call {
+				case 1:
+					fmt.Fprint(w, forkCompactTextSSE(api, "first reply", 1000, 20))
+				case 2:
+					fmt.Fprint(w, forkCompactTextSSE(api, "1. Goal\nShip it.", 1100, 40))
+				default:
+					fmt.Fprint(w, forkCompactTextSSE(api, "unexpected", 10, 5))
+				}
+			}))
+			defer srv.Close()
+
+			var traces []llm.RequestTrace
+			defs := []llm.ToolDef{llm.Tool("read", "Read a file.", `{"type":"object","properties":{"path":{"type":"string"}}}`)}
+			cfg := &Config{
+				Client: &llm.Client{
+					BaseURL: srv.URL, APIKey: "test", Model: "mock", API: api,
+					PromptCacheKey: "sess-fork-" + api, MaxTokens: 2048,
+				},
+				System:        "You are a careful coding agent.",
+				Tools:         defs,
+				ContextLimit:  100000,
+				TraceRequests: true,
+				OnEvent: func(e Event) {
+					if e.Request != nil {
+						traces = append(traces, *e.Request)
+					}
+				},
+			}
+			// Mirror production Runner.compactHistory: forward ctx + plugin extras to Summarize.
+			cfg.CompactHistory = func(ctx context.Context, history []llm.Message) (string, llm.Usage, error) {
+				return cfg.Summarize(ctx, history, []string{"[plugin keep] Preserve the migration plan."})
+			}
+
+			task := llm.Message{Role: "user", Kind: "task", Content: "implement feature X"}
+			reply, _, err := cfg.Run(context.Background(), []llm.Message{task})
+			if err != nil || reply != "first reply" || len(traces) != 1 {
+				t.Fatalf("turn 1 failed: reply=%q err=%v traces=%d", reply, err, len(traces))
+			}
+
+			history := []llm.Message{task, {Role: "assistant", Content: reply}}
+			out, usage, err := cfg.Compact(context.Background(), history)
+			if err != nil {
+				t.Fatalf("Compact failed: %v", err)
+			}
+			if len(traces) != 2 {
+				t.Fatalf("traces=%d want 2", len(traces))
+			}
+			if traces[1].SystemChanged || traces[1].SystemHash != traces[0].SystemHash {
+				t.Fatalf("fork compaction changed SystemHash: prev=%s got=%s", traces[0].SystemHash, traces[1].SystemHash)
+			}
+			if traces[1].ToolsChanged || traces[1].ToolsHash != traces[0].ToolsHash {
+				t.Fatalf("fork compaction changed ToolsHash: prev=%s got=%s", traces[0].ToolsHash, traces[1].ToolsHash)
+			}
+			if traces[1].Relation != "append" || traces[1].SharedMessages != len(traces[0].MessageHashes) {
+				t.Fatalf("fork compaction did not append onto live prefix: trace=%+v prevLen=%d", traces[1], len(traces[0].MessageHashes))
+			}
+			if !strings.Contains(bodies[1], "Do NOT call any tools") || !strings.Contains(bodies[1], "[plugin keep] Preserve the migration plan.") {
+				t.Fatalf("fork compaction request missing instruction or extras: %s", bodies[1])
+			}
+			if usage.PromptTokens != 1100 || usage.CompletionTokens != 40 {
+				t.Fatalf("unexpected compaction usage: %+v", usage)
+			}
+			foundSummary := false
+			for _, m := range out {
+				if m.Kind == "summary" && strings.Contains(m.Content, "Ship it.") {
+					foundSummary = true
+				}
+			}
+			if !foundSummary {
+				t.Fatalf("compacted output missing fork summary: %+v", out)
+			}
+		})
+	}
+}
+
+func TestForkCompactionInLoopPreservesWirePrefix(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	var traces []llm.RequestTrace
+	call := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		call++
+		switch call {
+		case 1:
+			// Step 1: request a read tool call and report prompt_tokens over the 70% trigger
+			// (7500 >= 7000) while still below hard input limit (10000 - 1000 = 9000).
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{\"path\":\"f.txt\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7500,"completion_tokens":10,"total_tokens":7510}}`+"\n\ndata: [DONE]\n\n")
+		case 2:
+			// Step 2 pre-call compaction: forked summary call!
+			fmt.Fprint(w, forkCompactTextSSE("chat", "1. Goal\nRead f.txt.", 7600, 30))
+		default:
+			// Step 2 post-compaction LLM call.
+			fmt.Fprint(w, forkCompactTextSSE("chat", "all done", 400, 10))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &Config{
+		Client:        &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000, PromptCacheKey: "in-loop-fork"},
+		Exec:          &tools.Executor{Root: root},
+		System:        "In-loop system prompt.",
+		Tools:         []llm.ToolDef{llm.Tool("read", "Read a file.", `{"type":"object","properties":{"path":{"type":"string"}}}`)},
+		Mode:          "auto",
+		ContextLimit:  10000,
+		TraceRequests: true,
+		OnEvent: func(e Event) {
+			if e.Request != nil {
+				traces = append(traces, *e.Request)
+			}
+		},
+	}
+	answer, _, err := cfg.Run(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "read f.txt"}})
+	if err != nil || answer != "all done" || len(traces) != 3 {
+		t.Fatalf("Run failed: answer=%q err=%v traces=%d", answer, err, len(traces))
+	}
+	// Trace 1 is the forked compaction call right after Trace 0 (Step 1).
+	if traces[1].SystemChanged || traces[1].ToolsChanged || traces[1].Relation != "append" || traces[1].SharedMessages != len(traces[0].MessageHashes) {
+		t.Fatalf("in-loop fork compaction broke cache prefix: trace0=%+v trace1=%+v", traces[0], traces[1])
+	}
+	if !strings.Contains(bodies[1], "Context compaction requested") {
+		t.Fatalf("call 2 was not fork compaction: %s", bodies[1])
+	}
+}
+
+func TestForkCompactionFallsBackOnToolCallEmptyTextAndProviderError(t *testing.T) {
+	cases := []struct {
+		name             string
+		forkResp         func(w http.ResponseWriter)
+		wantPromptTokens int
+		wantCompTokens   int
+	}{
+		{
+			name: "tool_call",
+			forkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":500,"completion_tokens":20,"total_tokens":520}}`+"\n\ndata: [DONE]\n\n")
+			},
+			wantPromptTokens: 700,
+			wantCompTokens:   50,
+		},
+		{
+			name: "empty_text",
+			forkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, forkCompactTextSSE("chat", "   \n\t ", 400, 5))
+			},
+			wantPromptTokens: 600,
+			wantCompTokens:   35,
+		},
+		{
+			name: "truncated",
+			forkResp: func(w http.ResponseWriter) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}],"usage":{"prompt_tokens":300,"completion_tokens":15,"total_tokens":315}}`+"\n\ndata: [DONE]\n\n")
+			},
+			wantPromptTokens: 500,
+			wantCompTokens:   45,
+		},
+		{
+			name: "context_overflow",
+			forkResp: func(w http.ResponseWriter) {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"error":{"code":"context_length_exceeded","message":"context window exceeded"}}`)
+			},
+			wantPromptTokens: 200,
+			wantCompTokens:   30,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bodies []string
+			call := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, string(b))
+				call++
+				if call == 1 {
+					tc.forkResp(w)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, forkCompactTextSSE("chat", "fallback summary text", 200, 30))
+			}))
+			defer srv.Close()
+
+			cfg := &Config{
+				Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000},
+				System:       "Live agent system prompt.",
+				Tools:        []llm.ToolDef{llm.Tool("read", "Read a file.", `{"type":"object"}`)},
+				ContextLimit: 50000,
+			}
+			liveMsgs := []llm.Message{
+				{Role: "system", Content: cfg.System},
+				{Role: "user", Kind: "task", Content: "solve problem"},
+				{Role: "assistant", Content: "working on it"},
+			}
+			summary, usage, err := cfg.Summarize(context.Background(), liveMsgs, []string{"[plugin note] keep details"})
+			if err != nil {
+				t.Fatalf("Summarize fallback failed: %v", err)
+			}
+			if summary != "fallback summary text" {
+				t.Fatalf("summary = %q, want fallback summary text", summary)
+			}
+			if len(bodies) != 2 {
+				t.Fatalf("calls = %d, want 2 (fork + flat fallback)", len(bodies))
+			}
+			if !strings.Contains(bodies[0], "Live agent system prompt.") || !strings.Contains(bodies[0], `"tools"`) {
+				t.Fatalf("call 1 was not forked call: %s", bodies[0])
+			}
+			if !strings.Contains(bodies[1], "compact conversation summaries") || strings.Contains(bodies[1], `"tools"`) || !strings.Contains(bodies[1], "[plugin note] keep details") {
+				t.Fatalf("call 2 was not toolless flattened fallback: %s", bodies[1])
+			}
+			if usage.PromptTokens != tc.wantPromptTokens || usage.CompletionTokens != tc.wantCompTokens {
+				t.Fatalf("usage = %+v, want prompt=%d completion=%d", usage, tc.wantPromptTokens, tc.wantCompTokens)
+			}
+		})
+	}
+}
+
+func TestForkCompactionSkipsForkWhenOverInputBudget(t *testing.T) {
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, forkCompactTextSSE("chat", "flattened summary", 100, 20))
+	}))
+	defer srv.Close()
+
+	// ContextLimit=4000, MaxTokens=1000 -> hardInputLimit=3000 tokens.
+	// A large tool output (~12,000 chars -> ~4,000 tokens) pushes the live
+	// forked request over hardInputLimit while the compacted checkpoint still fits,
+	// so Summarize must skip fork directly to buildCompactPrompt.
+	cfg := &Config{
+		Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000},
+		System:       "Live system prompt.",
+		Tools:        []llm.ToolDef{llm.Tool("read", "Read a file.", `{"type":"object"}`)},
+		ContextLimit: 4000,
+	}
+	history := []llm.Message{
+		{Role: "user", Kind: "task", Content: "short task"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{"path":"big.txt"}`}}}},
+		{Role: "tool", ToolCallID: "c1", Content: strings.Repeat("file contents line\n", 700)},
+		{Role: "assistant", Content: "read complete"},
+	}
+	out, _, err := cfg.Compact(context.Background(), history)
+	if err != nil {
+		t.Fatalf("Compact failed: %v", err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("calls = %d, want 1 (skipped fork directly to flattened fallback)", len(bodies))
+	}
+	if !strings.Contains(bodies[0], "compact conversation summaries") || strings.Contains(bodies[0], `"tools"`) {
+		t.Fatalf("expected direct flattened summary request, got: %s", bodies[0])
+	}
+	if len(out) == 0 {
+		t.Fatal("expected compacted output")
+	}
+}
+
+func TestForkCompactionPreservesUntrustedMaskingAndCustomCompactHistory(t *testing.T) {
+	t.Run("untrusted_workspace", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("USERPROFILE", t.TempDir())
+		id, err := workspace.Identify(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(id.Path, "AGENTS.md"), []byte("SECRET-UNTRUSTED-GUIDANCE"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var bodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(b))
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, forkCompactTextSSE("chat", "safe summary", 100, 10))
+		}))
+		defer srv.Close()
+
+		trustedCfg := &Config{Exec: &tools.Executor{Root: id.Path, Guidance: guidance.ForWorkspace(id)}}
+		snap, err := trustedCfg.Exec.Guidance.Resolve(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		guideMsg := trustedCfg.newGuidanceTurn().renderGuidance(snap, snap.Root, maxGuidancePreviewBytes)
+
+		// Now workspace is untrusted (!GuidanceEnabled()): forked compaction must mask guidance.
+		untrustedCfg := &Config{
+			Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000},
+			Exec:         &tools.Executor{Root: id.Path, UntrustedWorkspace: true},
+			System:       "Live system prompt.",
+			ContextLimit: 50000,
+		}
+		history := []llm.Message{
+			{Role: "user", Kind: "task", Content: "work"},
+			guideMsg,
+			{Role: "assistant", Content: "done"},
+		}
+		if _, _, err := untrustedCfg.Compact(context.Background(), history); err != nil {
+			t.Fatalf("Compact failed: %v", err)
+		}
+		if len(bodies) != 1 || strings.Contains(bodies[0], "SECRET-UNTRUSTED-GUIDANCE") || !strings.Contains(bodies[0], "[Earlier project guidance is unavailable in this workspace.]") {
+			t.Fatalf("untrusted fork compaction leaked or failed to mask guidance: %v", bodies)
+		}
+	})
+
+	t.Run("foreign_workspace_guidance", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("USERPROFILE", t.TempDir())
+		firstID, err := workspace.Identify(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		secondID, err := workspace.Identify(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(firstID.Path, "AGENTS.md"), []byte("FOREIGN-WORKSPACE-SECRET"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		firstCfg := &Config{Exec: &tools.Executor{Root: firstID.Path, Guidance: guidance.ForWorkspace(firstID)}}
+		snap, err := firstCfg.Exec.Guidance.Resolve(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreignGuide := firstCfg.newGuidanceTurn().renderGuidance(snap, snap.Root, maxGuidancePreviewBytes)
+
+		var bodies []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(b))
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, forkCompactTextSSE("chat", "rebound summary", 100, 10))
+		}))
+		defer srv.Close()
+
+		secondCfg := &Config{
+			Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock", MaxTokens: 1000},
+			Exec:         &tools.Executor{Root: secondID.Path, Guidance: guidance.ForWorkspace(secondID)},
+			System:       "Live system prompt.",
+			ContextLimit: 50000,
+		}
+		history := []llm.Message{
+			{Role: "user", Kind: "task", Content: "work"},
+			foreignGuide,
+			{Role: "assistant", Content: "done"},
+		}
+		if _, _, err := secondCfg.Compact(context.Background(), history); err != nil {
+			t.Fatalf("Compact failed: %v", err)
+		}
+		if len(bodies) != 1 || strings.Contains(bodies[0], "FOREIGN-WORKSPACE-SECRET") {
+			t.Fatalf("foreign workspace guidance leaked into forked compaction: %v", bodies)
+		}
+	})
+
+	t.Run("custom_compact_history_hook", func(t *testing.T) {
+		var httpCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpCalls.Add(1)
+			fmt.Fprint(w, forkCompactTextSSE("chat", "unexpected", 10, 5))
+		}))
+		defer srv.Close()
+
+		hookCalled := false
+		cfg := &Config{
+			Client:       &llm.Client{BaseURL: srv.URL, APIKey: "test", Model: "mock"},
+			System:       "Live system prompt.",
+			ContextLimit: 50000,
+			CompactHistory: func(_ context.Context, _ []llm.Message) (string, llm.Usage, error) {
+				hookCalled = true
+				return "custom hook summary", llm.Usage{PromptTokens: 7, CompletionTokens: 3, TotalTokens: 10}, nil
+			},
+		}
+		out, usage, err := cfg.Compact(context.Background(), []llm.Message{{Role: "user", Kind: "task", Content: "work"}})
+		if err != nil || !hookCalled || httpCalls.Load() != 0 || usage.TotalTokens != 10 {
+			t.Fatalf("custom CompactHistory did not take precedence: err=%v hook=%v httpCalls=%d usage=%+v", err, hookCalled, httpCalls.Load(), usage)
+		}
+		if !strings.Contains(out[1].Content, "custom hook summary") {
+			t.Fatalf("unexpected summary: %+v", out)
+		}
+	})
 }
