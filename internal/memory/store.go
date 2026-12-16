@@ -359,8 +359,23 @@ func (s *Store) Search(scope, query string) ([]Entry, error) {
 	return matches, nil
 }
 
+func scopeRank(scope string) int {
+	switch scope {
+	case ScopeProject:
+		return 0
+	case ScopeGlobal:
+		return 1
+	default:
+		return 2
+	}
+}
+
 // PromptIndex renders a compact, bounded memory index suitable for automatic
 // system prompt injection. Returns "" when no memories are stored.
+// Entries are sorted deterministically by (Scope, Key) ascending (project
+// before global, then key lexicographically) rather than recency so updating
+// an entry's UpdatedAt does not reshuffle the system prompt prefix across
+// turns or resumed sessions.
 func (s *Store) PromptIndex(maxBytes int) string {
 	if s == nil || maxBytes <= 0 {
 		return ""
@@ -369,6 +384,19 @@ func (s *Store) PromptIndex(maxBytes int) string {
 	if err != nil || len(entries) == 0 {
 		return ""
 	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Scope != entries[j].Scope {
+			ri, rj := scopeRank(entries[i].Scope), scopeRank(entries[j].Scope)
+			if ri != rj {
+				return ri < rj
+			}
+			return entries[i].Scope < entries[j].Scope
+		}
+		if entries[i].Key != entries[j].Key {
+			return entries[i].Key < entries[j].Key
+		}
+		return entries[i].Content < entries[j].Content
+	})
 	var b strings.Builder
 	b.WriteString("<persistent_memory>\n")
 	b.WriteString("Saved cross-session memories (call the memory tool with action=\"get\" or \"search\" for full text, or \"save\" to remember durable preferences, conventions, or architecture facts):\n")
@@ -377,7 +405,9 @@ func (s *Store) PromptIndex(maxBytes int) string {
 		snippet := oneLineSnippet(e.Content, 120)
 		tagStr := ""
 		if len(e.Tags) > 0 {
-			tagStr = " [" + strings.Join(e.Tags, ", ") + "]"
+			tags := append([]string(nil), e.Tags...)
+			sort.Strings(tags)
+			tagStr = " [" + strings.Join(tags, ", ") + "]"
 		}
 		line := fmt.Sprintf("- (%s) %s%s: %s\n", e.Scope, e.Key, tagStr, snippet)
 		if b.Len()+len(line)+64 > maxBytes {

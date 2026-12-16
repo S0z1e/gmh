@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,27 +125,53 @@ func Connect(ctx context.Context, configs map[string]ServerConfig, workDir strin
 			continue
 		}
 		m.clients[r.name] = r.client
-		for _, tool := range r.toolList {
-			localName := exposedToolName(r.name, tool.Name)
-			schema := normalizeSchema(tool.InputSchema)
-			desc := tool.Description
-			if desc == "" {
-				desc = fmt.Sprintf("MCP tool %s from server %s", tool.Name, r.name)
-			} else {
-				desc = fmt.Sprintf("[mcp:%s] %s", r.name, desc)
-			}
-			def := llm.Tool(localName, desc, string(schema))
-			if _, dup := m.tools[localName]; !dup {
-				m.order = append(m.order, localName)
-			}
-			m.tools[localName] = boundTool{
-				serverName: r.name,
-				remoteName: tool.Name,
-				def:        def,
-			}
-		}
+		m.registerServerTools(r.name, r.toolList)
 	}
 	return m
+}
+
+type preparedTool struct {
+	tool      Tool
+	localName string
+	schema    json.RawMessage
+}
+
+func (m *Manager) registerServerTools(serverName string, toolList []Tool) {
+	prepared := make([]preparedTool, 0, len(toolList))
+	for _, tool := range toolList {
+		prepared = append(prepared, preparedTool{
+			tool:      tool,
+			localName: exposedToolName(serverName, tool.Name),
+			schema:    normalizeSchema(tool.InputSchema),
+		})
+	}
+	sort.Slice(prepared, func(i, j int) bool {
+		if prepared[i].tool.Name != prepared[j].tool.Name {
+			return prepared[i].tool.Name < prepared[j].tool.Name
+		}
+		if prepared[i].tool.Description != prepared[j].tool.Description {
+			return prepared[i].tool.Description < prepared[j].tool.Description
+		}
+		return bytes.Compare(prepared[i].schema, prepared[j].schema) < 0
+	})
+	for _, pt := range prepared {
+		tool := pt.tool
+		desc := tool.Description
+		if desc == "" {
+			desc = fmt.Sprintf("MCP tool %s from server %s", tool.Name, serverName)
+		} else {
+			desc = fmt.Sprintf("[mcp:%s] %s", serverName, desc)
+		}
+		def := llm.Tool(pt.localName, desc, string(pt.schema))
+		if _, dup := m.tools[pt.localName]; !dup {
+			m.order = append(m.order, pt.localName)
+		}
+		m.tools[pt.localName] = boundTool{
+			serverName: serverName,
+			remoteName: tool.Name,
+			def:        def,
+		}
+	}
 }
 
 func exposedToolName(server, tool string) string {
@@ -167,12 +194,26 @@ func sanitizeName(s string) string {
 	return b.String()
 }
 
+const defaultToolSchema = `{"properties":{},"type":"object"}`
+
 func normalizeSchema(raw json.RawMessage) json.RawMessage {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" || !json.Valid(raw) {
-		return json.RawMessage(`{"type":"object","properties":{}}`)
+		return json.RawMessage(defaultToolSchema)
 	}
-	return raw
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var parsed any
+	if err := dec.Decode(&parsed); err != nil || parsed == nil {
+		return json.RawMessage(defaultToolSchema)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(parsed); err != nil {
+		return json.RawMessage(defaultToolSchema)
+	}
+	return json.RawMessage(bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 }
 
 // Errors returns non-fatal connection errors encountered during Connect.

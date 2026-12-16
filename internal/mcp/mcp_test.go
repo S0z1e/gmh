@@ -2,6 +2,7 @@ package mcp_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -54,6 +55,19 @@ func TestHelperMCPStdioServer(t *testing.T) {
 				Cursor string `json:"cursor"`
 			}
 			_ = json.Unmarshal(req.Params, &p)
+			if pagesRaw := os.Getenv("MCP_TOOLS_PAGES_JSON"); pagesRaw != "" {
+				var pages map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(pagesRaw), &pages); err == nil {
+					if result, ok := pages[p.Cursor]; ok {
+						_ = enc.Encode(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"result":  result,
+						})
+						continue
+					}
+				}
+			}
 			if p.Cursor == "" {
 				_ = enc.Encode(map[string]any{
 					"jsonrpc": "2.0",
@@ -317,5 +331,169 @@ func TestMCPStdioAutoReconnectOnCrash(t *testing.T) {
 	out, err = mgr.Call(ctx, "mcp__flaky__echo", `{"text":"again"}`)
 	if err != nil || out != "restarted:again" {
 		t.Fatalf("second Call = (%q, %v), want (\"restarted:again\", nil)", out, err)
+	}
+}
+
+func TestMCPManagerDeterministicToolOrderingAndSchemas(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Run A: server "alpha" returns tools in order [zebra, middle] on page 1 and [alpha] on page 2,
+	// with inputSchema keys in unsorted order; server "beta" returns [zeta, beta].
+	alphaPagesA := `{
+		"": {
+			"tools": [
+				{
+					"name": "zebra",
+					"description": "Zebra tool",
+					"inputSchema": {
+						"type": "object",
+						"required": ["z", "a"],
+						"properties": {
+							"z": {"description": "last", "type": "string"},
+							"a": {"type": "object", "properties": {"b": {"type": "number"}, "a": {"type": "boolean"}}}
+						}
+					}
+				},
+				{
+					"name": "middle",
+					"description": "Middle tool",
+					"inputSchema": {"type": "object", "properties": {}}
+				}
+			],
+			"nextCursor": "p2"
+		},
+		"p2": {
+			"tools": [
+				{
+					"name": "alpha",
+					"description": "Alpha tool"
+				}
+			]
+		}
+	}`
+	betaPagesA := `{
+		"": {
+			"tools": [
+				{"name": "zeta", "description": "Zeta tool", "inputSchema": {"type": "object", "properties": {"y": {"type": "string"}, "x": {"type": "integer"}}}},
+				{"name": "beta", "description": "Beta tool", "inputSchema": null}
+			]
+		}
+	}`
+
+	// Run B: exact same tools returned in completely different orders, pagination splits,
+	// and raw JSON inputSchema key orders.
+	alphaPagesB := `{
+		"": {
+			"tools": [
+				{
+					"name": "alpha",
+					"description": "Alpha tool",
+					"inputSchema": null
+				}
+			],
+			"nextCursor": "p2"
+		},
+		"p2": {
+			"tools": [
+				{
+					"name": "middle",
+					"description": "Middle tool",
+					"inputSchema": {"properties": {}, "type": "object"}
+				},
+				{
+					"name": "zebra",
+					"description": "Zebra tool",
+					"inputSchema": {
+						"properties": {
+							"a": {"properties": {"a": {"type": "boolean"}, "b": {"type": "number"}}, "type": "object"},
+							"z": {"type": "string", "description": "last"}
+						},
+						"required": ["z", "a"],
+						"type": "object"
+					}
+				}
+			]
+		}
+	}`
+	betaPagesB := `{
+		"": {
+			"tools": [
+				{"name": "beta", "description": "Beta tool"},
+				{"name": "zeta", "description": "Zeta tool", "inputSchema": {"properties": {"x": {"type": "integer"}, "y": {"type": "string"}}, "type": "object"}}
+			]
+		}
+	}`
+
+	connectRun := func(alphaPages, betaPages string) *mcp.Manager {
+		mgr := mcp.Connect(ctx, map[string]mcp.ServerConfig{
+			"beta": {
+				Command: exe,
+				Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+				Env: map[string]string{
+					"NOOK_TEST_MCP_STDIO":  "1",
+					"MCP_TOOLS_PAGES_JSON": betaPages,
+				},
+			},
+			"alpha": {
+				Command: exe,
+				Args:    []string{"-test.run=^TestHelperMCPStdioServer$"},
+				Env: map[string]string{
+					"NOOK_TEST_MCP_STDIO":  "1",
+					"MCP_TOOLS_PAGES_JSON": alphaPages,
+				},
+			},
+		}, t.TempDir())
+		if errs := mgr.Errors(); len(errs) != 0 {
+			mgr.Close()
+			t.Fatalf("unexpected connect errors: %v", errs)
+		}
+		return mgr
+	}
+
+	mgrA := connectRun(alphaPagesA, betaPagesA)
+	defer mgrA.Close()
+	mgrB := connectRun(alphaPagesB, betaPagesB)
+	defer mgrB.Close()
+
+	defsA := mgrA.ToolDefs()
+	defsB := mgrB.ToolDefs()
+
+	wantOrder := []string{
+		"mcp__alpha__alpha",
+		"mcp__alpha__middle",
+		"mcp__alpha__zebra",
+		"mcp__beta__beta",
+		"mcp__beta__zeta",
+	}
+	if len(defsA) != len(wantOrder) {
+		t.Fatalf("len(defsA) = %d, want %d: %+v", len(defsA), len(wantOrder), defsA)
+	}
+	for i, want := range wantOrder {
+		if defsA[i].Function.Name != want {
+			t.Fatalf("defsA[%d].Name = %q, want %q", i, defsA[i].Function.Name, want)
+		}
+	}
+
+	wireA, err := json.Marshal(defsA)
+	if err != nil {
+		t.Fatalf("marshal defsA: %v", err)
+	}
+	wireB, err := json.Marshal(defsB)
+	if err != nil {
+		t.Fatalf("marshal defsB: %v", err)
+	}
+	if !bytes.Equal(wireA, wireB) {
+		t.Fatalf("ToolDefs wire JSON differs across runs:\n--- A ---\n%s\n--- B ---\n%s", wireA, wireB)
+	}
+
+	// Verify nested schema parameters for mcp__alpha__zebra are canonicalized with sorted keys.
+	wantZebraSchema := `{"properties":{"a":{"properties":{"a":{"type":"boolean"},"b":{"type":"number"}},"type":"object"},"z":{"description":"last","type":"string"}},"required":["z","a"],"type":"object"}`
+	if got := string(defsA[2].Function.Parameters); got != wantZebraSchema {
+		t.Fatalf("zebra schema not canonical:\ngot:  %s\nwant: %s", got, wantZebraSchema)
 	}
 }

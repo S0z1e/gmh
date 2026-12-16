@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"nook/internal/memory"
 	"nook/internal/tools"
@@ -100,5 +101,124 @@ func TestMemoryToolDispatch(t *testing.T) {
 	res, err = exec.Dispatch(ctx, tools.MemoryTool, `{"action":"delete","key":"arch"}`)
 	if err != nil || !strings.Contains(res.Text, "Deleted memory") {
 		t.Fatalf("delete failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestPromptIndexDeterministicAcrossUpdatedAtOrder(t *testing.T) {
+	type memSpec struct {
+		scope   string
+		key     string
+		content string
+		tags    []string
+	}
+	orderA := []memSpec{
+		{memory.ScopeGlobal, "zeta", "global zeta detail for deterministic truncation check", []string{"z", "a"}},
+		{memory.ScopeProject, "zebra", "project zebra detail for deterministic truncation check", []string{"ci"}},
+		{memory.ScopeGlobal, "alpha", "global alpha detail for deterministic truncation check", []string{"style"}},
+		{memory.ScopeProject, "alpha", "project alpha detail for deterministic truncation check", []string{"go"}},
+	}
+	orderB := []memSpec{
+		orderA[3],
+		orderA[2],
+		orderA[1],
+		orderA[0],
+	}
+
+	saveAll := func(specs []memSpec) *memory.Store {
+		s := memory.OpenAt(t.TempDir(), t.TempDir())
+		for i, sp := range specs {
+			if i > 0 {
+				time.Sleep(2 * time.Millisecond)
+			}
+			if _, err := s.Save(sp.scope, sp.key, sp.content, sp.tags); err != nil {
+				t.Fatalf("Save(%s, %s): %v", sp.scope, sp.key, err)
+			}
+		}
+		return s
+	}
+
+	storeA := saveAll(orderA)
+	storeB := saveAll(orderB)
+
+	// List() must preserve recency ordering (UpdatedAt DESC).
+	listA, err := storeA.List(memory.ScopeAll)
+	if err != nil {
+		t.Fatalf("storeA.List: %v", err)
+	}
+	if len(listA) != 4 || listA[0].Scope != memory.ScopeProject || listA[0].Key != "alpha" || listA[3].Scope != memory.ScopeGlobal || listA[3].Key != "zeta" {
+		t.Fatalf("storeA.List did not preserve recency order: %+v", listA)
+	}
+	listB, err := storeB.List(memory.ScopeAll)
+	if err != nil {
+		t.Fatalf("storeB.List: %v", err)
+	}
+	if len(listB) != 4 || listB[0].Scope != memory.ScopeGlobal || listB[0].Key != "zeta" {
+		t.Fatalf("storeB.List did not preserve recency order: %+v", listB)
+	}
+
+	// Search() must also preserve recency ordering.
+	searchA, err := storeA.Search(memory.ScopeAll, "deterministic")
+	if err != nil {
+		t.Fatalf("storeA.Search: %v", err)
+	}
+	if len(searchA) != 4 || searchA[0].Scope != memory.ScopeProject || searchA[0].Key != "alpha" {
+		t.Fatalf("storeA.Search did not preserve recency order: %+v", searchA)
+	}
+
+	// PromptIndex must be byte-identical across both insertion orders.
+	idxA := storeA.PromptIndex(4096)
+	idxB := storeB.PromptIndex(4096)
+	if idxA != idxB {
+		t.Fatalf("PromptIndex differs for different UpdatedAt orders:\n--- A ---\n%s\n--- B ---\n%s", idxA, idxB)
+	}
+
+	// Verify exact (Scope, Key) ordering: ScopeProject before ScopeGlobal, then Key ascending.
+	wantLines := []string{
+		"- (project) alpha [go]: project alpha detail for deterministic truncation check",
+		"- (project) zebra [ci]: project zebra detail for deterministic truncation check",
+		"- (global) alpha [style]: global alpha detail for deterministic truncation check",
+		"- (global) zeta [a, z]: global zeta detail for deterministic truncation check",
+	}
+	pos := -1
+	for _, line := range wantLines {
+		next := strings.Index(idxA, line)
+		if next < 0 {
+			t.Fatalf("PromptIndex missing line %q:\n%s", line, idxA)
+		}
+		if next <= pos {
+			t.Fatalf("PromptIndex out of order at %q (prev=%d, next=%d):\n%s", line, pos, next, idxA)
+		}
+		pos = next
+	}
+
+	// Pick a budget that fits the first 2 project entries and omits the 2 global entries.
+	smallBudget := 430
+	truncA := storeA.PromptIndex(smallBudget)
+	truncB := storeB.PromptIndex(smallBudget)
+	if !strings.Contains(truncA, "more memories") {
+		t.Fatalf("expected truncated PromptIndex at budget=%d, got len=%d:\n%s", smallBudget, len(truncA), truncA)
+	}
+	if truncA != truncB {
+		t.Fatalf("truncated PromptIndex differs across stores:\n--- A ---\n%s\n--- B ---\n%s", truncA, truncB)
+	}
+
+	// Touching the oldest entry updates its UpdatedAt and moves it to the top of List(),
+	// but must NOT change either full or truncated PromptIndex.
+	time.Sleep(2 * time.Millisecond)
+	if _, err := storeA.Save(orderA[0].scope, orderA[0].key, orderA[0].content, orderA[0].tags); err != nil {
+		t.Fatalf("re-saving global zeta: %v", err)
+	}
+	listAAfter, err := storeA.List(memory.ScopeAll)
+	if err != nil {
+		t.Fatalf("storeA.List after touch: %v", err)
+	}
+	if listAAfter[0].Scope != memory.ScopeGlobal || listAAfter[0].Key != "zeta" {
+		t.Fatalf("List did not move touched entry to front: got %+v", listAAfter[0])
+	}
+	if got := storeA.PromptIndex(4096); got != idxA {
+		t.Fatalf("PromptIndex changed after touching UpdatedAt:\n--- before ---\n%s\n--- after ---\n%s", idxA, got)
+	}
+	if got := storeA.PromptIndex(smallBudget); got != truncA {
+		t.Fatalf("truncated PromptIndex changed after touching omitted entry:\n--- before ---\n%s\n--- after ---\n%s", truncA, got)
 	}
 }
