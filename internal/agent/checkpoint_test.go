@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"nook/internal/checkpoint"
 	"nook/internal/llm"
 	"nook/internal/session"
 	"nook/internal/tools"
@@ -143,8 +144,12 @@ func TestCheckpointLargeRawResultsFallBackToSummary(t *testing.T) {
 	}
 	defer store.Close()
 	msgs := []llm.Message{{Role: "user", Kind: "task", Content: "task"}}
+	// Each raw result stays under session's 4 MiB per-message limit (2.25 MiB),
+	// renders truncated to 32 KiB in promptView, and leaves 2 unpruned raw
+	// results (~4.5 MiB) even after pruning down to 35% headroom — exceeding
+	// the 4 MiB checkpoint record limit and forcing summary fallback.
 	for i := 0; i < 9; i++ {
-		msgs = appendFixtureBatch(msgs, i, 1<<20)
+		msgs = appendFixtureBatch(msgs, i, 2<<20+256<<10)
 	}
 	for _, m := range msgs {
 		if err := store.Append(m); err != nil {
@@ -405,5 +410,155 @@ func TestBlockedGraceCheckpointIncludesDrainedJob(t *testing.T) {
 	}
 	if job.Delivered() && !summarySawJob && !savedSawJob {
 		t.Error("checkpoint lost delivered job result without summarizing it")
+	}
+}
+
+func TestPruneCheckpointReclaimsDeepHeadroom(t *testing.T) {
+	cfg := &Config{ContextLimit: 50000}
+	budget := cfg.contextBudget()
+	reclaimTarget := budget * 7 / 20
+	acceptCeiling := budget * 3 / 5
+
+	msgs := []llm.Message{{Role: "user", Kind: "task", Content: "inspect files"}}
+	for i := 0; i < 16; i++ {
+		msgs = appendFixtureBatch(msgs, i, 8192)
+	}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, ok := cfg.pruneCheckpoint(msgs, cfg.Tools)
+	if !ok {
+		t.Fatal("expected pruneCheckpoint to succeed")
+	}
+	toks := cfg.contextTokens(cfg.promptView(out), cfg.Tools)
+	if toks > reclaimTarget {
+		t.Fatalf("pruneCheckpoint stopped early: got %d tokens, want <= %d (35%% reclaim target; 60%% ceiling=%d)", toks, reclaimTarget, acceptCeiling)
+	}
+	if !reflect.DeepEqual(out[len(out)-2:], msgs[len(msgs)-2:]) {
+		t.Fatal("newest tool batch was modified")
+	}
+	// Once reclaimTarget is reached, newer eligible batches before newestBatch
+	// should stay unpruned rather than pruning unnecessarily past the 35% target.
+	prunedCount, keptOlder := 0, 0
+	for i := 0; i < len(out)-2; i++ {
+		if out[i].Role != "tool" {
+			continue
+		}
+		if out[i].Content == prunedToolResultPlaceholder {
+			prunedCount++
+		} else {
+			keptOlder++
+		}
+	}
+	if prunedCount < 10 || keptOlder == 0 {
+		t.Fatalf("unexpected prune depth: pruned=%d keptOlder=%d tokens=%d target=%d", prunedCount, keptOlder, toks, reclaimTarget)
+	}
+}
+
+func TestPruneCheckpointAcceptsBetweenReclaimTargetAndCeiling(t *testing.T) {
+	cfg := &Config{
+		ContextLimit: 50000,
+		CompactHistory: func(context.Context, []llm.Message) (string, llm.Usage, error) {
+			t.Fatal("raw pruning between 35% and 60% must not fall back to summary compaction")
+			return "", llm.Usage{}, nil
+		},
+	}
+	budget := cfg.contextBudget()
+	reclaimTarget := budget * 7 / 20
+	acceptCeiling := budget * 3 / 5
+
+	// Irreducible assistant narration (~13,500 tokens) plus newestBatch (~2,000 tokens)
+	// keeps post-prune size near ~45% of trigger budget (between 35% reclaimTarget and 60% acceptCeiling).
+	msgs := []llm.Message{
+		{Role: "user", Kind: "task", Content: "analyze"},
+		{Role: "assistant", Content: strings.Repeat("analysis-", 4500)},
+	}
+	for i := 0; i < 8; i++ {
+		msgs = appendFixtureBatch(msgs, i, 12000)
+	}
+	msgs = appendFixtureBatch(msgs, 8, 6000)
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, ok := cfg.pruneCheckpoint(msgs, cfg.Tools)
+	if !ok {
+		t.Fatal("expected pruneCheckpoint to accept result between 35% reclaim target and 60% ceiling")
+	}
+	toks := cfg.contextTokens(cfg.promptView(out), cfg.Tools)
+	if toks <= reclaimTarget || toks > acceptCeiling {
+		t.Fatalf("post-prune tokens = %d, want in (%d, %d]", toks, reclaimTarget, acceptCeiling)
+	}
+	if _, _, err := cfg.compactInLoop(context.Background(), msgs, nil); err != nil {
+		t.Fatalf("compactInLoop failed: %v", err)
+	}
+}
+
+func TestPruneCheckpointPreservesProtectedOutputsAndRequiresChange(t *testing.T) {
+	cfg := &Config{ContextLimit: 60000}
+	budget := cfg.contextBudget()
+	reclaimTarget := budget * 7 / 20
+	acceptCeiling := budget * 3 / 5
+
+	failure, err := checkpoint.Observe("background command failed", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := session.SubtaskResult{
+		InvocationID: "sub-1",
+		Status:       "completed", Transcript: "transcripts/sub.jsonl",
+		Result: strings.Repeat("r", 256),
+	}
+	msgs := []llm.Message{{Role: "user", Kind: "task", Content: "verify invariants"}}
+	// Protected batch 0: ToolError
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "err-1", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		llm.Message{Role: "tool", ToolCallID: "err-1", ToolError: true, Content: strings.Repeat("E", 4000)},
+	)
+	// Protected batch 1: SubtaskResultKind (already bounded, single latest receipt)
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "sub-1", Type: "function", Function: llm.FunctionCall{Name: "delegate", Arguments: `{}`}}}},
+		llm.Message{Role: "tool", Kind: session.SubtaskResultKind, ToolCallID: "sub-1", InvocationID: "sub-1", Content: receipt.Text(), Observation: &llm.ToolObservation{Tool: "delegate", OutputFile: "transcripts/sub.jsonl"}},
+	)
+	// Protected batch 2: ask_user
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "ask-1", Type: "function", Function: llm.FunctionCall{Name: "ask_user", Arguments: `{}`}}}},
+		llm.Message{Role: "tool", ToolCallID: "ask-1", Content: strings.Repeat("U", 4000)},
+	)
+	// Protected batch 3: stoppedFailure
+	msgs = append(msgs,
+		llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "stop-1", Type: "function", Function: llm.FunctionCall{Name: "bash", Arguments: `{"killJobId":"bg-1"}`}}}},
+		llm.Message{Role: "tool", ToolCallID: "stop-1", Content: strings.Repeat("S", 4000), Observation: &llm.ToolObservation{Tool: "bash", CompletedJob: &llm.JobCompletion{Failure: &failure}}},
+	)
+	// Prunable batches 0..13 + newestBatch (14)
+	for i := 0; i < 15; i++ {
+		msgs = appendFixtureBatch(msgs, i, 10000)
+	}
+	if !cfg.needsCompact(msgs) {
+		t.Fatal("fixture did not reach compaction budget")
+	}
+	out, ok := cfg.pruneCheckpoint(msgs, cfg.Tools)
+	if !ok {
+		t.Fatal("expected pruneCheckpoint to succeed")
+	}
+	for _, idx := range []int{2, 4, 6, 8, len(msgs) - 1} {
+		if out[idx].Content != msgs[idx].Content {
+			t.Fatalf("protected message %d was modified: got %q", idx, out[idx].Content)
+		}
+	}
+	toks := cfg.contextTokens(cfg.promptView(out), cfg.Tools)
+	if toks > reclaimTarget || toks > acceptCeiling {
+		t.Fatalf("post-prune tokens = %d, want <= %d", toks, reclaimTarget)
+	}
+
+	// Never return true when nothing actually changed (even if already <= reclaimTarget).
+	unprunable := []llm.Message{
+		{Role: "user", Kind: "task", Content: "tiny"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "short", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "short", Content: "ok"},
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "last", Type: "function", Function: llm.FunctionCall{Name: "read", Arguments: `{}`}}}},
+		{Role: "tool", ToolCallID: "last", Content: strings.Repeat("x", 1000)},
+	}
+	if _, ok := cfg.pruneCheckpoint(unprunable, cfg.Tools); ok {
+		t.Fatal("pruneCheckpoint returned true when neither receipts nor tool outputs changed")
 	}
 }

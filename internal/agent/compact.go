@@ -435,8 +435,10 @@ func (c *Config) compactInLoop(ctx context.Context, msgs []llm.Message, prepare 
 
 // pruneCheckpoint is attempted only at the context-budget boundary, never
 // while rendering a normal request. Bound delegate receipts and preserve the
-// latest batch's other tool outputs. If pruning cannot bring the context below
-// 60% of the trigger budget, fall back to summary compaction.
+// latest batch's other tool outputs. Once a prefix rewrite is triggered, prune
+// eligible older tool outputs down to 35% of the trigger budget to buy a longer
+// append-only cache runway; still accept raw pruning (avoiding summary
+// compaction) whenever the result fits within 60% of the trigger budget.
 func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.Message, bool) {
 	out := session.RepairToolBatches(msgs)
 	if c.Session != nil {
@@ -477,7 +479,9 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 			break
 		}
 	}
-	target := c.contextBudget() * 3 / 5
+	budget := c.contextBudget()
+	reclaimTarget := budget * 7 / 20
+	acceptCeiling := budget * 3 / 5
 	pv := c.promptViewRepaired(out)
 	totalBytes, totalImages := estimatePromptStats(pv, defs)
 	tokensFor := func(nBytes int) int {
@@ -488,9 +492,12 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 		}
 		return max(estimated, projected)
 	}
-	fits := receiptsChanged && tokensFor(totalBytes) <= target
+	reclaimed := receiptsChanged && tokensFor(totalBytes) <= reclaimTarget
+	prunedAny := false
+	pvValid := true
+	lastTokens := tokensFor(totalBytes)
 	callNames := make(map[string]string)
-	for i := 0; !fits && i < newestBatch; i++ {
+	for i := 0; !reclaimed && i < newestBatch; i++ {
 		for _, call := range out[i].ToolCalls {
 			callNames[call.ID] = call.Function.Name
 		}
@@ -502,14 +509,30 @@ func (c *Config) pruneCheckpoint(msgs []llm.Message, defs []llm.ToolDef) ([]llm.
 			continue
 		}
 		out[i].Content = prunedToolResultPlaceholder
-		if len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID {
+		prunedAny = true
+		if pvValid && len(pv) == len(out) && pv[i].Role == "tool" && pv[i].ToolCallID == out[i].ToolCallID && (out[i].Kind != guidanceChunkKind || c.Exec.GuidanceEnabled()) {
 			totalBytes += len(prunedToolResultPlaceholder) - len(pv[i].Content)
 			pv[i].Content = prunedToolResultPlaceholder
-			if tokensFor(totalBytes) <= target {
-				fits = c.contextTokens(pv, defs) <= target
+			lastTokens = tokensFor(totalBytes)
+			if lastTokens <= reclaimTarget {
+				lastTokens = c.contextTokens(pv, defs)
+				reclaimed = lastTokens <= reclaimTarget
 			}
 		} else {
-			fits = c.contextTokens(c.promptViewRepaired(out), defs) <= target
+			pvValid = false
+			lastTokens = c.contextTokens(c.promptViewRepaired(out), defs)
+			reclaimed = lastTokens <= reclaimTarget
+		}
+	}
+	changed := receiptsChanged || prunedAny
+	fits := false
+	if changed {
+		if reclaimed {
+			fits = true
+		} else if pvValid {
+			fits = c.contextTokens(pv, defs) <= acceptCeiling
+		} else {
+			fits = lastTokens <= acceptCeiling
 		}
 	}
 	if !fits || c.Session != nil && !session.CheckpointFits(out) {
