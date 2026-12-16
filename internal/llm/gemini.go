@@ -389,6 +389,7 @@ func (c *Client) streamGemini(ctx context.Context, messages []Message, tools []T
 			} else {
 				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			}
+			usage.normalize()
 			traceUsage(ctx, usage, usage.PromptTokens > 0, usage.CompletionTokens > 0)
 		}
 		if len(chunk.Candidates) == 0 {

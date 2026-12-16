@@ -360,3 +360,164 @@ func TestRequestTraceAnthropicRollingCacheControlPreservesAppend(t *testing.T) {
 		t.Fatalf("plain string system compatibility broken: %+v", compatTraces)
 	}
 }
+
+func TestRequestTraceGeminiPrefixAndFieldIsolation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":15,"thoughtsTokenCount":10,"cachedContentTokenCount":50,"totalTokenCount":145}}`+"\n\n")
+	}))
+	defer srv.Close()
+
+	var traces []RequestTrace
+	ctx := WithRequestObserver(context.Background(), func(trace RequestTrace) { traces = append(traces, trace) })
+	c := &Client{
+		BaseURL:   srv.URL,
+		APIKey:    "secret-gemini-key",
+		Model:     "gemini-2.5-pro",
+		API:       "gemini",
+		MaxTokens: 4096,
+		Effort:    "medium",
+	}
+	tools := []ToolDef{
+		Tool("read", "read a file", `{"type":"object","properties":{"path":{"type":"string"}}}`),
+		Tool("write", "write a file", `{"type":"object","properties":{"path":{"type":"string"}}}`),
+		Tool("grep", "search files", `{"type":"object","properties":{"pattern":{"type":"string"}}}`),
+	}
+	msgs := []Message{
+		{Role: "system", Content: "secret-gemini-system"},
+		{Role: "user", Content: "secret-user-0"},
+	}
+	call := func() {
+		t.Helper()
+		if _, _, err := c.Chat(ctx, msgs, tools, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 0: baseline (1 contents entry, 3 declared tools in 1 Gemini wrapper)
+	call()
+
+	// 1: multi-turn append (assistant tool call + tool result -> 3 contents entries)
+	msgs = append(msgs,
+		Message{
+			Role: "assistant",
+			ToolCalls: []ToolCall{{
+				ID: "c1", Type: "function",
+				Function: FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`},
+			}},
+		},
+		Message{Role: "tool", ToolCallID: "c1", Content: "secret-tool-output"},
+	)
+	call()
+
+	// 2: another append (assistant text + user follow-up -> 5 contents entries)
+	msgs = append(msgs,
+		Message{Role: "assistant", Content: "secret-model-reply"},
+		Message{Role: "user", Content: "secret-user-2"},
+	)
+	call()
+
+	// 3: change only systemInstruction -> only SystemChanged
+	msgs[0].Content = "updated-gemini-system"
+	call()
+
+	// 4: change only tools (add a 4th tool) -> only ToolsChanged and ToolCount 3 -> 4
+	tools = append(tools, Tool("bash", "run shell", `{"type":"object","properties":{"cmd":{"type":"string"}}}`))
+	call()
+
+	// 5: change only generationConfig (effort/sampling) -> only SettingsChanged
+	c.Effort = "high"
+	c.SamplingParams = map[string]any{"temperature": 0.3}
+	call()
+
+	// 6: mutate an earlier contents entry (index 2: tool result) -> exact divergence
+	msgs[3].Content = "mutated-tool-output"
+	call()
+
+	// Verify baseline (0)
+	if tr := traces[0]; tr.API != "gemini" || tr.Relation != "baseline" || len(tr.MessageHashes) != 1 || tr.SharedMessages != 0 || tr.ToolCount != 3 || tr.SystemHash == "" || tr.ToolsHash == "" || tr.SettingsHash == "" {
+		t.Fatalf("trace[0] = %+v", tr)
+	}
+	if u := traces[0].Usage; u == nil || u.PromptTokens != 120 || u.CachedTokens != 50 || !u.CacheUsageReported || u.CacheReportedPromptTokens != 120 || u.CompletionTokens != 25 || u.ReasoningTokens != 10 || u.TotalTokens != 145 {
+		t.Fatalf("trace[0].Usage = %+v", u)
+	}
+
+	// Verify appends (1, 2)
+	if tr := traces[1]; tr.Relation != "append" || len(tr.MessageHashes) != 3 || tr.SharedMessages != 1 || tr.FirstChangedMessage != nil || tr.ToolCount != 3 || tr.SystemChanged || tr.ToolsChanged || tr.SettingsChanged || tr.ScopeChanged {
+		t.Fatalf("trace[1] = %+v, want append shared=1 len=3 toolCount=3 no flag changes", tr)
+	}
+	if tr := traces[2]; tr.Relation != "append" || len(tr.MessageHashes) != 5 || tr.SharedMessages != 3 || tr.FirstChangedMessage != nil || tr.ToolCount != 3 || tr.SystemChanged || tr.ToolsChanged || tr.SettingsChanged || tr.ScopeChanged {
+		t.Fatalf("trace[2] = %+v, want append shared=3 len=5 toolCount=3 no flag changes", tr)
+	}
+
+	// Verify systemInstruction isolation (3)
+	if tr := traces[3]; tr.Relation != "identical" || tr.SharedMessages != 5 || !tr.SystemChanged || tr.ToolsChanged || tr.SettingsChanged || tr.ScopeChanged || tr.SystemHash == traces[2].SystemHash || tr.ToolsHash != traces[2].ToolsHash || tr.SettingsHash != traces[2].SettingsHash {
+		t.Fatalf("trace[3] = %+v, want only SystemChanged", tr)
+	}
+
+	// Verify tools isolation + ToolCount (4)
+	if tr := traces[4]; tr.Relation != "identical" || tr.SharedMessages != 5 || tr.ToolCount != 4 || tr.SystemChanged || !tr.ToolsChanged || tr.SettingsChanged || tr.ScopeChanged || tr.ToolsHash == traces[3].ToolsHash || tr.SystemHash != traces[3].SystemHash || tr.SettingsHash != traces[3].SettingsHash {
+		t.Fatalf("trace[4] = %+v, want only ToolsChanged with ToolCount=4", tr)
+	}
+
+	// Verify generationConfig isolation (5)
+	if tr := traces[5]; tr.Relation != "identical" || tr.SharedMessages != 5 || tr.ToolCount != 4 || tr.SystemChanged || tr.ToolsChanged || !tr.SettingsChanged || tr.ScopeChanged || tr.SettingsHash == traces[4].SettingsHash || tr.SystemHash != traces[4].SystemHash || tr.ToolsHash != traces[4].ToolsHash {
+		t.Fatalf("trace[5] = %+v, want only SettingsChanged", tr)
+	}
+
+	// Verify earlier contents divergence (6)
+	if tr := traces[6]; tr.Relation != "rewrite" || tr.SharedMessages != 2 || tr.FirstChangedMessage == nil || *tr.FirstChangedMessage != 2 || tr.SystemChanged || tr.ToolsChanged || tr.SettingsChanged || tr.ScopeChanged {
+		t.Fatalf("trace[6] = %+v, want rewrite at index 2 (shared=2) with no other changes", tr)
+	}
+
+	// Verify canonical systemInstruction hashing (key order & whitespace invariant)
+	cCanon := &Client{API: "google-generative-ai", Model: "gemini-2.5-pro"}
+	var canonTraces []RequestTrace
+	canonCtx := WithRequestObserver(context.Background(), func(tr RequestTrace) { canonTraces = append(canonTraces, tr) })
+	runRaw := func(body string) {
+		t.Helper()
+		ctx2, finish := startRequestTrace(canonCtx)
+		if err := cCanon.traceRequest(ctx2, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		finish(nil)
+	}
+	runRaw(`{"systemInstruction":{"role":"system","parts":[{"text":"hi"}]},"contents":[{"role":"user","parts":[{"text":"q"}]}]}`)
+	runRaw(`{"systemInstruction": { "parts": [ { "text": "hi" } ], "role": "system" }, "contents":[{"role":"user","parts":[{"text":"q"}]}]}`)
+	if canonTraces[0].API != "gemini" || canonTraces[0].ToolCount != 0 || canonTraces[1].SystemChanged || canonTraces[0].SystemHash != canonTraces[1].SystemHash {
+		t.Fatalf("canonical systemInstruction hashing failed: %+v", canonTraces)
+	}
+
+	// Verify no secrets leaked into serialized traces.
+	b, _ := json.Marshal(traces)
+	for _, secret := range []string{"secret-gemini-key", "secret-gemini-system", "updated-gemini-system", "secret-user-0", "secret-tool-output", "mutated-tool-output", "secret-model-reply", "secret-user-2", srv.URL} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("trace leaked %s", secret)
+		}
+	}
+}
+
+func TestCountRequestToolsAcrossModes(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+		raw  string
+		want int
+	}{
+		{"empty", "gemini", "", 0},
+		{"gemini_single_wrapper_three_decls", "gemini", `[{"functionDeclarations":[{"name":"a"},{"name":"b"},{"name":"c"}]}]`, 3},
+		{"gemini_multi_wrapper", "gemini", `[{"functionDeclarations":[{"name":"a"},{"name":"b"}]},{"functionDeclarations":[{"name":"c"}]}]`, 3},
+		{"gemini_non_function_tool", "gemini", `[{"googleSearch":{}}]`, 1},
+		{"gemini_empty_decls", "gemini", `[{"functionDeclarations":[]}]`, 0},
+		{"chat_two_tools", "chat", `[{"type":"function"},{"type":"function"}]`, 2},
+		{"responses_two_tools", "responses", `[{"type":"function"},{"type":"function"}]`, 2},
+		{"anthropic_two_tools", "anthropic", `[{"name":"a"},{"name":"b"}]`, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := countRequestTools(tc.mode, json.RawMessage(tc.raw)); got != tc.want {
+				t.Fatalf("countRequestTools(%q, %s) = %d, want %d", tc.mode, tc.raw, got, tc.want)
+			}
+		})
+	}
+}

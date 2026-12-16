@@ -27,6 +27,7 @@ type RequestTrace struct {
 	RequestHash    string    `json:"request_hash"`
 	SystemHash     string    `json:"system_hash"`
 	ToolsHash      string    `json:"tools_hash"`
+	ToolCount      int       `json:"tool_count,omitempty"`
 	SettingsHash   string    `json:"settings_hash"`
 	MessageHashes  []string  `json:"message_hashes"`
 	SharedMessages int       `json:"shared_messages"`
@@ -203,6 +204,67 @@ func stripAnthropicMessageCacheControl(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
+// canonicalJSON re-encodes raw JSON with compact formatting and sorted object
+// keys while preserving numeric precision. Invalid JSON is returned unchanged.
+func canonicalJSON(raw json.RawMessage) json.RawMessage {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw
+	}
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
+		return raw
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+// countRequestTools counts declared tools on the wire request. For Gemini,
+// tools are wrapper objects holding functionDeclarations arrays, so this sums
+// the actual declared functions rather than counting wrapper objects.
+func countRequestTools(mode string, raw json.RawMessage) int {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return 0
+	}
+	if mode == "gemini" {
+		var wrappers []map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &wrappers); err != nil {
+			return 0
+		}
+		count := 0
+		for _, w := range wrappers {
+			if declsRaw, ok := w["functionDeclarations"]; ok {
+				var decls []json.RawMessage
+				if json.Unmarshal(declsRaw, &decls) == nil {
+					count += len(decls)
+					continue
+				}
+			}
+			if declsRaw, ok := w["function_declarations"]; ok {
+				var decls []json.RawMessage
+				if json.Unmarshal(declsRaw, &decls) == nil {
+					count += len(decls)
+					continue
+				}
+			}
+			if len(w) > 0 {
+				count++
+			}
+		}
+		return count
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return 0
+	}
+	return len(items)
+}
+
 func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	o, _ := ctx.Value(traceKey{}).(*requestObservation)
 	if o == nil {
@@ -212,35 +274,43 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	if json.Unmarshal(body, &fields) != nil {
 		return nil
 	}
-	t := RequestTrace{ID: rand.Text(), Provider: c.Provider, Model: c.Model, API: c.Mode(), EndpointHash: hashBytes([]byte(c.endpoint())), RequestHash: hashBytes(body), Relation: "baseline"}
+	mode := c.Mode()
+	t := RequestTrace{ID: rand.Text(), Provider: c.Provider, Model: c.Model, API: mode, EndpointHash: hashBytes([]byte(c.endpoint())), RequestHash: hashBytes(body), Relation: "baseline"}
 	t.StartedAt = o.started.UTC()
 	t.RequestBytes = len(body)
 	if key := fields["prompt_cache_key"]; len(key) > 0 {
 		t.CacheKeyHash = hashBytes(key)
 	}
 	toolsRaw := fields["tools"]
-	if c.Mode() == "anthropic" {
+	if mode == "anthropic" {
 		toolsRaw = stripAnthropicArrayCacheControl(toolsRaw)
 	}
 	t.ToolsHash = hashBytes(toolsRaw)
+	t.ToolCount = countRequestTools(mode, toolsRaw)
 	var messages []json.RawMessage
 	messageField := "messages"
-	if c.Mode() == "responses" {
+	switch mode {
+	case "responses":
 		messageField = "input"
+	case "gemini":
+		messageField = "contents"
 	}
 	_ = json.Unmarshal(fields[messageField], &messages)
 	var system []json.RawMessage
-	for _, key := range []string{"system", "instructions"} {
+	for _, key := range []string{"system", "instructions", "systemInstruction"} {
 		if value := fields[key]; len(value) > 0 {
-			if c.Mode() == "anthropic" && key == "system" {
+			switch {
+			case mode == "anthropic" && key == "system":
 				value = stripAnthropicArrayCacheControl(value)
+			case mode == "gemini" && key == "systemInstruction":
+				value = canonicalJSON(value)
 			}
 			system = append(system, value)
 		}
 	}
 	for _, m := range messages {
 		hashInput := m
-		if c.Mode() == "anthropic" {
+		if mode == "anthropic" {
 			hashInput = stripAnthropicMessageCacheControl(m)
 		}
 		t.MessageHashes = append(t.MessageHashes, hashBytes(hashInput))
@@ -254,7 +324,7 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	}
 	encodedSystem, _ := json.Marshal(system)
 	t.SystemHash = hashBytes(encodedSystem)
-	for _, key := range []string{"model", "messages", "input", "system", "instructions", "tools", "prompt_cache_key"} {
+	for _, key := range []string{"model", "messages", "input", "contents", "system", "instructions", "systemInstruction", "tools", "prompt_cache_key"} {
 		delete(fields, key)
 	}
 	settings, _ := json.Marshal(fields)
