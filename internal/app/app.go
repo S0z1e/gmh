@@ -1663,11 +1663,17 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 		r.App.Undo.BeginTurn()
 	}
 	// Context hooks retain their explicit, transient rewrite semantics.
-	// The harness snapshot is appended afterwards, so mode and plugin state
-	// no longer change the system prefix or disappear on the next turn.
-	history := agent.WithoutHistoricalGuidance(r.App.History)
+	// Only pass a guidance-free view to context hooks so plugins never receive
+	// stale or foreign guidance text; when no context hook rewrites history,
+	// keep persisted same-workspace guidance intact so multi-turn prompt
+	// prefixes remain append-only.
+	history := r.App.History
 	if r.App.Plugins != nil {
-		history = r.App.Plugins.RunContextHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()), history)
+		hookInput := agent.WithoutHistoricalGuidance(r.App.History)
+		hookOutput := r.App.Plugins.RunContextHooks(ctx, r.App.sessionID(), string(r.App.ToolMode()), hookInput)
+		if !sameMessageSlice(hookInput, hookOutput) {
+			history = agent.WithoutHistoricalGuidance(hookOutput)
+		}
 	}
 	contrib := ""
 	if r.App.Plugins != nil {
@@ -1709,6 +1715,13 @@ func (r *Runner) runOnce(ctx context.Context, task string) {
 	}
 	r.recordUsage(usage)
 	r.Print("\n[usage] turn: %s\n[usage] session: %s", usage, r.SessionUsage)
+}
+
+func sameMessageSlice(a, b []llm.Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return len(a) == 0 || &a[0] == &b[0]
 }
 
 func (a *App) turnContext(contrib string) llm.Message {

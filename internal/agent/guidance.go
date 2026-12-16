@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"nook/internal/guidance"
 	"nook/internal/llm"
 	"nook/internal/textutil"
 	"nook/internal/tools"
+	"nook/internal/workspace"
 )
 
 const guidanceDeferredKind = "guidance_deferred"
@@ -17,10 +19,22 @@ const guidanceMessageKind = "project_guidance"
 const guidanceChunkKind = "project_guidance_chunk"
 const maxGuidancePreviewBytes = 32 << 10
 
-// The ledger is local to the current prompt view. A new turn or checkpoint
-// cannot claim guidance was shown in the current view merely from its history.
+const (
+	guidanceDirPrefix         = "[harness project guidance for directory "
+	guidanceSupersedeLine     = "This snapshot supersedes previous guidance for this directory. Apply files in the order shown; closer directories refine ancestors, and CLAUDE.md follows AGENTS.md in the same directory.\n"
+	guidanceTargetPrefix      = "Target available for read_guidance: "
+	guidanceNoFilesLine       = "There are no applicable guidance files for this target."
+	guidanceUnavailablePrefix = "[harness project guidance] Workspace guidance is unavailable: "
+	guidanceChunkPrefix       = "[project guidance "
+	guidanceOmittedChunkText  = "[Earlier project guidance chunk omitted; discover current guidance for the next target.]"
+)
+
+// guidanceTurn tracks which trusted project guidance snapshots are already live
+// in the current prompt view, reconstructed from persisted same-workspace
+// guidance on turn start and reset on checkpoint compaction.
 type guidanceTurn struct {
 	resolver      *guidance.Resolver
+	root          string
 	investigation bool
 	rootKey       string
 	rootStatus    string
@@ -39,8 +53,12 @@ func (c *Config) newGuidanceTurn() *guidanceTurn {
 	if !c.Exec.GuidanceEnabled() {
 		return nil
 	}
+	root := c.Exec.Root
+	if canonical, err := workspace.CanonicalDirectory(root); err == nil {
+		root = canonical
+	}
 	return &guidanceTurn{
-		resolver: c.Exec.Guidance, investigation: c.worker != nil,
+		resolver: c.Exec.Guidance, root: root, investigation: c.worker != nil,
 		shown: map[string]guidanceView{},
 	}
 }
@@ -84,12 +102,12 @@ func (g *guidanceTurn) changeRoot(status, key string) {
 func (g *guidanceTurn) renderGuidance(s guidance.Snapshot, scope string, remaining int) llm.Message {
 	var b strings.Builder
 	var offers []llm.GuidanceCursor
-	fmt.Fprintf(&b, "[harness project guidance for directory %q]\nThis snapshot supersedes previous guidance for this directory. Apply files in the order shown; closer directories refine ancestors, and CLAUDE.md follows AGENTS.md in the same directory.\n", scope)
+	fmt.Fprintf(&b, "%s%q]\n%s", guidanceDirPrefix, scope, guidanceSupersedeLine)
 	if !g.investigation {
-		fmt.Fprintf(&b, "Target available for read_guidance: %q.\n", s.Target)
+		fmt.Fprintf(&b, "%s%q.\n", guidanceTargetPrefix, s.Target)
 	}
 	if len(s.Files) == 0 {
-		b.WriteString("There are no applicable guidance files for this target.")
+		b.WriteString(guidanceNoFilesLine)
 	}
 	for _, f := range s.Files {
 		preview := textutil.Prefix(f.Prefix, remaining)
@@ -109,10 +127,8 @@ func (g *guidanceTurn) renderGuidance(s guidance.Snapshot, scope string, remaini
 	return llm.Message{Role: "user", Kind: guidanceMessageKind, Content: b.String(), GuidanceOffers: offers}
 }
 
-// WithoutHistoricalGuidance returns a prompt or hook view without earlier project text.
-// Project instructions apply to one turn's checked worktree. Keep their source
-// records in the transcript, but rebuild the live instructions each turn, even
-// when resuming a session that was explicitly rebound to another workspace.
+// WithoutHistoricalGuidance returns a view without earlier project guidance
+// text, used for context hooks, compaction summaries, and checkpoints.
 func WithoutHistoricalGuidance(msgs []llm.Message) []llm.Message {
 	out := make([]llm.Message, 0, len(msgs))
 	for _, m := range msgs {
@@ -123,10 +139,393 @@ func WithoutHistoricalGuidance(msgs []llm.Message) []llm.Message {
 			if m.Role != "tool" {
 				continue
 			}
-			m.Content = "[Earlier project guidance chunk omitted; discover current guidance for the next target.]"
+			m.Content = guidanceOmittedChunkText
 			m.GuidanceOffers = nil
 		}
 		out = append(out, m)
+	}
+	return out
+}
+
+type parsedGuidanceMessage struct {
+	unavailable    bool
+	unavailableErr string
+	scope          string
+	target         string
+	hasTarget      bool
+	files          []guidance.File
+	offers         []llm.GuidanceCursor
+}
+
+func guidanceContained(root, path string) bool {
+	if root == "" || path == "" {
+		return false
+	}
+	rel, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(rel)
+}
+
+func parseQuotedPrefix(s string) (val, rest string, ok bool) {
+	if !strings.HasPrefix(s, `"`) {
+		return "", s, false
+	}
+	q, err := strconv.QuotedPrefix(s)
+	if err != nil {
+		return "", s, false
+	}
+	v, err := strconv.Unquote(q)
+	if err != nil {
+		return "", s, false
+	}
+	return v, s[len(q):], true
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func consumeGuidancePreview(body, target string, hasTarget bool, path, sha string, totalBytes int) (rest string, offer *llm.GuidanceCursor, ok bool) {
+	matchComplete := func() (string, bool) {
+		if len(body) > totalBytes && body[totalBytes] == '\n' {
+			tail := body[totalBytes+1:]
+			if tail == "" || strings.HasPrefix(tail, "\nSource \"") {
+				return tail, true
+			}
+		}
+		return "", false
+	}
+	if !hasTarget {
+		if tail, matched := matchComplete(); matched {
+			return tail, nil, true
+		}
+		const invPrefix = "\n[Source continues at byte offset "
+		limit := min(len(body), totalBytes)
+		searchEnd := min(len(body), totalBytes+len(invPrefix)-1)
+		for searchFrom := 0; searchFrom < limit; {
+			rel := strings.Index(body[searchFrom:searchEnd], invPrefix)
+			if rel < 0 {
+				break
+			}
+			idx := searchFrom + rel
+			if idx >= totalBytes {
+				break
+			}
+			after := body[idx+len(invPrefix):]
+			if mid := strings.Index(after, " for target "); mid > 0 {
+				if off, err := strconv.Atoi(after[:mid]); err == nil && off == idx {
+					if contTarget, restAfterQuote, ok := parseQuotedPrefix(after[mid+len(" for target "):]); ok && contTarget != "" {
+						if tail, ok := strings.CutPrefix(restAfterQuote, ".]\n"); ok && (tail == "" || strings.HasPrefix(tail, "\nSource \"")) {
+							cur := llm.GuidanceCursor{Target: contTarget, Path: path, SHA256: sha, Offset: off}
+							return tail, &cur, true
+						}
+					}
+				}
+			}
+			searchFrom = idx + 1
+		}
+		return "", nil, false
+	}
+	markerPrefix := fmt.Sprintf("\n[Source continues; use read_guidance with target %q, path %q, sha256 %q and offset ", target, path, sha)
+	const markerSuffix = " when the remainder is needed.]\n"
+	limit := min(len(body), totalBytes)
+	searchEnd := min(len(body), totalBytes+len(markerPrefix)-1)
+	for searchFrom := 0; searchFrom < limit; {
+		rel := strings.Index(body[searchFrom:searchEnd], markerPrefix)
+		if rel < 0 {
+			break
+		}
+		idx := searchFrom + rel
+		if idx >= totalBytes {
+			break
+		}
+		after := body[idx+len(markerPrefix):]
+		if end := strings.Index(after, markerSuffix); end > 0 {
+			if off, err := strconv.Atoi(after[:end]); err == nil && off == idx {
+				tail := after[end+len(markerSuffix):]
+				if tail == "" || strings.HasPrefix(tail, "\nSource \"") {
+					cur := llm.GuidanceCursor{Target: target, Path: path, SHA256: sha, Offset: off}
+					return tail, &cur, true
+				}
+			}
+		}
+		searchFrom = idx + 1
+	}
+	if tail, matched := matchComplete(); matched {
+		return tail, nil, true
+	}
+	return "", nil, false
+}
+
+func parseGuidanceMessage(content string) (parsedGuidanceMessage, bool) {
+	if errText, ok := strings.CutPrefix(content, guidanceUnavailablePrefix); ok {
+		return parsedGuidanceMessage{unavailable: true, unavailableErr: errText}, true
+	}
+	rest, ok := strings.CutPrefix(content, guidanceDirPrefix)
+	if !ok {
+		return parsedGuidanceMessage{}, false
+	}
+	scope, rest, ok := parseQuotedPrefix(rest)
+	if !ok || scope == "" {
+		return parsedGuidanceMessage{}, false
+	}
+	rest, ok = strings.CutPrefix(rest, "]\n"+guidanceSupersedeLine)
+	if !ok {
+		return parsedGuidanceMessage{}, false
+	}
+	var target string
+	hasTarget := false
+	if after, ok := strings.CutPrefix(rest, guidanceTargetPrefix); ok {
+		var ok2 bool
+		target, after, ok2 = parseQuotedPrefix(after)
+		if !ok2 || target == "" {
+			return parsedGuidanceMessage{}, false
+		}
+		after, ok2 = strings.CutPrefix(after, ".\n")
+		if !ok2 {
+			return parsedGuidanceMessage{}, false
+		}
+		rest = after
+		hasTarget = true
+	}
+	if rest == guidanceNoFilesLine {
+		return parsedGuidanceMessage{scope: scope, target: target, hasTarget: hasTarget}, true
+	}
+	var files []guidance.File
+	var offers []llm.GuidanceCursor
+	for rest != "" {
+		after, ok := strings.CutPrefix(rest, "\nSource ")
+		if !ok {
+			return parsedGuidanceMessage{}, false
+		}
+		path, after, ok := parseQuotedPrefix(after)
+		if !ok || path == "" {
+			return parsedGuidanceMessage{}, false
+		}
+		after, ok = strings.CutPrefix(after, ", SHA-256 ")
+		if !ok || len(after) < 64 {
+			return parsedGuidanceMessage{}, false
+		}
+		sha := after[:64]
+		if !isLowerHex64(sha) {
+			return parsedGuidanceMessage{}, false
+		}
+		after, ok = strings.CutPrefix(after[64:], ", total bytes ")
+		if !ok {
+			return parsedGuidanceMessage{}, false
+		}
+		colon := strings.Index(after, ":\n")
+		if colon <= 0 {
+			return parsedGuidanceMessage{}, false
+		}
+		totalBytes, err := strconv.Atoi(after[:colon])
+		if err != nil || totalBytes < 0 {
+			return parsedGuidanceMessage{}, false
+		}
+		body := after[colon+2:]
+		nextRest, offer, ok := consumeGuidancePreview(body, target, hasTarget, path, sha, totalBytes)
+		if !ok {
+			return parsedGuidanceMessage{}, false
+		}
+		files = append(files, guidance.File{
+			Path:   path,
+			Scope:  filepath.Dir(path),
+			SHA256: sha,
+			Bytes:  totalBytes,
+		})
+		if offer != nil {
+			offers = append(offers, *offer)
+		}
+		rest = nextRest
+	}
+	if len(files) == 0 {
+		return parsedGuidanceMessage{}, false
+	}
+	return parsedGuidanceMessage{
+		scope:     scope,
+		target:    target,
+		hasTarget: hasTarget,
+		files:     files,
+		offers:    offers,
+	}, true
+}
+
+func parseGuidanceChunk(content string) (target string, offer *llm.GuidanceCursor, ok bool) {
+	header, body, found := strings.Cut(content, "\n")
+	if !found {
+		return "", nil, false
+	}
+	rest, ok := strings.CutPrefix(header, guidanceChunkPrefix)
+	if !ok {
+		return "", nil, false
+	}
+	path, rest, ok := parseQuotedPrefix(rest)
+	if !ok || path == "" {
+		return "", nil, false
+	}
+	rest, ok = strings.CutPrefix(rest, " for target ")
+	if !ok {
+		return "", nil, false
+	}
+	target, rest, ok = parseQuotedPrefix(rest)
+	if !ok || target == "" {
+		return "", nil, false
+	}
+	rest, ok = strings.CutPrefix(rest, ", SHA-256 ")
+	if !ok || len(rest) < 64 {
+		return "", nil, false
+	}
+	sha := rest[:64]
+	if !isLowerHex64(sha) {
+		return "", nil, false
+	}
+	rest, ok = strings.CutPrefix(rest[64:], ", bytes [")
+	if !ok {
+		return "", nil, false
+	}
+	comma := strings.IndexByte(rest, ',')
+	if comma <= 0 {
+		return "", nil, false
+	}
+	offset, err := strconv.Atoi(rest[:comma])
+	if err != nil || offset < 0 {
+		return "", nil, false
+	}
+	rest = rest[comma+1:]
+	closeParen := strings.Index(rest, ") of ")
+	if closeParen <= 0 {
+		return "", nil, false
+	}
+	next, err := strconv.Atoi(rest[:closeParen])
+	if err != nil || next < offset {
+		return "", nil, false
+	}
+	rest = rest[closeParen+len(") of "):]
+	nextSep := strings.Index(rest, ", next=")
+	if nextSep <= 0 {
+		return "", nil, false
+	}
+	total, err := strconv.Atoi(rest[:nextSep])
+	if err != nil || total < next {
+		return "", nil, false
+	}
+	rest = rest[nextSep+len(", next="):]
+	moreSep := strings.Index(rest, ", more=")
+	if moreSep <= 0 {
+		return "", nil, false
+	}
+	nextRepeat, err := strconv.Atoi(rest[:moreSep])
+	if err != nil || nextRepeat != next {
+		return "", nil, false
+	}
+	rest = rest[moreSep+len(", more="):]
+	if !strings.HasSuffix(rest, "]") {
+		return "", nil, false
+	}
+	var more bool
+	switch rest[:len(rest)-1] {
+	case "true":
+		more = true
+	case "false":
+		more = false
+	default:
+		return "", nil, false
+	}
+	if more != (next < total) || len(body) != next-offset {
+		return "", nil, false
+	}
+	if more {
+		cur := llm.GuidanceCursor{Target: target, Path: path, SHA256: sha, Offset: next}
+		return target, &cur, true
+	}
+	return target, nil, true
+}
+
+// restoreHistory retains persisted guidance snapshots and chunks that belong to
+// the current trusted workspace, reconstructing rootStatus, rootKey, shown
+// scoped views, and continuation offers so unchanged guidance stays append-only
+// across turns and --resume. Guidance from other workspaces (for example after
+// --rebind-session) is omitted so stale foreign instructions never enter the
+// prompt.
+func (g *guidanceTurn) restoreHistory(msgs []llm.Message) []llm.Message {
+	out := make([]llm.Message, 0, len(msgs))
+	activeForeign := false
+	for _, m := range msgs {
+		switch m.Kind {
+		case guidanceMessageKind:
+			if m.Role != "user" {
+				continue
+			}
+			parsed, ok := parseGuidanceMessage(m.Content)
+			if !ok {
+				continue
+			}
+			if parsed.unavailable {
+				if activeForeign {
+					continue
+				}
+				g.changeRoot("error:"+parsed.unavailableErr, "")
+				m.GuidanceOffers = nil
+				out = append(out, m)
+				continue
+			}
+			if parsed.hasTarget == g.investigation {
+				continue
+			}
+			isRoot := !parsed.hasTarget || parsed.scope == parsed.target
+			if isRoot {
+				if parsed.scope != g.root {
+					activeForeign = true
+					continue
+				}
+				activeForeign = false
+				key := guidanceKey(parsed.files)
+				g.changeRoot(key, key)
+			} else {
+				if activeForeign || !guidanceContained(g.root, parsed.scope) || !guidanceContained(g.root, parsed.target) || filepath.Dir(parsed.target) != parsed.scope {
+					continue
+				}
+				view := guidanceViewFor(guidance.Snapshot{
+					Root:   g.root,
+					Target: parsed.target,
+					Files:  parsed.files,
+				})
+				if parsed.scope == g.root {
+					g.changeRoot(view.rootKey, view.rootKey)
+				} else {
+					g.shown[parsed.scope] = view
+				}
+			}
+			m.GuidanceOffers = parsed.offers
+			out = append(out, m)
+		case guidanceChunkKind:
+			target, offer, ok := parseGuidanceChunk(m.Content)
+			if ok && !activeForeign && guidanceContained(g.root, target) {
+				if offer != nil {
+					m.GuidanceOffers = []llm.GuidanceCursor{*offer}
+				} else {
+					m.GuidanceOffers = nil
+				}
+				out = append(out, m)
+				continue
+			}
+			if m.Role != "tool" {
+				continue
+			}
+			m.Content = guidanceOmittedChunkText
+			m.GuidanceOffers = nil
+			out = append(out, m)
+		default:
+			out = append(out, m)
+		}
 	}
 	return out
 }
@@ -145,7 +544,7 @@ func (g *guidanceTurn) resolveRoot(ctx context.Context) (guidance.Snapshot, erro
 
 func (g *guidanceTurn) rootGuidance(snapshot guidance.Snapshot, err error, preview int) llm.Message {
 	if err != nil {
-		return llm.Message{Role: "user", Kind: guidanceMessageKind, Content: "[harness project guidance] Workspace guidance is unavailable: " + err.Error()}
+		return llm.Message{Role: "user", Kind: guidanceMessageKind, Content: guidanceUnavailablePrefix + err.Error()}
 	}
 	return g.renderGuidance(snapshot, snapshot.Root, preview)
 }

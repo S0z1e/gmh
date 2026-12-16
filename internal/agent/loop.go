@@ -886,12 +886,17 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	}()
 
 	steps, hasCap := c.EffectiveMaxSteps()
+	guidanceState := c.newGuidanceTurn()
+	msgs := append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)
+	if guidanceState != nil {
+		msgs = guidanceState.restoreHistory(msgs)
+	}
 	t := &taskRun{
 		c:              c,
 		ctx:            ctx,
 		reviewIntent:   reviewIntent,
-		guidance:       c.newGuidanceTurn(),
-		msgs:           WithoutHistoricalGuidance(append([]llm.Message{{Role: "system", Content: c.System + verificationInstructions(c.Verification)}}, history...)),
+		guidance:       guidanceState,
+		msgs:           msgs,
 		warnOnDoomLoop: c.Headless && (c.ConfirmContinuation == nil || c.DenyInsteadOfPrompt),
 	}
 
