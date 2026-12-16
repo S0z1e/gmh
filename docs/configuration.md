@@ -160,6 +160,8 @@ the `providers` map. The `mode` field accepts `ask-for-approval`,
 `approve-for-me`, `full-access`, and the legacy values `suggest` and
 `auto`. The `-mode` flag takes precedence. Other top-level knobs include
 [`maxSteps`](#per-turn-step-limit) (per-turn agent step limit),
+[`maxFailedFixAttempts`](#failed-fix-attempt-limit) (consecutive failed
+tool attempts before the turn is blocked; default 3),
 `bashTimeoutSeconds`, `approvalTimeoutSeconds` (RPC dialogs only:
 approval, continuation, and question requests; default 300;
 `0` disables the dialog deadline while waits remain bounded by
@@ -214,6 +216,15 @@ An explicit `-max-steps 0` or `"maxSteps": 0` disables the step cap.
 In Go, constructing an `agent.Config` with `MaxSteps` set to zero selects
 the default of 50. A positive value sets the cap and a negative value
 disables it.
+
+## Failed-fix attempt limit
+
+`maxFailedFixAttempts` bounds consecutive failed tool attempts that
+prove no state change and have no successful rerun of the same
+invocation. Once the count reaches the limit, the turn is blocked
+(after one grace call). The default is 3 and the value must be at
+least 1. In Go, a zero `agent.Config.MaxFailedFixAttempts` selects the
+default.
 
 ## Declarative Shell Hooks
 

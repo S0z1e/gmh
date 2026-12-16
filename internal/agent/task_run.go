@@ -108,7 +108,7 @@ func (t *taskRun) receiveSteering(finishing bool, remainingCalls []llm.ToolCall,
 }
 
 func (t *taskRun) finishBlocked() (string, llm.Usage, error) {
-	blocked := fmt.Errorf("task blocked: %d tool attempts failed without proven state or result progress", MaxFailedFixAttempts)
+	blocked := fmt.Errorf("task blocked: %d tool attempts failed without proven state or result progress", t.c.maxFailedFixAttempts())
 	if t.ctx.Err() == nil {
 		graceText, graceUsage, graceErr := t.c.graceCall(t.ctx, t.msgs, blockedGracePrompt(blocked, t.c.progress.lastErrors), t.guidance)
 		t.c.addObservedUsage(&t.total, graceUsage)
@@ -128,7 +128,7 @@ func (t *taskRun) finishBlocked() (string, llm.Usage, error) {
 // been reached so async completions can either clear the block or settle before
 // reporting TerminalBlocked. Returns (true, err) when the turn must terminate.
 func (t *taskRun) drainIfBlocked(recollect bool) (bool, error) {
-	if t.c.progress.failures < MaxFailedFixAttempts {
+	if t.c.progress.failures < t.c.maxFailedFixAttempts() {
 		return false, nil
 	}
 	if len(t.pending) > 0 {
@@ -156,7 +156,7 @@ func (t *taskRun) drainIfBlocked(recollect bool) (bool, error) {
 			return true, err
 		}
 	}
-	if t.c.progress.failures >= MaxFailedFixAttempts && t.ctx.Err() == nil {
+	if t.c.progress.failures >= t.c.maxFailedFixAttempts() && t.ctx.Err() == nil {
 		_, _, err := t.finishBlocked()
 		return true, err
 	}
@@ -229,14 +229,14 @@ func (t *taskRun) settleNoToolCalls(assistant llm.Message, canContinue, collecte
 			_, _, _ = t.fail(TerminalAbort, err)
 			return true, false, err
 		}
-		if t.c.progress.failures >= MaxFailedFixAttempts {
+		if t.c.progress.failures >= t.c.maxFailedFixAttempts() {
 			_, _, err := t.finishBlocked()
 			return true, false, err
 		}
 		return false, false, nil
 	}
 
-	if t.c.progress.failures >= MaxFailedFixAttempts && t.ctx.Err() == nil {
+	if t.c.progress.failures >= t.c.maxFailedFixAttempts() && t.ctx.Err() == nil {
 		_, _, err := t.finishBlocked()
 		return true, false, err
 	}

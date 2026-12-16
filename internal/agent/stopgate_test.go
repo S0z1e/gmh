@@ -128,14 +128,21 @@ func TestThreeFailedFixAttemptsMarkBlocked(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("err = %v, want a blocked error", err)
 	}
-	if calls != MaxFailedFixAttempts+1 {
-		t.Fatalf("LLM calls = %d, want %d (three failed steps + one grace attempt)", calls, MaxFailedFixAttempts+1)
+	if calls != DefaultMaxFailedFixAttempts+1 {
+		t.Fatalf("LLM calls = %d, want %d (three failed steps + one grace attempt)", calls, DefaultMaxFailedFixAttempts+1)
 	}
 	if text != "" {
 		t.Fatalf("final text = %q, want empty (the grace call answered with a tool call, not text)", text)
 	}
 	if cfg.LastTerminalReason != TerminalBlocked {
 		t.Fatalf("LastTerminalReason = %q, want blocked", cfg.LastTerminalReason)
+	}
+	if got := cfg.maxFailedFixAttempts(); got != DefaultMaxFailedFixAttempts {
+		t.Fatalf("default maxFailedFixAttempts = %d, want %d", got, DefaultMaxFailedFixAttempts)
+	}
+	cfg.MaxFailedFixAttempts = 5
+	if got := cfg.maxFailedFixAttempts(); got != 5 {
+		t.Fatalf("configured maxFailedFixAttempts = %d, want 5", got)
 	}
 	blocked := false
 	for _, e := range events {

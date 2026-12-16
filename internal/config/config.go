@@ -219,6 +219,7 @@ type File struct {
 
 	Mode                         string               `json:"mode"`
 	MaxSteps                     *int                 `json:"maxSteps"`
+	MaxFailedFixAttempts         *int                 `json:"maxFailedFixAttempts"`
 	BashTimeoutSeconds           *int                 `json:"bashTimeoutSeconds"`
 	ApprovalTimeoutSeconds       *int                 `json:"approvalTimeoutSeconds"`
 	BashEnv                      []string             `json:"bashEnv"`
@@ -375,6 +376,7 @@ func Merge(dst, src *File) {
 	overrideString(&dst.TUITheme, src.TUITheme)
 
 	overridePtr(&dst.MaxSteps, src.MaxSteps)
+	overridePtr(&dst.MaxFailedFixAttempts, src.MaxFailedFixAttempts)
 	overridePtr(&dst.BashTimeoutSeconds, src.BashTimeoutSeconds)
 	overridePtr(&dst.ApprovalTimeoutSeconds, src.ApprovalTimeoutSeconds)
 	overridePtr(&dst.BgThresholdSeconds, src.BgThresholdSeconds)
@@ -699,6 +701,9 @@ func Validate(f *File) error {
 	}
 	if f.MaxSteps != nil && *f.MaxSteps < 0 {
 		return fmt.Errorf("maxSteps must be >= 0 (0 disables the step cap)")
+	}
+	if f.MaxFailedFixAttempts != nil && *f.MaxFailedFixAttempts < 1 {
+		return fmt.Errorf("maxFailedFixAttempts must be >= 1")
 	}
 	if f.BashTimeoutSeconds != nil && *f.BashTimeoutSeconds <= 0 {
 		return fmt.Errorf("bashTimeoutSeconds must be > 0")

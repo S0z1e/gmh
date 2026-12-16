@@ -616,6 +616,50 @@ func TestMaxStepsConfigParsingMergeAndValidation(t *testing.T) {
 	}
 }
 
+func TestMaxFailedFixAttemptsConfigParsingMergeAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	unsetPath := write(t, dir, "unset.json", `{}`)
+	unset, err := LoadExplicit(unsetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unset.MaxFailedFixAttempts != nil {
+		t.Fatalf("unset MaxFailedFixAttempts = %v, want nil", unset.MaxFailedFixAttempts)
+	}
+
+	setPath := write(t, dir, "set.json", `{"maxFailedFixAttempts": 5}`)
+	set, err := LoadExplicit(setPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if set.MaxFailedFixAttempts == nil || *set.MaxFailedFixAttempts != 5 {
+		t.Fatalf("set MaxFailedFixAttempts = %v, want 5", set.MaxFailedFixAttempts)
+	}
+
+	Merge(set, unset)
+	if set.MaxFailedFixAttempts == nil || *set.MaxFailedFixAttempts != 5 {
+		t.Fatalf("merging nil overwrote MaxFailedFixAttempts = %v, want 5", set.MaxFailedFixAttempts)
+	}
+	nullPath := write(t, dir, "null.json", `{"maxFailedFixAttempts": null}`)
+	nullCfg, err := LoadExplicit(nullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	Merge(set, nullCfg)
+	if set.MaxFailedFixAttempts == nil || *set.MaxFailedFixAttempts != 5 {
+		t.Fatalf("merging null overwrote MaxFailedFixAttempts = %v, want 5", set.MaxFailedFixAttempts)
+	}
+
+	for _, literal := range []string{"0", "-1"} {
+		t.Run(literal, func(t *testing.T) {
+			path := write(t, t.TempDir(), "config.json", fmt.Sprintf(`{"maxFailedFixAttempts": %s}`, literal))
+			if _, err := LoadExplicit(path); err == nil || !strings.Contains(err.Error(), "maxFailedFixAttempts must be >= 1") {
+				t.Fatalf("maxFailedFixAttempts %s error = %v, want %q", literal, err, "maxFailedFixAttempts must be >= 1")
+			}
+		})
+	}
+}
+
 func TestPromptCacheConfigInheritanceMergeAndValidation(t *testing.T) {
 	p := write(t, t.TempDir(), "c.json", `{
 		"defaultProvider": "inherit",

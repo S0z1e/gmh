@@ -81,6 +81,10 @@ type Config struct {
 	// transient failures (0 = default 4: the first attempt plus up
 	// to 3 retries; 1 = no retry).
 	MaxLLMAttempts int
+	// MaxFailedFixAttempts bounds consecutive failed tool attempts
+	// without proven state change or a successful rerun of a
+	// previously failing invocation (0 = default 3).
+	MaxFailedFixAttempts int
 	// DrainTimeout bounds how long drainPending waits for still-
 	// running background jobs when a turn would otherwise end
 	// (0 = default 30s). After the bound the turn ends with the
@@ -708,9 +712,10 @@ func (c *Config) drainPending(ctx context.Context, msgs []llm.Message, pending [
 // model forever.
 const MaxStopBlocks = 8
 
-// MaxFailedFixAttempts bounds failed tool attempts without proven state change
-// or a successful rerun of a previously failing invocation.
-const MaxFailedFixAttempts = 3
+// DefaultMaxFailedFixAttempts bounds failed tool attempts without proven state
+// change or a successful rerun of a previously failing invocation when
+// Config.MaxFailedFixAttempts is 0 (omitted).
+const DefaultMaxFailedFixAttempts = 3
 
 // maxLLMAttempts returns the per-step LLM attempt budget.
 func (c *Config) maxLLMAttempts() int {
@@ -718,6 +723,14 @@ func (c *Config) maxLLMAttempts() int {
 		return 4
 	}
 	return c.MaxLLMAttempts
+}
+
+// maxFailedFixAttempts returns the consecutive-failure budget.
+func (c *Config) maxFailedFixAttempts() int {
+	if c.MaxFailedFixAttempts <= 0 {
+		return DefaultMaxFailedFixAttempts
+	}
+	return c.MaxFailedFixAttempts
 }
 
 // retryDelay is the backoff before attempt `attempt+1`, after

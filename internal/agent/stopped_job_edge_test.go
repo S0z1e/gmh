@@ -139,7 +139,7 @@ func TestStoppedJobFinalResponseRespectsFailureCap(t *testing.T) {
 		func() string { waitStoppedJobFile(t, c, "ready"); return toolCallSSE("stop", "bash", stoppedJobStop) },
 		func() string { release(); <-c.Exec.Jobs()[0].Done(); return textSSE("looks done") },
 		func() string {
-			if c.progress.failures != MaxFailedFixAttempts {
+			if c.progress.failures != DefaultMaxFailedFixAttempts {
 				t.Fatalf("failures=%d", c.progress.failures)
 			}
 			return toolCallSSE("unexpected", "bash", `{"command":": > unexpected"}`)

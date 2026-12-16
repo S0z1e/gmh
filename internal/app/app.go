@@ -163,6 +163,13 @@ func resolveMaxSteps(param int, cfgVal *int) int {
 	return agent.DefaultMaxSteps
 }
 
+func resolveMaxFailedFixAttempts(cfgVal *int) int {
+	if cfgVal == nil {
+		return 0
+	}
+	return *cfgVal
+}
+
 func resolveSecondsSetting(flagVal int, flagZeroDisables bool, envName string, cfgVal *int, defaultVal, disableVal time.Duration) time.Duration {
 	parseNonNeg := func(secs int) (time.Duration, bool) {
 		if secs == 0 {
@@ -556,20 +563,21 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	promptCacheRetention, disablePromptCache := resolvePromptCacheConfig(rp.model, cfg)
 	a.ContextLimit = contextLimit
 	a.Cfg = &agent.Config{
-		Client:              &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg, contextLimit), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), PromptCacheRetention: promptCacheRetention, DisablePromptCache: disablePromptCache, Timeout: timeout, IdleTimeout: idle},
-		ProviderName:        rp.key,
-		ConfigPath:          p.ConfigPath,
-		Exec:                executor,
-		Tools:               a.allTools,
-		System:              system,
-		TraceRequests:       true,
-		Mode:                rp.mode,
-		MaxSteps:            resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
-		Session:             store,
-		Verification:        cfg.Verification,
-		DenyInsteadOfPrompt: resolveBoolSetting(p.DenyInsteadOfPrompt, "OPENAI_DENY_INSTEAD_OF_PROMPT", cfg.DenyInsteadOfPrompt),
-		Headless:            p.Headless,
-		ContextLimit:        contextLimit,
+		Client:               &llm.Client{BaseURL: rp.baseURL, APIKey: rp.apiKey, Provider: rp.name, Model: rp.model.ID, API: rp.apiMode, MaxTokens: resolveMaxTokens(rp.model, cfg, contextLimit), SamplingParams: rp.model.SamplingParams, Headers: rp.headers, Effort: rp.model.Effort, Thinking: rp.model.Thinking, PromptCacheKey: a.sessionID(), PromptCacheRetention: promptCacheRetention, DisablePromptCache: disablePromptCache, Timeout: timeout, IdleTimeout: idle},
+		ProviderName:         rp.key,
+		ConfigPath:           p.ConfigPath,
+		Exec:                 executor,
+		Tools:                a.allTools,
+		System:               system,
+		TraceRequests:        true,
+		Mode:                 rp.mode,
+		MaxSteps:             resolveMaxSteps(p.MaxSteps, cfg.MaxSteps),
+		MaxFailedFixAttempts: resolveMaxFailedFixAttempts(cfg.MaxFailedFixAttempts),
+		Session:              store,
+		Verification:         cfg.Verification,
+		DenyInsteadOfPrompt:  resolveBoolSetting(p.DenyInsteadOfPrompt, "OPENAI_DENY_INSTEAD_OF_PROMPT", cfg.DenyInsteadOfPrompt),
+		Headless:             p.Headless,
+		ContextLimit:         contextLimit,
 	}
 	a.TUITheme = os.Getenv("NOOK_TUI_THEME")
 	if a.TUITheme == "" {
