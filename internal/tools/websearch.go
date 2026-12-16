@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"nook/internal/buildinfo"
 )
 
 const WebSearchTool = "websearch"
@@ -486,7 +488,7 @@ func searchDuckDuckGo(ctx context.Context, client *http.Client, baseURL, query s
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; nookcode/1.0)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; "+buildinfo.UserAgent()+")")
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

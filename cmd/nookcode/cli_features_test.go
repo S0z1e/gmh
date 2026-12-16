@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"nook/internal/buildinfo"
 	"nook/internal/session"
 )
 
@@ -94,13 +95,13 @@ func TestPrintModePipedStdinAndJSONOutput(t *testing.T) {
 	})
 
 	t.Run("version_string_with_commit", func(t *testing.T) {
-		origVer, origCommit := version, commit
-		defer func() { version, commit = origVer, origCommit }()
-		version, commit = "v1.2.3", "abc1234"
+		origVer, origCommit := buildinfo.Version, buildinfo.Commit
+		defer func() { buildinfo.Version, buildinfo.Commit = origVer, origCommit }()
+		buildinfo.Version, buildinfo.Commit = "v1.2.3", "abc1234"
 		if got := versionString(); got != "nookcode v1.2.3 (abc1234)" {
 			t.Fatalf("versionString() = %q", got)
 		}
-		commit = ""
+		buildinfo.Commit = ""
 		if got := versionString(); got != "nookcode v1.2.3" {
 			t.Fatalf("versionString() = %q", got)
 		}

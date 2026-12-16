@@ -16,25 +16,20 @@ import (
 
 	"nook/internal/agent"
 	"nook/internal/app"
+	"nook/internal/buildinfo"
 	"nook/internal/input"
 	"nook/internal/llm"
 	"nook/internal/rpc"
 	"nook/internal/session"
 )
 
-// version and commit are set at release build time via -ldflags.
-var (
-	version = "dev"
-	commit  = ""
-)
-
 const maxPipedStdinBytes = 256 << 10
 
 func versionString() string {
-	if commit != "" {
-		return fmt.Sprintf("nookcode %s (%s)", version, commit)
+	if buildinfo.Commit != "" {
+		return fmt.Sprintf("nookcode %s (%s)", buildinfo.Version, buildinfo.Commit)
 	}
-	return "nookcode " + version
+	return "nookcode " + buildinfo.Version
 }
 
 func main() {
@@ -458,7 +453,7 @@ func askQuestionFromScanner(scanner *input.Lines) func(agent.QuestionRequest) (a
 func startupBanner(a *app.App) string {
 	stepsLimit, stepsLimited := a.EffectiveMaxSteps()
 	return fmt.Sprintf("nookcode %s  api=%s  model=%s  root=%s  mode=%s  max-steps=%s  session=%s",
-		version, a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
+		buildinfo.Version, a.Cfg.Client.API, a.Cfg.Client.Model, a.Root, a.Cfg.Mode, app.FormatMaxSteps(stepsLimit, stepsLimited), a.Store.ID)
 }
 
 func fatal(err error) {

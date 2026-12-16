@@ -40,9 +40,9 @@ func BuildGo(ctx context.Context, t Target, pkg, dest string) error {
 	return buildGoWithVersion(ctx, t, pkg, dest, "", "")
 }
 
-// BuildGoVersion returns a Build function that injects main.version (and the
-// current short git commit SHA when available) via -ldflags while keeping the
-// build trimmed and reproducible.
+// BuildGoVersion returns a Build function that injects buildinfo.Version (and
+// the current short git commit SHA when available) via -ldflags while keeping
+// the build trimmed and reproducible.
 func BuildGoVersion(version string) Build {
 	commit := gitShortCommit()
 	return func(ctx context.Context, t Target, pkg, dest string) error {
@@ -67,10 +67,10 @@ func gitShortCommit() string {
 func buildGoWithVersion(ctx context.Context, t Target, pkg, dest, version, commit string) error {
 	ldflags := "-s -w"
 	if version != "" {
-		ldflags += " -X main.version=" + version
+		ldflags += " -X nook/internal/buildinfo.Version=" + version
 	}
 	if commit != "" {
-		ldflags += " -X main.commit=" + commit
+		ldflags += " -X nook/internal/buildinfo.Commit=" + commit
 	}
 	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags="+ldflags, "-o", dest, pkg)
 	for _, v := range os.Environ() {

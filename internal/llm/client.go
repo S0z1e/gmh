@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"nook/internal/buildinfo"
 	"nook/internal/endpoint"
 )
 
@@ -410,6 +411,7 @@ func (c *Client) PostProvider(ctx context.Context, header http.Header, body []by
 		return nil, err
 	}
 	req.Header = header
+	req.Header.Set("User-Agent", buildinfo.UserAgent())
 	return c.httpClient().Do(req)
 }
 
@@ -584,6 +586,7 @@ func (c *Client) doPostHeaders(ctx context.Context, body []byte, headers map[str
 		suppressRequestTrace(ctx)
 		return nil, nil, err
 	}
+	req.Header.Set("User-Agent", buildinfo.UserAgent())
 	req.Header.Set("Content-Type", "application/json")
 	if withBearer {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
