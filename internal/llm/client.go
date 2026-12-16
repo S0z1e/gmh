@@ -140,6 +140,9 @@ type chatRequest struct {
 	// PromptCacheKey is the stable per-session routing hint for
 	// prefix caching (OpenAI chat completions). Empty omits it.
 	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	// PromptCacheRetention is an optional retention policy hint for
+	// prefix caching (e.g. "in_memory" or "24h"). Empty omits it.
+	PromptCacheRetention string `json:"prompt_cache_retention,omitempty"`
 }
 
 // streamOptions requests token usage in the final SSE chunk. Without
@@ -201,6 +204,12 @@ type responsesRequest struct {
 	// Reasoning carries the effort level for a reasoning model.
 	// Nil omits the field.
 	Reasoning *reasoningParams `json:"reasoning,omitempty"`
+	// PromptCacheKey is the stable per-session routing hint for
+	// prefix caching (OpenAI Responses API). Empty omits it.
+	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	// PromptCacheRetention is an optional retention policy hint for
+	// prefix caching (e.g. "in_memory" or "24h"). Empty omits it.
+	PromptCacheRetention string `json:"prompt_cache_retention,omitempty"`
 }
 
 // reasoningParams is the Responses API's reasoning object: only
@@ -296,13 +305,19 @@ type Client struct {
 	// connection is alive. 0 = DefaultIdleTimeout.
 	IdleTimeout time.Duration
 	// PromptCacheKey is a stable per-session routing hint for prefix
-	// caching: chat completions send it as prompt_cache_key, the
-	// session id, the same value on every request of the session.
-	// Empty omits the field. A gateway may strip or ignore it — it
-	// is a hint, not a guarantee — so cache wins are verified from
-	// usage.prompt_tokens_details.cached_tokens, never assumed.
+	// caching: chat completions and Responses requests send it as
+	// prompt_cache_key, the session id, the same value on every
+	// request of the session. Empty omits the field. A gateway may
+	// strip or ignore it — it is a hint, not a guarantee — so cache
+	// wins are verified from usage cached_tokens, never assumed.
 	// SamplingParams can never override it (see mergeSamplingParams).
 	PromptCacheKey string
+	// PromptCacheRetention is an optional retention policy hint for
+	// prefix caching (e.g. "in_memory" or "24h"): chat completions
+	// and Responses requests send it as prompt_cache_retention.
+	// Empty omits the field. SamplingParams can never override it
+	// (see mergeSamplingParams).
+	PromptCacheRetention string
 	// Headers are extra request headers from the config file
 	// (provider + model). Authorization, Content-Type, Accept and
 	// x-api-key are never taken from here: auth is the client's job.
@@ -688,7 +703,7 @@ func mergeSamplingParams(body []byte, params map[string]any) ([]byte, error) {
 		case "model", "messages", "tools", "tool_choice", "stream",
 			"stream_options", "max_tokens", "max_completion_tokens",
 			"max_output_tokens", "input", "instructions", "store", "system",
-			"prompt_cache_key":
+			"prompt_cache_key", "prompt_cache_retention":
 			continue
 		}
 		m[k] = v
@@ -779,7 +794,15 @@ func decodeTypedEvent(ctx context.Context, mode, data string, allowed map[string
 }
 
 func (c *Client) streamChat(ctx context.Context, messages []Message, tools []ToolDef, onText func(string), onDone func(Message, Usage), onThinking func(string)) error {
-	req := chatRequest{Model: c.Model, Messages: toChatWireMessages(messages), Tools: tools, Stream: true, StreamOptions: &streamOptions{IncludeUsage: true}, PromptCacheKey: c.PromptCacheKey}
+	req := chatRequest{
+		Model:                c.Model,
+		Messages:             toChatWireMessages(messages),
+		Tools:                tools,
+		Stream:               true,
+		StreamOptions:        &streamOptions{IncludeUsage: true},
+		PromptCacheKey:       c.PromptCacheKey,
+		PromptCacheRetention: c.PromptCacheRetention,
+	}
 	if c.MaxTokens > 0 {
 		req.MaxTokens = &c.MaxTokens
 	}
@@ -981,8 +1004,10 @@ func (c *Client) streamResponses(ctx context.Context, messages []Message, tools 
 	resp, cancel, err := c.postStreamRequest(ctx, responsesRequest{
 		Model: c.Model, Instructions: instructions, Input: input,
 		Tools: rtools, Stream: true, Store: false,
-		MaxOutputTokens: maxOutputTokensPtr(c.MaxTokens),
-		Reasoning:       reasoningForEffort(c.Effort),
+		MaxOutputTokens:      maxOutputTokensPtr(c.MaxTokens),
+		Reasoning:            reasoningForEffort(c.Effort),
+		PromptCacheKey:       c.PromptCacheKey,
+		PromptCacheRetention: c.PromptCacheRetention,
 	})
 	if err != nil {
 		return err

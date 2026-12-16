@@ -218,6 +218,57 @@ func TestStreamChatSendsPromptCacheKey(t *testing.T) {
 	}
 }
 
+// PromptCacheRetention is sent as prompt_cache_retention on chat completions
+// when set, omitted when empty, and never overridden by SamplingParams.
+func TestStreamChatSendsPromptCacheRetention(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, APIKey: "test-key", Model: "test-model", PromptCacheRetention: "24h"}
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body["prompt_cache_retention"] != "24h" {
+		t.Fatalf("prompt_cache_retention = %v, want 24h: %+v", body["prompt_cache_retention"], body)
+	}
+
+	// Unset retention omits the field entirely.
+	body = nil
+	c.PromptCacheRetention = ""
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["prompt_cache_retention"]; ok {
+		t.Fatalf("prompt_cache_retention must be absent when empty: %+v", body)
+	}
+
+	// SamplingParams must neither override nor inject prompt_cache_retention.
+	body = nil
+	c.SamplingParams = map[string]any{"prompt_cache_retention": "evil"}
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["prompt_cache_retention"]; ok {
+		t.Fatalf("sampling param must not inject prompt_cache_retention: %+v", body)
+	}
+
+	body = nil
+	c.PromptCacheRetention = "in_memory"
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body["prompt_cache_retention"] != "in_memory" {
+		t.Fatalf("prompt_cache_retention = %v, want in_memory: %+v", body["prompt_cache_retention"], body)
+	}
+}
+
 // Config headers are sent; auth and framing headers are never taken
 // from the config, or a stray Authorization would replace the real key.
 func TestStreamChatSendsConfigHeaders(t *testing.T) {

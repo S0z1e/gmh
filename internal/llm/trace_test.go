@@ -167,3 +167,67 @@ func TestRequestTraceUsageEventsAcrossAPIs(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestTraceCapturesCacheKeyHashOnResponses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"total_tokens\":105,\"input_tokens_details\":{\"cached_tokens\":80}}}}\n\n")
+	}))
+	defer srv.Close()
+
+	var traces []RequestTrace
+	ctx := WithRequestObserver(context.Background(), func(trace RequestTrace) { traces = append(traces, trace) })
+	c := &Client{
+		BaseURL:        srv.URL,
+		APIKey:         "secret-api-key",
+		Model:          "test-model",
+		API:            "responses",
+		PromptCacheKey: "secret-responses-session",
+	}
+	msgs := []Message{
+		{Role: "system", Content: "secret-system"},
+		{Role: "user", Content: "secret-user"},
+	}
+	call := func() {
+		t.Helper()
+		if _, _, err := c.Chat(ctx, msgs, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	call()
+	msgs = append(msgs, Message{Role: "assistant", Content: "secret-assistant"})
+	call()
+	c.PromptCacheRetention = "24h"
+	call()
+	c.PromptCacheKey = "another-responses-session"
+	call()
+	c.PromptCacheKey = ""
+	call()
+
+	wantKey1 := hashBytes([]byte(`"secret-responses-session"`))
+	wantKey2 := hashBytes([]byte(`"another-responses-session"`))
+
+	if traces[0].API != "responses" || traces[0].CacheKeyHash != wantKey1 || traces[0].Relation != "baseline" {
+		t.Fatalf("trace[0] = %+v, want responses with CacheKeyHash=%s baseline", traces[0], wantKey1)
+	}
+	if traces[1].CacheKeyHash != wantKey1 || traces[1].ScopeChanged || traces[1].Relation != "append" || traces[1].SharedMessages != 1 {
+		t.Fatalf("trace[1] = %+v, want same CacheKeyHash append shared=1", traces[1])
+	}
+	if traces[2].CacheKeyHash != wantKey1 || traces[2].ScopeChanged || !traces[2].SettingsChanged || traces[2].Relation != "identical" {
+		t.Fatalf("trace[2] = %+v, want retention change tracked as SettingsChanged without ScopeChanged", traces[2])
+	}
+	if traces[3].CacheKeyHash != wantKey2 || !traces[3].ScopeChanged || traces[3].Relation != "baseline" {
+		t.Fatalf("trace[3] = %+v, want new CacheKeyHash=%s ScopeChanged baseline", traces[3], wantKey2)
+	}
+	if traces[4].CacheKeyHash != "" || !traces[4].ScopeChanged || traces[4].Relation != "baseline" {
+		t.Fatalf("trace[4] = %+v, want empty CacheKeyHash ScopeChanged baseline", traces[4])
+	}
+
+	b, _ := json.Marshal(traces)
+	for _, secret := range []string{"secret-responses-session", "another-responses-session", "secret-system", "secret-user", "secret-assistant"} {
+		if strings.Contains(string(b), secret) {
+			t.Fatalf("trace leaked %s", secret)
+		}
+	}
+}

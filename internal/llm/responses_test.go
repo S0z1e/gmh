@@ -274,3 +274,77 @@ func TestResponsesPreservesOptionalToolParameters(t *testing.T) {
 		t.Fatalf("optional limit became required: %v", parameters)
 	}
 }
+
+// PromptCacheKey and PromptCacheRetention are sent on Responses requests when
+// set, omitted when empty, and never overridden by SamplingParams.
+func TestResponsesSendsPromptCacheKeyAndRetention(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n")
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		BaseURL:              srv.URL,
+		APIKey:               "test-key",
+		Model:                "test-model",
+		API:                  "responses",
+		PromptCacheKey:       "20261112-153000",
+		PromptCacheRetention: "24h",
+	}
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body["prompt_cache_key"] != "20261112-153000" {
+		t.Fatalf("prompt_cache_key = %v, want 20261112-153000: %+v", body["prompt_cache_key"], body)
+	}
+	if body["prompt_cache_retention"] != "24h" {
+		t.Fatalf("prompt_cache_retention = %v, want 24h: %+v", body["prompt_cache_retention"], body)
+	}
+
+	// Unset fields are omitted entirely.
+	body = nil
+	c.PromptCacheKey = ""
+	c.PromptCacheRetention = ""
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["prompt_cache_key"]; ok {
+		t.Fatalf("prompt_cache_key must be absent when empty: %+v", body)
+	}
+	if _, ok := body["prompt_cache_retention"]; ok {
+		t.Fatalf("prompt_cache_retention must be absent when empty: %+v", body)
+	}
+
+	// SamplingParams must never override or inject cache fields.
+	body = nil
+	c.SamplingParams = map[string]any{
+		"prompt_cache_key":       "evil-key",
+		"prompt_cache_retention": "evil-retention",
+	}
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := body["prompt_cache_key"]; ok {
+		t.Fatalf("sampling param must not inject prompt_cache_key: %+v", body)
+	}
+	if _, ok := body["prompt_cache_retention"]; ok {
+		t.Fatalf("sampling param must not inject prompt_cache_retention: %+v", body)
+	}
+
+	body = nil
+	c.PromptCacheKey = "20261112-153000"
+	c.PromptCacheRetention = "in_memory"
+	if err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, nil, func(m Message, u Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if body["prompt_cache_key"] != "20261112-153000" {
+		t.Fatalf("prompt_cache_key = %v, want 20261112-153000: %+v", body["prompt_cache_key"], body)
+	}
+	if body["prompt_cache_retention"] != "in_memory" {
+		t.Fatalf("prompt_cache_retention = %v, want in_memory: %+v", body["prompt_cache_retention"], body)
+	}
+}
