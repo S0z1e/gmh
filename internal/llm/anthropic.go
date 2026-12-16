@@ -12,11 +12,11 @@
 //     picks one header by host: x-api-key only for api.anthropic.com,
 //     Bearer only everywhere else. A gateway that reads the other
 //     header will 401 with a clear error, not silently.
-//   - history: system is a top-level string; assistant tool calls
-//     are tool_use content blocks; tool results are tool_result
-//     blocks inside a user message. Consecutive same-role messages
-//     merge into one, because Anthropic requires strict
-//     user/assistant alternation.
+//   - history: system is top-level structured text blocks (for prompt
+//     caching via cache_control); assistant tool calls are tool_use
+//     content blocks; tool results are tool_result blocks inside a user
+//     message. Consecutive same-role messages merge into one, because
+//     Anthropic requires strict user/assistant alternation.
 //   - reasoning: Agents-A1 emits thinking blocks before its answer.
 //     They are displayed separately and preserved as blocks for replay.
 //
@@ -64,10 +64,30 @@ func anthropicThinkingMode(model string) string {
 	return "enabled"
 }
 
+// maxAnthropicCacheBreakpoints is Anthropic's hard per-request cap on
+// cache_control markers across tools, system blocks, and messages.
+const maxAnthropicCacheBreakpoints = 4
+
+// anthropicCacheControl marks a prompt caching breakpoint on an Anthropic
+// Messages API tool, system block, or message content block.
+type anthropicCacheControl struct {
+	Type string `json:"type"`
+	TTL  string `json:"ttl,omitempty"`
+}
+
+// anthropicSystemBlock is one structured text block in Anthropic's top-level
+// system array.
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"`
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
 type anthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description"`
+	InputSchema  json.RawMessage        `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 // AnthropicContentBlock is a replayable Messages API block. Signatures and
@@ -85,7 +105,8 @@ type AnthropicContentBlock struct {
 	Content   string          `json:"content,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
 	// Source carries an image block's base64 payload.
-	Source *anthropicImageSource `json:"source,omitempty"`
+	Source       *anthropicImageSource  `json:"source,omitempty"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 func (b AnthropicContentBlock) MarshalJSON() ([]byte, error) {
@@ -111,12 +132,12 @@ type anthropicMessage struct {
 }
 
 type anthropicRequest struct {
-	Model     string             `json:"model"`
-	MaxTokens int                `json:"max_tokens"`
-	System    string             `json:"system,omitempty"`
-	Messages  []anthropicMessage `json:"messages"`
-	Tools     []anthropicTool    `json:"tools,omitempty"`
-	Stream    bool               `json:"stream"`
+	Model     string                 `json:"model"`
+	MaxTokens int                    `json:"max_tokens"`
+	System    []anthropicSystemBlock `json:"system,omitempty"`
+	Messages  []anthropicMessage     `json:"messages"`
+	Tools     []anthropicTool        `json:"tools,omitempty"`
+	Stream    bool                   `json:"stream"`
 	// Thinking enables extended thinking with a token budget.
 	// Nil omits the field (the provider default).
 	Thinking     *anthropicThinking `json:"thinking,omitempty"`
@@ -194,16 +215,16 @@ type anthropicUsage struct {
 	CacheReadInputTokens             int  `json:"cache_read_input_tokens"`
 }
 
-// toAnthropicMessages converts the shared Message history into an
-// Anthropic system string plus messages. System messages join into
-// one string; assistant tool calls become tool_use blocks; tool
-// results become tool_result blocks in a user message. Consecutive
-// messages with the same role merge into one, because Anthropic
-// requires strict user/assistant alternation. An empty tool result
-// becomes "(no output)": a tool_result block needs content, and the
-// placeholder says exactly what happened.
-func toAnthropicMessages(messages []Message) (string, []anthropicMessage) {
-	var system []string
+// toAnthropicMessages converts the shared Message history into structured
+// Anthropic system text blocks plus messages. Each non-empty system message
+// becomes one system text block; assistant tool calls become tool_use blocks;
+// tool results become tool_result blocks in a user message. Consecutive
+// messages with the same role merge into one, because Anthropic requires
+// strict user/assistant alternation. An empty tool result becomes
+// "(no output)": a tool_result block needs content, and the placeholder says
+// exactly what happened.
+func toAnthropicMessages(messages []Message) ([]anthropicSystemBlock, []anthropicMessage) {
+	var system []anthropicSystemBlock
 	var msgs []anthropicMessage
 	appendBlock := func(role string, b AnthropicContentBlock) {
 		if len(msgs) > 0 && msgs[len(msgs)-1].Role == role {
@@ -216,7 +237,7 @@ func toAnthropicMessages(messages []Message) (string, []anthropicMessage) {
 		switch m.Role {
 		case "system":
 			if m.Content != "" {
-				system = append(system, m.Content)
+				system = append(system, anthropicSystemBlock{Type: "text", Text: m.Content})
 			}
 		case "user":
 			// Images first, then the text: the same order as the
@@ -270,7 +291,7 @@ func toAnthropicMessages(messages []Message) (string, []anthropicMessage) {
 			})
 		}
 	}
-	return strings.Join(system, "\n"), msgs
+	return system, msgs
 }
 
 // Context hooks may rewrite shared text/tool fields. Retain opaque thinking
@@ -291,6 +312,7 @@ func anthropicReplayBlocks(m Message) []AnthropicContentBlock {
 	seen := map[string]bool{}
 	var blocks []AnthropicContentBlock
 	for _, b := range m.AnthropicContent {
+		b.CacheControl = nil
 		switch b.Type {
 		case "text":
 			if changedText {
@@ -347,6 +369,119 @@ func anthropicBearerAuth(baseURL string) bool {
 	return host != "api.anthropic.com" && !strings.HasSuffix(host, ".anthropic.com")
 }
 
+// anthropicCacheControl returns the cache_control payload for this client,
+// or nil when prompt caching is disabled. Only "1h" emits ttl; "" / "5m" and
+// non-Anthropic values (e.g. "24h", "in_memory") omit ttl to use Anthropic's
+// default 5m ephemeral cache without sending an invalid TTL.
+func (c *Client) anthropicCacheControl() *anthropicCacheControl {
+	if c.DisablePromptCache {
+		return nil
+	}
+	cc := &anthropicCacheControl{Type: "ephemeral"}
+	if strings.TrimSpace(c.PromptCacheRetention) == "1h" {
+		cc.TTL = "1h"
+	}
+	return cc
+}
+
+func copyAnthropicCacheControl(cc *anthropicCacheControl) *anthropicCacheControl {
+	if cc == nil {
+		return nil
+	}
+	cp := *cc
+	return &cp
+}
+
+// anthropicBlockCacheable reports whether a content block may legally carry
+// cache_control. Anthropic rejects cache_control on thinking,
+// redacted_thinking, and empty/whitespace-only text blocks.
+func anthropicBlockCacheable(b AnthropicContentBlock) bool {
+	switch b.Type {
+	case "text":
+		return strings.TrimSpace(b.Text) != ""
+	case "tool_use":
+		return true
+	case "tool_result":
+		return b.Content != ""
+	case "image":
+		return b.Source != nil && b.Source.Data != ""
+	default:
+		return false
+	}
+}
+
+// applyAnthropicCacheControl attaches up to maxAnthropicCacheBreakpoints (4)
+// prompt-caching breakpoints across tools, system blocks, and rolling
+// conversation messages:
+//  1. Last tool definition (caches the static tool catalog).
+//  2. Last non-blank system block (caches tools + system prompt).
+//  3. Last cacheable block in messages (writes the rolling cache entry).
+//  4. Last cacheable block in an earlier user/tool-result message when budget
+//     remains (anchors a direct read hit for the previous turn even across
+//     large multi-tool turns).
+func applyAnthropicCacheControl(req *anthropicRequest, cc *anthropicCacheControl) {
+	if req == nil || cc == nil {
+		return
+	}
+	for i := range req.Tools {
+		req.Tools[i].CacheControl = nil
+	}
+	for i := range req.System {
+		req.System[i].CacheControl = nil
+	}
+	for i := range req.Messages {
+		for j := range req.Messages[i].Content {
+			req.Messages[i].Content[j].CacheControl = nil
+		}
+	}
+
+	remaining := maxAnthropicCacheBreakpoints
+
+	if len(req.Tools) > 0 && remaining > 0 {
+		req.Tools[len(req.Tools)-1].CacheControl = copyAnthropicCacheControl(cc)
+		remaining--
+	}
+
+	for i := len(req.System) - 1; i >= 0 && remaining > 0; i-- {
+		if strings.TrimSpace(req.System[i].Text) != "" {
+			req.System[i].CacheControl = copyAnthropicCacheControl(cc)
+			remaining--
+			break
+		}
+	}
+
+	if remaining <= 0 || len(req.Messages) == 0 {
+		return
+	}
+
+	primaryMsg := -1
+	for i := len(req.Messages) - 1; i >= 0 && primaryMsg < 0; i-- {
+		for j := len(req.Messages[i].Content) - 1; j >= 0; j-- {
+			if anthropicBlockCacheable(req.Messages[i].Content[j]) {
+				req.Messages[i].Content[j].CacheControl = copyAnthropicCacheControl(cc)
+				primaryMsg = i
+				remaining--
+				break
+			}
+		}
+	}
+
+	if remaining <= 0 || primaryMsg <= 0 {
+		return
+	}
+	for i := primaryMsg - 1; i >= 0; i-- {
+		if req.Messages[i].Role != "user" {
+			continue
+		}
+		for j := len(req.Messages[i].Content) - 1; j >= 0; j-- {
+			if anthropicBlockCacheable(req.Messages[i].Content[j]) {
+				req.Messages[i].Content[j].CacheControl = copyAnthropicCacheControl(cc)
+				return
+			}
+		}
+	}
+}
+
 func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools []ToolDef, onText func(string), onDone func(Message, Usage), onThinking func(string)) error {
 	system, anthMsgs := toAnthropicMessages(messages)
 	var atools []anthropicTool
@@ -362,6 +497,7 @@ func (c *Client) streamAnthropic(ctx context.Context, messages []Message, tools 
 		Model: c.Model, MaxTokens: maxTokens, System: system,
 		Messages: anthMsgs, Tools: atools, Stream: true,
 	}
+	applyAnthropicCacheControl(&anthReq, c.anthropicCacheControl())
 	if c.Effort != "" {
 		mode := c.Thinking
 		if mode == "" {

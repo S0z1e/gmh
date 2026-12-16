@@ -313,11 +313,15 @@ type Client struct {
 	// SamplingParams can never override it (see mergeSamplingParams).
 	PromptCacheKey string
 	// PromptCacheRetention is an optional retention policy hint for
-	// prefix caching (e.g. "in_memory" or "24h"): chat completions
-	// and Responses requests send it as prompt_cache_retention.
+	// prefix caching (e.g. "in_memory" or "24h" for OpenAI; "1h" for
+	// Anthropic): chat completions and Responses requests send it as
+	// prompt_cache_retention; Anthropic maps "1h" to cache_control.ttl.
 	// Empty omits the field. SamplingParams can never override it
 	// (see mergeSamplingParams).
 	PromptCacheRetention string
+	// DisablePromptCache opts out of Anthropic explicit cache_control
+	// prompt-caching breakpoints (enabled by default in Anthropic mode).
+	DisablePromptCache bool
 	// Headers are extra request headers from the config file
 	// (provider + model). Authorization, Content-Type, Accept and
 	// x-api-key are never taken from here: auth is the client's job.

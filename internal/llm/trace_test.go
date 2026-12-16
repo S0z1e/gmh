@@ -231,3 +231,132 @@ func TestRequestTraceCapturesCacheKeyHashOnResponses(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestTraceAnthropicRollingCacheControlPreservesAppend(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":80,\"cache_creation_input_tokens\":10,\"output_tokens\":0}}}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n")
+		fmt.Fprint(w, "data: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer srv.Close()
+
+	var traces []RequestTrace
+	ctx := WithRequestObserver(context.Background(), func(trace RequestTrace) { traces = append(traces, trace) })
+	c := &Client{
+		BaseURL: srv.URL,
+		APIKey:  "secret-api-key",
+		Model:   "claude-sonnet-4-5",
+		API:     "anthropic",
+	}
+	tools := []ToolDef{
+		Tool("read", "read files", `{"type":"object","properties":{"path":{"type":"string"}}}`),
+	}
+	msgs := []Message{
+		{Role: "system", Content: "secret-system"},
+		{Role: "user", Content: "turn-0"},
+	}
+	call := func() {
+		t.Helper()
+		if _, _, err := c.Chat(ctx, msgs, tools, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Turn 0: baseline [user0]
+	call()
+
+	// Turn 1: append assistant(thinking+tool_use) + tool_result -> [user0, asst1, user2]
+	// Breakpoints move to user0 (secondary) and user2 (primary).
+	msgs = append(msgs,
+		Message{
+			Role: "assistant",
+			ToolCalls: []ToolCall{{
+				ID: "c1", Type: "function",
+				Function: FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`},
+			}},
+			AnthropicContent: []AnthropicContentBlock{
+				{Type: "thinking", Thinking: "secret-thought", Signature: "sig"},
+				{Type: "tool_use", ID: "c1", Name: "read", Input: json.RawMessage(`{"path":"a.go"}`)},
+			},
+		},
+		Message{Role: "tool", ToolCallID: "c1", Content: "result-1"},
+	)
+	call()
+
+	// Turn 2: append assistant(text) + user -> [user0, asst1, user2, asst3, user4]
+	// Rolling breakpoint leaves user0 completely; trace must still report pure append.
+	msgs = append(msgs,
+		Message{Role: "assistant", Content: "reply-1"},
+		Message{Role: "user", Content: "turn-2"},
+	)
+	call()
+
+	// Turn 3: append again so user2 also loses its cache_control marker.
+	msgs = append(msgs,
+		Message{Role: "assistant", Content: "reply-2"},
+		Message{Role: "user", Content: "turn-3"},
+	)
+	call()
+
+	// Turn 4: disable prompt cache on identical prefix — hashes for system/tools/messages
+	// must stay stable while wire RequestHash reflects the actual body difference.
+	c.DisablePromptCache = true
+	call()
+
+	// Turn 5: real mutation of an earlier message must still be caught as rewrite.
+	msgs[1].Content = "rewritten-turn-0"
+	call()
+
+	// Turn 6: real system mutation must still set SystemChanged.
+	msgs[0].Content = "changed-system"
+	call()
+
+	// Turn 7: real tool mutation must still set ToolsChanged.
+	tools[0].Function.Description = "changed-tool-desc"
+	call()
+
+	if traces[0].Relation != "baseline" || traces[0].SharedMessages != 0 {
+		t.Fatalf("trace[0] = %+v, want baseline shared=0", traces[0])
+	}
+	for _, tc := range []struct {
+		idx, wantShared int
+	}{{1, 1}, {2, 3}, {3, 5}} {
+		tr := traces[tc.idx]
+		if tr.Relation != "append" || tr.SharedMessages != tc.wantShared || tr.FirstChangedMessage != nil || tr.SystemChanged || tr.ToolsChanged || tr.ScopeChanged {
+			t.Fatalf("trace[%d] = %+v, want append shared=%d with no mutations", tc.idx, tr, tc.wantShared)
+		}
+	}
+	if traces[4].Relation != "identical" || traces[4].SharedMessages != 7 || traces[4].SystemChanged || traces[4].ToolsChanged || traces[4].RequestHash == traces[3].RequestHash {
+		t.Fatalf("trace[4] = %+v, want identical prefix with distinct wire RequestHash", traces[4])
+	}
+	if traces[5].Relation != "rewrite" || traces[5].FirstChangedMessage == nil || *traces[5].FirstChangedMessage != 0 {
+		t.Fatalf("trace[5] = %+v, want rewrite at message 0", traces[5])
+	}
+	if !traces[6].SystemChanged {
+		t.Fatalf("trace[6] = %+v, want SystemChanged=true", traces[6])
+	}
+	if !traces[7].ToolsChanged {
+		t.Fatalf("trace[7] = %+v, want ToolsChanged=true", traces[7])
+	}
+
+	// Verify traceRequest also handles backwards-compatible plain-string system
+	// prompts alongside structured system arrays without error.
+	cPlain := &Client{API: "anthropic", Model: "claude-sonnet-4-5"}
+	var compatTraces []RequestTrace
+	compatCtx := WithRequestObserver(context.Background(), func(tr RequestTrace) { compatTraces = append(compatTraces, tr) })
+	runRawTrace := func(body string) {
+		t.Helper()
+		ctx2, finish := startRequestTrace(compatCtx)
+		if err := cPlain.traceRequest(ctx2, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		finish(nil)
+	}
+	runRawTrace(`{"model":"m","system":"plain-sys","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+	runRawTrace(`{"model":"m","system":"plain-sys","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+	runRawTrace(`{"model":"m","system":"plain-sys-2","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}]}`)
+	if compatTraces[0].SystemHash == "" || compatTraces[1].SystemChanged || !compatTraces[2].SystemChanged {
+		t.Fatalf("plain string system compatibility broken: %+v", compatTraces)
+	}
+}

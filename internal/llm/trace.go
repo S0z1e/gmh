@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -156,6 +157,52 @@ func suppressRequestTrace(ctx context.Context) {
 		o.trace = RequestTrace{}
 	}
 }
+// stripAnthropicArrayCacheControl removes transient top-level cache_control
+// markers from a JSON array of Anthropic objects (tools, system blocks, or
+// message content blocks) and canonically re-encodes the array so moving a
+// rolling cache breakpoint does not alter prefix hashes. Non-array values
+// (such as a plain-string system prompt) are returned unchanged.
+func stripAnthropicArrayCacheControl(raw json.RawMessage) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return raw
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &items); err != nil {
+		return raw
+	}
+	for i := range items {
+		delete(items[i], "cache_control")
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+// stripAnthropicMessageCacheControl strips transient cache_control markers
+// from an Anthropic message's content blocks and canonically re-encodes the
+// message object so identical messages hash identically regardless of whether
+// they carried a rolling cache breakpoint.
+func stripAnthropicMessageCacheControl(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msg); err != nil || msg == nil {
+		return raw
+	}
+	if content, ok := msg["content"]; ok {
+		msg["content"] = stripAnthropicArrayCacheControl(content)
+	}
+	encoded, err := json.Marshal(msg)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
 func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	o, _ := ctx.Value(traceKey{}).(*requestObservation)
 	if o == nil {
@@ -171,7 +218,11 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	if key := fields["prompt_cache_key"]; len(key) > 0 {
 		t.CacheKeyHash = hashBytes(key)
 	}
-	t.ToolsHash = hashBytes(fields["tools"])
+	toolsRaw := fields["tools"]
+	if c.Mode() == "anthropic" {
+		toolsRaw = stripAnthropicArrayCacheControl(toolsRaw)
+	}
+	t.ToolsHash = hashBytes(toolsRaw)
 	var messages []json.RawMessage
 	messageField := "messages"
 	if c.Mode() == "responses" {
@@ -181,17 +232,24 @@ func (c *Client) traceRequest(ctx context.Context, body []byte) error {
 	var system []json.RawMessage
 	for _, key := range []string{"system", "instructions"} {
 		if value := fields[key]; len(value) > 0 {
+			if c.Mode() == "anthropic" && key == "system" {
+				value = stripAnthropicArrayCacheControl(value)
+			}
 			system = append(system, value)
 		}
 	}
 	for _, m := range messages {
-		t.MessageHashes = append(t.MessageHashes, hashBytes(m))
+		hashInput := m
+		if c.Mode() == "anthropic" {
+			hashInput = stripAnthropicMessageCacheControl(m)
+		}
+		t.MessageHashes = append(t.MessageHashes, hashBytes(hashInput))
 		var role struct {
 			Role string `json:"role"`
 		}
 		_ = json.Unmarshal(m, &role)
 		if role.Role == "system" || role.Role == "developer" {
-			system = append(system, m)
+			system = append(system, hashInput)
 		}
 	}
 	encodedSystem, _ := json.Marshal(system)
