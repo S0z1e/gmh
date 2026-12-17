@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The provider splits tool-call arguments across SSE deltas; the client
@@ -297,5 +298,89 @@ func TestStreamChatSendsConfigHeaders(t *testing.T) {
 	}
 	if gotKey != "" {
 		t.Fatalf("X-Api-Key = %q, want empty", gotKey)
+	}
+}
+
+func TestClientCloneCopiesConfigAndIsolatesTraceState(t *testing.T) {
+	if (*Client)(nil).Clone() != nil || (*Client)(nil).CloneWithCacheKey("k") != nil {
+		t.Fatal("nil Client clone should return nil")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	orig := &Client{
+		BaseURL:              srv.URL,
+		APIKey:               "secret",
+		Provider:             "prov",
+		Model:                "m1",
+		API:                  "chat",
+		MaxTokens:            4096,
+		SamplingParams:       map[string]any{"temperature": 0.2},
+		Thinking:             "adaptive",
+		Effort:               "high",
+		Timeout:              30 * time.Second,
+		IdleTimeout:          15 * time.Second,
+		PromptCacheKey:       "sess-parent",
+		PromptCacheRetention: "24h",
+		DisablePromptCache:   true,
+		Headers:              map[string]string{"X-Test": "1"},
+		HTTP:                 &http.Client{Timeout: 12 * time.Second},
+	}
+
+	// Step 1 on orig populates orig.previousTrace.
+	var origTraces []RequestTrace
+	ctxOrig := WithRequestObserver(context.Background(), func(tr RequestTrace) { origTraces = append(origTraces, tr) })
+	msgs1 := []Message{{Role: "system", Content: "sys"}, {Role: "user", Content: "turn 1"}}
+	if err := orig.Stream(ctxOrig, msgs1, nil, nil, func(Message, Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(origTraces) != 1 || origTraces[0].Relation != "baseline" {
+		t.Fatalf("orig step 1 trace = %+v", origTraces)
+	}
+
+	cloned := orig.CloneWithCacheKey("sess-parent:isolated")
+	if cloned == orig || cloned.HTTP == orig.HTTP {
+		t.Fatal("Clone must return distinct Client and http.Client pointers")
+	}
+	if cloned.BaseURL != orig.BaseURL || cloned.APIKey != orig.APIKey || cloned.Provider != orig.Provider ||
+		cloned.Model != orig.Model || cloned.API != orig.API || cloned.MaxTokens != orig.MaxTokens ||
+		cloned.Thinking != orig.Thinking || cloned.Effort != orig.Effort || cloned.Timeout != orig.Timeout ||
+		cloned.IdleTimeout != orig.IdleTimeout || cloned.PromptCacheRetention != orig.PromptCacheRetention ||
+		cloned.DisablePromptCache != orig.DisablePromptCache || cloned.PromptCacheKey != "sess-parent:isolated" ||
+		cloned.HTTP.Timeout != orig.HTTP.Timeout || cloned.Headers["X-Test"] != "1" || cloned.SamplingParams["temperature"] != 0.2 {
+		t.Fatalf("CloneWithCacheKey missed fields: got %+v", cloned)
+	}
+
+	// Mutating cloned maps/HTTP must not affect orig.
+	cloned.Headers["X-Test"] = "mutated"
+	cloned.SamplingParams["temperature"] = 0.9
+	cloned.HTTP.Timeout = time.Second
+	if orig.Headers["X-Test"] != "1" || orig.SamplingParams["temperature"] != 0.2 || orig.HTTP.Timeout != 12*time.Second {
+		t.Fatal("mutating cloned maps/HTTP mutated orig")
+	}
+
+	// Streaming an unrelated request on cloned must start with baseline (fresh previousTrace)
+	// and must NOT clobber orig's previousTrace.
+	var cloneTraces []RequestTrace
+	ctxClone := WithRequestObserver(context.Background(), func(tr RequestTrace) { cloneTraces = append(cloneTraces, tr) })
+	if err := cloned.Stream(ctxClone, []Message{{Role: "system", Content: "other"}, {Role: "user", Content: "isolated"}}, nil, nil, func(Message, Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(cloneTraces) != 1 || cloneTraces[0].Relation != "baseline" {
+		t.Fatalf("cloned trace did not start fresh baseline: %+v", cloneTraces)
+	}
+
+	// Step 2 on orig must still see Relation == "append" against Step 1.
+	msgs2 := append(msgs1, Message{Role: "assistant", Content: "ok"}, Message{Role: "user", Content: "turn 2"})
+	if err := orig.Stream(ctxOrig, msgs2, nil, nil, func(Message, Usage) {}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(origTraces) != 2 || origTraces[1].Relation != "append" || origTraces[1].SharedMessages != len(origTraces[0].MessageHashes) {
+		t.Fatalf("cloned request clobbered orig previousTrace: traces=%+v", origTraces)
 	}
 }

@@ -69,6 +69,17 @@ func (c *Config) approve(ctx context.Context, mode string, req ApprovalRequest, 
 	return ok, tools.AuditSourceReviewer, note, err
 }
 
+func approvalReviewCacheKey(baseKey string) string {
+	baseKey = strings.TrimSpace(baseKey)
+	if baseKey == "" {
+		return ""
+	}
+	if strings.HasSuffix(baseKey, ":approval-review") {
+		return baseKey
+	}
+	return baseKey + ":approval-review"
+}
+
 func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent approvalIntent, total *llm.Usage) (bool, string, error) {
 	if strings.TrimSpace(intent.Task) == "" {
 		return false, "Automatic review denied this call because the user task is missing.", nil
@@ -92,10 +103,14 @@ func (c *Config) reviewApproval(ctx context.Context, req ApprovalRequest, intent
 	reviewCtx, cancel := context.WithTimeout(ctx, reviewTimeout)
 	defer cancel()
 	var spent llm.Usage
-	client := c.Client
+	src := c.Client
 	if c.worker != nil {
-		client = c.worker.reviewer
+		src = c.worker.reviewer
 	}
+	if src == nil {
+		return false, "Automatic review could not reach a decision.", nil
+	}
+	client := src.CloneWithCacheKey(approvalReviewCacheKey(src.PromptCacheKey))
 	reviewCtx = c.requestContext(reviewCtx, "approval_review", 1, &spent)
 	msg, _, reviewErr := client.Chat(reviewCtx, []llm.Message{
 		{Role: "system", Content: reviewInstructions},

@@ -388,3 +388,157 @@ func TestSuggestApprovesNetworkAndPluginTools(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalReviewIsolatesPromptCacheAndTrace(t *testing.T) {
+	t.Run("chat_preserves_parent_trace_and_isolates_cache_key", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		root := t.TempDir()
+
+		var calls atomic.Int32
+		var reviewReq struct {
+			PromptCacheKey       string `json:"prompt_cache_key"`
+			PromptCacheRetention string `json:"prompt_cache_retention"`
+		}
+		var parentKeys []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			switch calls.Add(1) {
+			case 1:
+				var req struct {
+					PromptCacheKey string `json:"prompt_cache_key"`
+				}
+				_ = json.Unmarshal(body, &req)
+				parentKeys = append(parentKeys, req.PromptCacheKey)
+				fmt.Fprint(w, toolCallSSE("call-write", "write", `{"path":"out.txt","content":"hello"}`))
+			case 2:
+				_ = json.Unmarshal(body, &reviewReq)
+				fmt.Fprint(w, textSSE("APPROVE"))
+			default:
+				var req struct {
+					PromptCacheKey string `json:"prompt_cache_key"`
+				}
+				_ = json.Unmarshal(body, &req)
+				parentKeys = append(parentKeys, req.PromptCacheKey)
+				fmt.Fprint(w, textSSE("all done"))
+			}
+		}))
+		defer srv.Close()
+
+		store, err := session.Open("review-cache", session.OpenOptions{Workspace: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		var mainTraces []llm.RequestTrace
+		var reviewTraces []llm.RequestTrace
+		cfg := &Config{
+			Client: &llm.Client{
+				BaseURL:              srv.URL,
+				APIKey:               "fake",
+				Model:                "test",
+				API:                  "chat",
+				PromptCacheKey:       "sess-review-test",
+				PromptCacheRetention: "24h",
+			},
+			Exec:          &tools.Executor{Root: root},
+			Tools:         ToolDefs(),
+			System:        "main system",
+			Mode:          approvalmode.ApproveForMe,
+			Session:       store,
+			Headless:      true,
+			TraceRequests: true,
+			OnEvent: func(e Event) {
+				if e.Kind != EventLLMRequest || e.Request == nil {
+					return
+				}
+				if e.Operation == "approval_review" {
+					reviewTraces = append(reviewTraces, *e.Request)
+				} else {
+					mainTraces = append(mainTraces, *e.Request)
+				}
+			},
+		}
+
+		text, _, err := cfg.RunTask(context.Background(), nil, "Write hello to out.txt")
+		if err != nil || text != "all done" {
+			t.Fatalf("RunTask = (%q, %v)", text, err)
+		}
+		if reviewReq.PromptCacheKey != "sess-review-test:approval-review" {
+			t.Fatalf("review prompt_cache_key = %q, want %q", reviewReq.PromptCacheKey, "sess-review-test:approval-review")
+		}
+		if reviewReq.PromptCacheRetention != "24h" {
+			t.Fatalf("review prompt_cache_retention = %q, want 24h", reviewReq.PromptCacheRetention)
+		}
+		if len(parentKeys) != 2 || parentKeys[0] != "sess-review-test" || parentKeys[1] != "sess-review-test" {
+			t.Fatalf("parent prompt_cache_keys = %v, want [sess-review-test sess-review-test]", parentKeys)
+		}
+		if len(reviewTraces) != 1 || reviewTraces[0].Relation != "baseline" {
+			t.Fatalf("review traces = %+v, want 1 baseline", reviewTraces)
+		}
+		if len(mainTraces) != 2 {
+			t.Fatalf("main traces = %d, want 2: %+v", len(mainTraces), mainTraces)
+		}
+		if mainTraces[1].Relation != "append" || mainTraces[1].SharedMessages != len(mainTraces[0].MessageHashes) || mainTraces[1].SystemChanged || mainTraces[1].ToolsChanged {
+			t.Fatalf("approval_review clobbered main client previousTrace: step1=%+v step2=%+v", mainTraces[0], mainTraces[1])
+		}
+	})
+
+	t.Run("anthropic_propagates_disable_prompt_cache_and_retention", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			retention   string
+			disable     bool
+			wantCacheCC bool
+			wantTTL1h   bool
+		}{
+			{name: "disabled", retention: "1h", disable: true, wantCacheCC: false, wantTTL1h: false},
+			{name: "enabled_1h", retention: "1h", disable: false, wantCacheCC: true, wantTTL1h: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var reviewBody string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					b, _ := io.ReadAll(r.Body)
+					reviewBody = string(b)
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w,
+						"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n"+
+							"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"+
+							"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"APPROVE\"}}\n\n"+
+							"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"+
+							"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"+
+							"data: {\"type\":\"message_stop\"}\n\n",
+					)
+				}))
+				defer srv.Close()
+
+				cfg := &Config{
+					Client: &llm.Client{
+						BaseURL:              srv.URL,
+						APIKey:               "fake",
+						Model:                "claude-test",
+						API:                  "anthropic",
+						PromptCacheKey:       "sess-anth",
+						PromptCacheRetention: tc.retention,
+						DisablePromptCache:   tc.disable,
+					},
+					Exec: &tools.Executor{Root: t.TempDir()},
+				}
+				var usage llm.Usage
+				ok, _, err := cfg.reviewApproval(context.Background(), ApprovalRequest{ToolName: "write", Arguments: `{"path":"a.txt","content":"hi"}`}, approvalIntent{Task: "write a.txt"}, &usage)
+				if err != nil || !ok {
+					t.Fatalf("reviewApproval = (%v, %v)", ok, err)
+				}
+				if got := strings.Contains(reviewBody, `"cache_control"`); got != tc.wantCacheCC {
+					t.Fatalf("reviewBody cache_control present=%v, want %v:\n%s", got, tc.wantCacheCC, reviewBody)
+				}
+				if got := strings.Contains(reviewBody, `"ttl":"1h"`); got != tc.wantTTL1h {
+					t.Fatalf("reviewBody ttl=1h present=%v, want %v:\n%s", got, tc.wantTTL1h, reviewBody)
+				}
+			})
+		}
+	})
+}

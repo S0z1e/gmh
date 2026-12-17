@@ -330,6 +330,58 @@ type Client struct {
 	HTTP    *http.Client `json:"-"`
 }
 
+// Clone returns an independent copy of c with all configuration fields copied
+// and fresh request-trace state (zero traceMu, nil previousTrace). It avoids
+// copying sync.Mutex by value so derived clients (approval review, subagents)
+// never share or overwrite the parent's previousTrace.
+func (c *Client) Clone() *Client {
+	if c == nil {
+		return nil
+	}
+	out := &Client{
+		BaseURL:              c.BaseURL,
+		APIKey:               c.APIKey,
+		Provider:             c.Provider,
+		Model:                c.Model,
+		API:                  c.API,
+		MaxTokens:            c.MaxTokens,
+		Thinking:             c.Thinking,
+		Effort:               c.Effort,
+		Timeout:              c.Timeout,
+		IdleTimeout:          c.IdleTimeout,
+		PromptCacheKey:       c.PromptCacheKey,
+		PromptCacheRetention: c.PromptCacheRetention,
+		DisablePromptCache:   c.DisablePromptCache,
+	}
+	if len(c.SamplingParams) > 0 {
+		out.SamplingParams = make(map[string]any, len(c.SamplingParams))
+		for k, v := range c.SamplingParams {
+			out.SamplingParams[k] = v
+		}
+	}
+	if len(c.Headers) > 0 {
+		out.Headers = make(map[string]string, len(c.Headers))
+		for k, v := range c.Headers {
+			out.Headers[k] = v
+		}
+	}
+	if c.HTTP != nil {
+		copied := *c.HTTP
+		out.HTTP = &copied
+	}
+	return out
+}
+
+// CloneWithCacheKey returns an independent copy of c with PromptCacheKey set
+// to key and fresh request-trace state.
+func (c *Client) CloneWithCacheKey(key string) *Client {
+	out := c.Clone()
+	if out != nil {
+		out.PromptCacheKey = key
+	}
+	return out
+}
+
 // OutputTokenLimit reports the output reservation actually sent by this client.
 // Zero means the provider chooses its own limit.
 func (c *Client) OutputTokenLimit() int {

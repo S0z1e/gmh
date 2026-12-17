@@ -938,3 +938,118 @@ func TestInvestigationModelRequestHonorsDeclaredOutputCeiling(t *testing.T) {
 		t.Fatalf("text=%q calls=%d err=%v", text, len(*calls), err)
 	}
 }
+
+func TestInvestigationModelPropagatesPromptCacheConfigAndIsolatesKeys(t *testing.T) {
+	const models = `{"id":"reasoner","maxTokens":100,"input":["text"],"promptCacheRetention":"24h"},` +
+		`{"id":"reader-small","api":"anthropic-messages","maxTokens":40,"input":["text"],"promptCacheRetention":"1h","disablePromptCache":true}`
+	var childBodies []string
+	var reviewBody string
+	srv, calls := scriptedServer(t, func(i int, req scriptedRequest) (int, string) {
+		switch i {
+		case 0:
+			return 200, toolCallSSE("delegate", tools.DelegateTool, `{"task":"check git status","context":""}`)
+		case 1:
+			childBodies = append(childBodies, req.body)
+			return 200, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"gs1\",\"name\":\"git_status\",\"input\":{}}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n"
+		case 2:
+			reviewBody = req.body
+			return 200, textSSE("APPROVE")
+		case 3:
+			childBodies = append(childBodies, req.body)
+			return 200, "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":8}}}\n\n" +
+				"data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+				"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"status clean\"}}\n\n" +
+				"data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+				"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n" +
+				"data: {\"type\":\"message_stop\"}\n\n"
+		default:
+			return 200, textSSE("parent done")
+		}
+	})
+	c := &Config{Exec: &tools.Executor{Root: t.TempDir()}, Tools: ToolDefs(), Mode: approvalmode.ApproveForMe, TraceRequests: true}
+	if out, err := exec.Command("git", "-C", c.Exec.Root, "init", "-b", "cache-branch").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, out)
+	}
+	openSubtaskTestSession(t, c)
+	clearPriceEnv(t)
+	c.ProviderName = "active"
+	c.Client = &llm.Client{
+		API:                  "chat",
+		APIKey:               "parent-key",
+		Provider:             "active",
+		Model:                "reasoner",
+		BaseURL:              srv.URL,
+		MaxTokens:            100,
+		PromptCacheKey:       "sess-inv-parent",
+		PromptCacheRetention: "24h",
+	}
+	installInvestigationConfig(t, c.Exec.Root, globalConfig(providerJSON(srv.URL, "reader-small", models), ""), "")
+
+	// Verify resolveInvestigation propagates PromptCacheRetention and DisablePromptCache.
+	choice, err := c.resolveInvestigation()
+	if err != nil || choice.inherit || choice.client == nil {
+		t.Fatalf("resolveInvestigation = (%+v, %v)", choice, err)
+	}
+	if choice.client.PromptCacheRetention != "1h" || !choice.client.DisablePromptCache {
+		t.Fatalf("investigation client cache config = (retention=%q, disable=%v), want (1h, true)",
+			choice.client.PromptCacheRetention, choice.client.DisablePromptCache)
+	}
+
+	var parentTraces, childTraces, reviewTraces []llm.RequestTrace
+	c.OnEvent = func(e Event) {
+		if e.Kind != EventLLMRequest || e.Request == nil {
+			return
+		}
+		switch {
+		case e.Operation == "approval_review":
+			reviewTraces = append(reviewTraces, *e.Request)
+		case e.SubtaskID != "":
+			childTraces = append(childTraces, *e.Request)
+		default:
+			parentTraces = append(parentTraces, *e.Request)
+		}
+	}
+
+	text, _, err := c.Run(t.Context(), []llm.Message{{Role: "user", Content: "check repo status"}})
+	if err != nil || text != "parent done" || len(*calls) != 5 {
+		t.Fatalf("Run = (%q, calls=%d, err=%v)", text, len(*calls), err)
+	}
+
+	// Child ran with DisablePromptCache=true on Anthropic: zero cache_control markers.
+	if len(childBodies) != 2 {
+		t.Fatalf("childBodies = %d, want 2", len(childBodies))
+	}
+	for idx, b := range childBodies {
+		if strings.Contains(b, `"cache_control"`) {
+			t.Fatalf("child step %d emitted cache_control despite disablePromptCache=true:\n%s", idx, b)
+		}
+	}
+
+	// Worker approval_review used parent model with isolated :approval-review key and parent's 24h retention.
+	var reviewWire struct {
+		Model                string `json:"model"`
+		PromptCacheKey       string `json:"prompt_cache_key"`
+		PromptCacheRetention string `json:"prompt_cache_retention"`
+	}
+	if err := json.Unmarshal([]byte(reviewBody), &reviewWire); err != nil {
+		t.Fatalf("decode review body: %v", err)
+	}
+	if reviewWire.Model != "reasoner" || reviewWire.PromptCacheKey != "sess-inv-parent:approval-review" || reviewWire.PromptCacheRetention != "24h" {
+		t.Fatalf("worker approval_review wire = %+v, want (reasoner, sess-inv-parent:approval-review, 24h)", reviewWire)
+	}
+
+	// Child and parent traces both stayed append-only without cross-clobbering.
+	if len(reviewTraces) != 1 || reviewTraces[0].Relation != "baseline" {
+		t.Fatalf("reviewTraces = %+v, want 1 baseline", reviewTraces)
+	}
+	if len(childTraces) != 2 || childTraces[1].Relation != "append" || childTraces[1].SharedMessages != len(childTraces[0].MessageHashes) {
+		t.Fatalf("childTraces = %+v, want append across worker approval review", childTraces)
+	}
+	if len(parentTraces) != 2 || parentTraces[1].Relation != "append" || parentTraces[1].SharedMessages != len(parentTraces[0].MessageHashes) {
+		t.Fatalf("parentTraces = %+v, want append across investigation delegation", parentTraces)
+	}
+}

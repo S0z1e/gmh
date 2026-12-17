@@ -104,10 +104,12 @@ func (c *Config) resolveInvestigation() (investigationChoice, error) {
 	contextLimit := contextLimit(mdl, cfg)
 	maxTokens := ClampOutputLimit(outputLimit(mdl, cfg), contextLimit)
 	timeout, idle := modelTimeouts(mdl)
+	promptCacheRetention, disablePromptCache := resolveInvestigationPromptCache(mdl, cfg)
 	client := &llm.Client{
 		BaseURL: baseURL, APIKey: apiKey, Provider: provName, Model: mdl.ID, API: api,
 		MaxTokens: maxTokens, SamplingParams: cloneParams(mdl.SamplingParams), Headers: headers,
 		Effort: mdl.Effort, Thinking: mdl.Thinking, PromptCacheKey: c.Client.PromptCacheKey,
+		PromptCacheRetention: promptCacheRetention, DisablePromptCache: disablePromptCache,
 		Timeout: timeout, IdleTimeout: idle,
 	}
 	if c.Client.HTTP != nil {
@@ -188,26 +190,50 @@ func cloneParams(in map[string]any) map[string]any {
 	return out
 }
 
+func resolveInvestigationPromptCache(mdl config.Model, cfg *config.File) (retention string, disable bool) {
+	retention = mdl.PromptCacheRetention
+	if strings.TrimSpace(retention) == "" && cfg != nil {
+		retention = cfg.PromptCacheRetention
+	}
+	if norm, err := config.NormalizePromptCacheRetention(retention); err == nil {
+		retention = norm
+	}
+	if mdl.DisablePromptCache != nil {
+		disable = *mdl.DisablePromptCache
+	} else if cfg != nil && cfg.DisablePromptCache != nil {
+		disable = *cfg.DisablePromptCache
+	}
+	return retention, disable
+}
+
 func applyInvestigation(s *investigationSpec, parent *Config, choice investigationChoice) *Config {
 	if choice.inherit || s == nil {
 		return parent
 	}
-	s.Client = choice.client
-	s.Reviewer = parent.Client
+	parentKey := ""
+	if parent != nil && parent.Client != nil {
+		parentKey = parent.Client.PromptCacheKey
+	}
+	s.Client = choice.client.CloneWithCacheKey(subtaskCacheKey(parentKey, s.TranscriptID))
+	if parent != nil && parent.Client != nil {
+		s.Reviewer = parent.Client.CloneWithCacheKey(approvalReviewCacheKey(parentKey))
+	} else {
+		s.Reviewer = nil
+	}
 	s.SelectedModel = true
 	s.ContextLimit = choice.contextLimit
 	s.ImageInput = choice.imageInput
 	s.HTTPTimeout = nil
-	if choice.client != nil && choice.client.HTTP != nil {
-		timeout := choice.client.HTTP.Timeout
+	if s.Client != nil && s.Client.HTTP != nil {
+		timeout := s.Client.HTTP.Timeout
 		s.HTTPTimeout = &timeout
 	}
 	s.ReviewTimeout = nil
-	if parent.Client != nil && parent.Client.HTTP != nil {
+	if parent != nil && parent.Client != nil && parent.Client.HTTP != nil {
 		timeout := parent.Client.HTTP.Timeout
 		s.ReviewTimeout = &timeout
 	}
-	return &Config{Client: choice.client}
+	return &Config{Client: s.Client}
 }
 
 func (c *Config) finishUnavailable(ctx context.Context, store *session.Store, inv llm.ToolInvocation, choice investigationChoice, resolveErr error) (tools.ToolResult, error, error) {

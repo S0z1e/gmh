@@ -5,6 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -495,5 +499,90 @@ func TestDelegateTranscriptCreationFailureStopsParent(t *testing.T) {
 	_, bodies, err := runVerification(t, c, verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}))
 	if err == nil || !strings.Contains(err.Error(), "create subtask transcript") || c.LastTerminalReason != TerminalError || len(bodies) != 1 {
 		t.Fatalf("transcript failure: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
+	}
+}
+
+func TestSubtaskIsolatesPromptCacheAndPreservesParentTrace(t *testing.T) {
+	c := subtaskConfig(t)
+	c.TraceRequests = true
+	if err := os.WriteFile(filepath.Join(c.Exec.Root, "target.txt"), []byte("subtask-data\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(b))
+		w.Header().Set("Content-Type", "text/event-stream")
+		calls++
+		switch calls {
+		case 1:
+			fmt.Fprint(w, verificationTool(tools.DelegateTool, map[string]string{"task": "read target.txt", "context": ""}))
+		case 2:
+			fmt.Fprint(w, verificationTool("read", map[string]string{"path": "target.txt"}))
+		case 3:
+			fmt.Fprint(w, textSSE("child read subtask-data"))
+		default:
+			fmt.Fprint(w, textSSE("parent complete"))
+		}
+	}))
+	defer srv.Close()
+
+	c.Client = &llm.Client{
+		BaseURL:              srv.URL,
+		APIKey:               "fake",
+		Model:                "mock",
+		API:                  "chat",
+		PromptCacheKey:       "sess-parent",
+		PromptCacheRetention: "24h",
+	}
+	var parentTraces []llm.RequestTrace
+	var childTraces []llm.RequestTrace
+	c.OnEvent = func(e Event) {
+		if e.Kind != EventLLMRequest || e.Request == nil {
+			return
+		}
+		if e.SubtaskID != "" {
+			childTraces = append(childTraces, *e.Request)
+		} else {
+			parentTraces = append(parentTraces, *e.Request)
+		}
+	}
+
+	text, _, err := c.Run(context.Background(), []llm.Message{{Role: "user", Content: "delegate reading target.txt"}})
+	if err != nil || text != "parent complete" || len(bodies) != 4 {
+		t.Fatalf("Run = (%q, bodies=%d, err=%v)", text, len(bodies), err)
+	}
+
+	decodeCacheFields := func(raw string) (key, retention string) {
+		var req struct {
+			PromptCacheKey       string `json:"prompt_cache_key"`
+			PromptCacheRetention string `json:"prompt_cache_retention"`
+		}
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			t.Fatal(err)
+		}
+		return req.PromptCacheKey, req.PromptCacheRetention
+	}
+
+	parentKey1, parentRet1 := decodeCacheFields(bodies[0])
+	childKey1, childRet1 := decodeCacheFields(bodies[1])
+	childKey2, childRet2 := decodeCacheFields(bodies[2])
+	parentKey2, parentRet2 := decodeCacheFields(bodies[3])
+
+	if parentKey1 != "sess-parent" || parentKey2 != "sess-parent" || parentRet1 != "24h" || parentRet2 != "24h" {
+		t.Fatalf("parent cache fields unexpected: (%q,%q) (%q,%q)", parentKey1, parentRet1, parentKey2, parentRet2)
+	}
+	if !strings.HasPrefix(childKey1, "sess-parent:subtask-") || childKey1 == parentKey1 || childKey2 != childKey1 {
+		t.Fatalf("child cache keys not isolated or not stable across child steps: step1=%q step2=%q parent=%q", childKey1, childKey2, parentKey1)
+	}
+	if childRet1 != "24h" || childRet2 != "24h" {
+		t.Fatalf("child did not preserve PromptCacheRetention=24h: step1=%q step2=%q", childRet1, childRet2)
+	}
+	if len(childTraces) != 2 || childTraces[0].Relation != "baseline" || childTraces[1].Relation != "append" || childTraces[1].SharedMessages != len(childTraces[0].MessageHashes) {
+		t.Fatalf("child traces did not append cleanly: %+v", childTraces)
+	}
+	if len(parentTraces) != 2 || parentTraces[1].Relation != "append" || parentTraces[1].SharedMessages != len(parentTraces[0].MessageHashes) {
+		t.Fatalf("subtask clobbered parent previousTrace: %+v", parentTraces)
 	}
 }

@@ -63,7 +63,22 @@ func writableSubtaskTools(offered []llm.ToolDef) []llm.ToolDef {
 	return defs
 }
 
+func subtaskCacheKey(parentKey, childID string) string {
+	parentKey = strings.TrimSpace(parentKey)
+	childID = strings.TrimSpace(childID)
+	if parentKey == "" {
+		return ""
+	}
+	if childID == "" {
+		return parentKey + ":subtask"
+	}
+	return parentKey + ":" + childID
+}
+
 func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation, history []llm.Message, intent approvalIntent, wt *worktreeHandle) (*investigationSpec, error) {
+	if c.Client == nil {
+		return nil, errors.New("investigation requires a configured provider")
+	}
 	writable := wt != nil
 	steps := maxSubtaskSteps
 	offeredTools := investigationTools(c.Tools)
@@ -74,11 +89,13 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 	if limit, limited := c.EffectiveMaxSteps(); limited {
 		steps = min(steps, limit)
 	}
+	childClient := c.Client.CloneWithCacheKey(subtaskCacheKey(c.Client.PromptCacheKey, store.ID))
+	reviewerClient := c.Client.CloneWithCacheKey(approvalReviewCacheKey(c.Client.PromptCacheKey))
 	s := &investigationSpec{
 		Family: c.Session.OutputID(), TranscriptID: store.ID, Root: c.Exec.Root,
 		Writable: writable, SandboxBin: c.Exec.BwrapPath,
 		Sandbox: c.Exec.Sandbox, Untrusted: c.Exec.UntrustedWorkspace, ImageInput: c.Exec.ImageInput,
-		Client: c.Client, Tools: offeredTools, History: history, Invocation: inv, Intent: intent,
+		Client: childClient, Reviewer: reviewerClient, Tools: offeredTools, History: history, Invocation: inv, Intent: intent,
 		MaxSteps: steps, ContextLimit: c.ContextLimit, Attempts: c.MaxLLMAttempts,
 		Trace:    c.TraceRequests,
 		Headless: c.Headless, Deny: c.DenyInsteadOfPrompt, Doom: c.DoomLoopThreshold,
@@ -90,11 +107,11 @@ func (c *Config) investigationSpec(store *session.Store, inv llm.ToolInvocation,
 	if c.Exec.Guidance != nil {
 		s.GuidanceID = c.Exec.Guidance.FileID()
 	}
-	if c.Client == nil {
-		return nil, errors.New("investigation requires a configured provider")
-	}
 	if h := c.Client.HTTP; h != nil {
-		s.HTTPTimeout = &h.Timeout
+		timeout := h.Timeout
+		s.HTTPTimeout = &timeout
+		reviewTimeout := h.Timeout
+		s.ReviewTimeout = &reviewTimeout
 	}
 	if c.Exec.Plugins != nil {
 		reg, ok := c.Exec.Plugins.(*plugins.Registry)

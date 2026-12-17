@@ -189,12 +189,13 @@ func (p *investigationPeer) run(ctx context.Context, s *investigationSpec) (resu
 	if s.HTTPTimeout != nil {
 		s.Client.HTTP = &http.Client{Timeout: *s.HTTPTimeout, Transport: p}
 	}
-	p.reviewer = s.Client
 	if s.Reviewer != nil {
-		p.reviewer = s.Reviewer
+		p.reviewer = s.Reviewer.CloneWithCacheKey(approvalReviewCacheKey(s.Reviewer.PromptCacheKey))
 		if s.ReviewTimeout != nil {
 			p.reviewer.HTTP = &http.Client{Timeout: *s.ReviewTimeout, Transport: p}
 		}
+	} else {
+		p.reviewer = s.Client.CloneWithCacheKey(approvalReviewCacheKey(s.Client.PromptCacheKey))
 	}
 	defs := investigationTools(s.Tools)
 	prompt := investigationPrompt(defs)
