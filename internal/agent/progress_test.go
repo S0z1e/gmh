@@ -184,8 +184,28 @@ func TestFailureProgressToolFreeDrainRechecksBlocked(t *testing.T) {
 			}
 			calls = append(calls, budgetCall("pending", "bash", `{"command":"while [ ! -f release ]; do sleep 0.01; done; exit 1","background":true}`))
 			_, bodies, err := runVerification(t, c, budgetSSE("", calls, nil, true), textSSE("no more tools"), textSSE("blocked report"))
-			if err == nil || c.LastTerminalReason != TerminalBlocked || len(bodies) != 3 || strings.Contains(bodies[2], `"tools"`) {
-				t.Fatalf("ordinary request after failed drain: reason=%s requests=%d third=%s err=%v", c.LastTerminalReason, len(bodies), bodies[min(2, len(bodies)-1)], err)
+			if err == nil || c.LastTerminalReason != TerminalBlocked || len(bodies) != 3 {
+				t.Fatalf("unexpected outcome after failed drain: reason=%s requests=%d err=%v", c.LastTerminalReason, len(bodies), err)
+			}
+			var firstWire, graceWire struct {
+				Tools    json.RawMessage `json:"tools"`
+				Messages []llm.Message   `json:"messages"`
+			}
+			if jsonErr := json.Unmarshal([]byte(bodies[0]), &firstWire); jsonErr != nil {
+				t.Fatal(jsonErr)
+			}
+			if jsonErr := json.Unmarshal([]byte(bodies[2]), &graceWire); jsonErr != nil {
+				t.Fatal(jsonErr)
+			}
+			if len(firstWire.Tools) == 0 || string(firstWire.Tools) == "null" || string(firstWire.Tools) == "[]" || string(graceWire.Tools) != string(firstWire.Tools) {
+				t.Fatalf("grace request after failed drain altered tools: first=%s grace=%s", firstWire.Tools, graceWire.Tools)
+			}
+			if len(graceWire.Messages) == 0 {
+				t.Fatalf("grace request after failed drain had no messages: %s", bodies[2])
+			}
+			last := graceWire.Messages[len(graceWire.Messages)-1]
+			if last.Role != "user" || !strings.Contains(last.Content, "The task was blocked:") || !strings.Contains(last.Content, "Do not call any more tools") {
+				t.Fatalf("ordinary request after failed drain: reason=%s last=%+v third=%s", c.LastTerminalReason, last, bodies[2])
 			}
 		})
 	}
