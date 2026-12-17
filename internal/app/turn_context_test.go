@@ -131,13 +131,17 @@ func TestTurnContextCapturesModeChangedByHook(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot := req.Messages[len(req.Messages)-1].Content
-	if a.ToolMode() != agent.ToolModePlan || !strings.Contains(snapshot, "Tool mode: plan") || !strings.Contains(snapshot, agent.PlanModeReminder) || a.pendingReminder != "" {
+	if a.ToolMode() != agent.ToolModePlan || a.Cfg.ActiveToolMode() != agent.ToolModePlan || !strings.Contains(snapshot, "Tool mode: plan") || !strings.Contains(snapshot, agent.PlanModeReminder) || a.pendingReminder != "" {
 		t.Fatal("snapshot did not capture hook-selected mode and reminder")
 	}
+	hasWrite := false
 	for _, tool := range req.Tools {
 		if tool.Function.Name == "write" {
-			t.Fatal("plan snapshot sent with default tools")
+			hasWrite = true
 		}
+	}
+	if !hasWrite {
+		t.Fatal("plan mode should keep wire tool schemas immutable (write omitted)")
 	}
 }
 
@@ -507,5 +511,132 @@ func TestProjectGuidanceRebindWithoutContextHookAndUntrustedResume(t *testing.T)
 	lastBody := bodies[len(bodies)-1]
 	if strings.Contains(lastBody, "TRUSTED-ONLY-GUIDANCE") || !strings.Contains(lastBody, "[Earlier project guidance is unavailable in this workspace.]") {
 		t.Fatalf("untrusted resumed turn did not mask historical guidance: %s", lastBody)
+	}
+}
+
+func TestPlanModeTransitionsKeepWirePrefixImmutable(t *testing.T) {
+	for _, api := range []string{"chat", "responses", "anthropic"} {
+		t.Run(api, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("OPENAI_API_KEY", "fake")
+			root := t.TempDir()
+			writeMockProvider(t, root)
+			installPlanPlugin(t, root)
+			if err := os.WriteFile(filepath.Join(root, "readme.txt"), []byte("plan-mode-readable\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			step := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				step++
+				switch step {
+				case 1:
+					// Turn 1 (default mode): plain answer.
+					fmt.Fprint(w, wireTextSSE(api, "turn 1 default ok"))
+				case 2:
+					// Turn 2 (plan mode): model attempts forbidden write call -> must be denied without mutating fs.
+					fmt.Fprint(w, wireToolCallSSE(api, "call_write_plan", "write", `{"path":"forbidden.txt","content":"nope"}`))
+				case 3:
+					// Turn 2 step 2 (plan mode): model falls back to read-only read -> must succeed.
+					fmt.Fprint(w, wireToolCallSSE(api, "call_read_plan", "read", `{"path":"readme.txt"}`))
+				case 4:
+					// Turn 2 step 3 (plan mode): final text.
+					fmt.Fprint(w, wireTextSSE(api, "turn 2 plan ok"))
+				case 5:
+					// Turn 3 (back in default mode): write now succeeds.
+					fmt.Fprint(w, wireToolCallSSE(api, "call_write_default", "write", `{"path":"allowed.txt","content":"ok"}`))
+				default:
+					fmt.Fprint(w, wireTextSSE(api, "turn 3 default ok"))
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("OPENAI_BASE_URL", srv.URL)
+
+			a, err := Setup(Params{WorkspaceTrust: "trust", Root: root, API: api, Mode: "auto", MaxSteps: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = a.Store.Close() }()
+
+			var traces []llm.RequestTrace
+			var toolEnds []agent.Event
+			a.Cfg.OnEvent = func(e agent.Event) {
+				if e.Request != nil {
+					traces = append(traces, *e.Request)
+				}
+				if e.Kind == agent.EventToolEnd {
+					toolEnds = append(toolEnds, e)
+				}
+			}
+			r := &Runner{App: a, Print: func(string, ...any) {}}
+			ctx := context.Background()
+
+			// Turn 1: default mode.
+			r.Handle(ctx, "initial default turn")
+			if r.LastErr != nil {
+				t.Fatalf("turn 1 err=%v", r.LastErr)
+			}
+
+			// Enter plan mode via /plan and run Turn 2.
+			r.Handle(ctx, "/plan")
+			if a.ToolMode() != agent.ToolModePlan {
+				t.Fatalf("expected plan mode, got %q", a.ToolMode())
+			}
+			r.Handle(ctx, "explore in plan mode")
+			if r.LastErr != nil {
+				t.Fatalf("turn 2 err=%v", r.LastErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(root, "forbidden.txt")); !os.IsNotExist(statErr) {
+				t.Fatal("plan mode allowed write to create forbidden.txt")
+			}
+
+			// Exit plan mode via /execute and run Turn 3.
+			r.Handle(ctx, "/execute")
+			if a.ToolMode() != agent.ToolModeDefault {
+				t.Fatalf("expected default mode, got %q", a.ToolMode())
+			}
+			r.Handle(ctx, "apply in default mode")
+			if r.LastErr != nil {
+				t.Fatalf("turn 3 err=%v", r.LastErr)
+			}
+			if data, readErr := os.ReadFile(filepath.Join(root, "allowed.txt")); readErr != nil || string(data) != "ok" {
+				t.Fatalf("default mode write failed: data=%q err=%v", string(data), readErr)
+			}
+
+			// Verify tool execution outcomes: write denied in plan, read allowed in plan, write allowed in default.
+			if len(toolEnds) != 3 {
+				t.Fatalf("got %d tool ends, want 3: %+v", len(toolEnds), toolEnds)
+			}
+			if toolEnds[0].ToolName != "write" || toolEnds[0].ToolErr == nil || !strings.Contains(toolEnds[0].ToolOutput, "plan mode") {
+				t.Fatalf("expected plan-mode write denial, got %+v", toolEnds[0])
+			}
+			if toolEnds[1].ToolName != "read" || toolEnds[1].ToolErr != nil || !strings.Contains(toolEnds[1].ToolOutput, "plan-mode-readable") {
+				t.Fatalf("expected plan-mode read to succeed, got %+v", toolEnds[1])
+			}
+			if toolEnds[2].ToolName != "write" || toolEnds[2].ToolErr != nil {
+				t.Fatalf("expected default-mode write to succeed, got %+v", toolEnds[2])
+			}
+
+			// Verify every single wire request across default -> plan -> default kept SystemHash,
+			// ToolsHash, and append-only message prefix completely immutable.
+			if len(traces) != 6 {
+				t.Fatalf("got %d traces, want 6", len(traces))
+			}
+			for i := 1; i < len(traces); i++ {
+				if traces[i].SystemHash != traces[0].SystemHash || traces[i].SystemChanged {
+					t.Fatalf("trace[%d] changed SystemHash: got %q want %q", i, traces[i].SystemHash, traces[0].SystemHash)
+				}
+				if traces[i].ToolsHash != traces[0].ToolsHash || traces[i].ToolsChanged {
+					t.Fatalf("trace[%d] changed ToolsHash: got %q want %q", i, traces[i].ToolsHash, traces[0].ToolsHash)
+				}
+				if traces[i].Relation != "append" || traces[i].SharedMessages != len(traces[i-1].MessageHashes) {
+					t.Fatalf("trace[%d] broke append-only prefix: prev=%+v cur=%+v", i, traces[i-1], traces[i])
+				}
+			}
+		})
 	}
 }

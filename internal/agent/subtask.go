@@ -127,6 +127,13 @@ type delegation struct {
 	wt      *worktreeHandle
 }
 
+func isWritableDelegateArgs(argsJSON string) bool {
+	var args struct {
+		Writable bool `json:"writable"`
+	}
+	return json.Unmarshal([]byte(argsJSON), &args) == nil && args.Writable
+}
+
 func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent approvalIntent, total *llm.Usage) (res tools.ToolResult, background *delegation, stopParent, toolErr error) {
 	if c.Session == nil || c.Exec == nil {
 		return res, nil, nil, errors.New("delegation requires a workspace and a parent session")
@@ -144,7 +151,7 @@ func (c *Config) delegate(ctx context.Context, inv llm.ToolInvocation, intent ap
 	if args.KeepWorktree && !args.Writable {
 		return res, nil, nil, errors.New("keep_worktree requires writable=true")
 	}
-	if args.Writable && !toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash") {
+	if args.Writable && (c.ActiveToolMode() == ToolModePlan || (!toolOffered(c.Tools, "write") && !toolOffered(c.Tools, "edit") && !toolOffered(c.Tools, "bash"))) {
 		return res, nil, nil, errors.New("writable delegation is not available in read-only mode")
 	}
 	if args.Background && c.background != nil && c.background.pending >= maxBackgroundSubtasks {

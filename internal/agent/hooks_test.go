@@ -378,3 +378,88 @@ func TestUnavailableToolsNeverReachHooksOrApproval(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanModeRefusesMutatingToolsAtExecutionTime(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      string
+		wantInObs string
+	}{
+		{"write", `{"path":"blocked.txt","content":"nope"}`, "not available in plan mode"},
+		{"edit", `{"path":"existing.txt","oldText":"old","newText":"new"}`, "not available in plan mode"},
+		{"apply_patch", `{"patch":"*** Begin Patch\n*** Add File: p.txt\n+hi\n*** End Patch"}`, "not available in plan mode"},
+		{"bash", `{"command":"touch ran.txt"}`, "not available in plan mode"},
+		{tools.DelegateTool, `{"task":"edit files","context":"","writable":true}`, "Writable delegation is not available in plan mode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "existing.txt"), []byte("old\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hooks := &fakePluginRunner{}
+			asks := 0
+			// Keep full ToolDefs() immutable on c.Tools while enforcing ToolModePlan.
+			cfg := &Config{
+				Client:   &llm.Client{APIKey: "test", Model: "test", API: "chat"},
+				Exec:     &tools.Executor{Root: root, Plugins: hooks},
+				Tools:    ToolDefs(),
+				Mode:     "suggest",
+				ToolMode: ToolModePlan,
+				MaxSteps: 3,
+				Ask:      func(ApprovalRequest) (bool, error) { asks++; return true, nil },
+			}
+			events, secondBody := runTwoTurns(t, cfg, toolCallSSE("plan_denied", tc.name, tc.args))
+			if hooks.callCalls != 0 || asks != 0 {
+				t.Fatalf("plan-blocked tool %s reached hooks=%d approvals=%d", tc.name, hooks.callCalls, asks)
+			}
+			if !strings.Contains(secondBody, tc.wantInObs) {
+				t.Fatalf("model did not receive plan-mode denial %q in body:\n%s", tc.wantInObs, secondBody)
+			}
+			// Verify no filesystem side effects occurred.
+			if _, err := os.Stat(filepath.Join(root, "blocked.txt")); !os.IsNotExist(err) {
+				t.Fatalf("plan-blocked write created blocked.txt")
+			}
+			if _, err := os.Stat(filepath.Join(root, "p.txt")); !os.IsNotExist(err) {
+				t.Fatalf("plan-blocked apply_patch created p.txt")
+			}
+			if _, err := os.Stat(filepath.Join(root, "ran.txt")); !os.IsNotExist(err) {
+				t.Fatalf("plan-blocked bash created ran.txt")
+			}
+			if got, err := os.ReadFile(filepath.Join(root, "existing.txt")); err != nil || string(got) != "old\n" {
+				t.Fatalf("existing.txt mutated: %q err=%v", string(got), err)
+			}
+			var refused *Event
+			for i := range events {
+				if events[i].Kind == EventToolEnd && events[i].ToolName == tc.name {
+					refused = &events[i]
+				}
+			}
+			if refused == nil || refused.ToolErr == nil {
+				t.Fatalf("expected EventToolEnd with ToolErr for plan-blocked %s, got %+v", tc.name, refused)
+			}
+		})
+	}
+
+	// Read-only tools still execute cleanly in plan mode with full ToolDefs().
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "notes.txt"), []byte("plan-readable\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		Client:   &llm.Client{APIKey: "test", Model: "test", API: "chat"},
+		Exec:     &tools.Executor{Root: root},
+		Tools:    ToolDefs(),
+		Mode:     "auto",
+		ToolMode: ToolModePlan,
+		MaxSteps: 3,
+	}
+	events, secondBody := runTwoTurns(t, cfg, toolCallSSE("plan_read", "read", `{"path":"notes.txt"}`))
+	if !strings.Contains(secondBody, "plan-readable") {
+		t.Fatalf("read failed in plan mode; secondBody=%s", secondBody)
+	}
+	for _, e := range events {
+		if e.Kind == EventToolEnd && e.ToolName == "read" && e.ToolErr != nil {
+			t.Fatalf("read returned unexpected error in plan mode: %v", e.ToolErr)
+		}
+	}
+}

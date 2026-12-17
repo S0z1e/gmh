@@ -196,10 +196,22 @@ func TestWritableDelegateApprovalAndPlanMode(t *testing.T) {
 		t.Fatal("writable delegate should not require approval in auto mode")
 	}
 
-	// In plan mode (no write/edit/bash tools), writable delegation must be rejected.
-	c.Tools = ToolsForMode(ToolModePlan, ToolDefs())
+	// In plan mode with immutable Tools on the wire, writable delegation must still be rejected.
+	c.ToolMode = ToolModePlan
 	openSubtaskTestSession(t, c)
 	_, _, _, err := c.delegate(context.Background(), llm.ToolInvocation{
+		ID:        "inv-plan-mode",
+		ToolName:  tools.DelegateTool,
+		Arguments: `{"task":"edit","context":"","writable":true}`,
+	}, approvalIntent{}, &llm.Usage{})
+	if err == nil || !strings.Contains(err.Error(), "read-only mode") {
+		t.Fatalf("expected read-only mode rejection with ToolModePlan, got: %v", err)
+	}
+
+	// Also when a caller explicitly filters Tools to read-only.
+	c.ToolMode = ToolModeDefault
+	c.Tools = ToolsForMode(ToolModePlan, ToolDefs())
+	_, _, _, err = c.delegate(context.Background(), llm.ToolInvocation{
 		ID:        "inv-plan",
 		ToolName:  tools.DelegateTool,
 		Arguments: `{"task":"edit","context":"","writable":true}`,

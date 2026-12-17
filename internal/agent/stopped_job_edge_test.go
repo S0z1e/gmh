@@ -151,12 +151,21 @@ func TestStoppedJobFinalResponseRespectsFailureCap(t *testing.T) {
 	if len(reqs) < 4 {
 		t.Fatalf("expected grace request, requests=%d err=%v", len(reqs), err)
 	}
-	var wire struct{ Tools []any }
-	if jsonErr := json.Unmarshal([]byte(reqs[3]), &wire); jsonErr != nil {
+	var firstWire, graceWire struct {
+		Tools    []any         `json:"tools"`
+		Messages []llm.Message `json:"messages"`
+	}
+	if jsonErr := json.Unmarshal([]byte(reqs[0]), &firstWire); jsonErr != nil {
 		t.Fatal(jsonErr)
 	}
-	if len(wire.Tools) != 0 {
-		t.Errorf("request after failure cap exposed %d tools", len(wire.Tools))
+	if jsonErr := json.Unmarshal([]byte(reqs[3]), &graceWire); jsonErr != nil {
+		t.Fatal(jsonErr)
+	}
+	if len(graceWire.Tools) != len(firstWire.Tools) {
+		t.Errorf("grace request after failure cap changed tools count: got %d, want %d", len(graceWire.Tools), len(firstWire.Tools))
+	}
+	if len(graceWire.Messages) == 0 || !strings.Contains(graceWire.Messages[len(graceWire.Messages)-1].Content, "Do not call any more tools") {
+		t.Errorf("grace request after failure cap missing no-tools closing instruction: %+v", graceWire.Messages)
 	}
 	if c.LastTerminalReason != TerminalBlocked {
 		t.Errorf("terminal=%s err=%v", c.LastTerminalReason, err)

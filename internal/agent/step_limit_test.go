@@ -41,7 +41,9 @@ func startFreshToolStepServer(t *testing.T, root string, toolSteps int, finalTex
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		n := int(calls.Add(1))
-		if len(req.Tools) > 0 && n <= toolSteps {
+		isGrace := len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "user" &&
+			strings.Contains(req.Messages[len(req.Messages)-1].Content, "Do not call any more tools")
+		if len(req.Tools) > 0 && !isGrace && n <= toolSteps {
 			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_%d\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"work.txt\\\",\\\"offset\\\":%d}\"}}]}}]}\n\n", n, n)
 			fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n")
 			fmt.Fprint(w, "data: [DONE]\n\n")
@@ -102,8 +104,8 @@ func TestRunDefaultStepLimitEnforced(t *testing.T) {
 	if len(*requests) != DefaultMaxSteps+1 {
 		t.Fatalf("recorded requests = %d, want %d", len(*requests), DefaultMaxSteps+1)
 	}
-	if len((*requests)[DefaultMaxSteps].Tools) != 0 {
-		t.Fatalf("grace request exposed %d tools, want 0 (tool-free summary)", len((*requests)[DefaultMaxSteps].Tools))
+	if len((*requests)[DefaultMaxSteps].Tools) != len((*requests)[0].Tools) {
+		t.Fatalf("grace request exposed %d tools, want %d (immutable tools schema)", len((*requests)[DefaultMaxSteps].Tools), len((*requests)[0].Tools))
 	}
 }
 
@@ -158,8 +160,8 @@ func TestRunPositiveStepLimitOverridesDefault(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len((*requests)[3].Tools) != 0 {
-			t.Fatalf("grace request exposed tools: %d", len((*requests)[3].Tools))
+		if len((*requests)[3].Tools) != len((*requests)[0].Tools) {
+			t.Fatalf("grace request exposed %d tools, want %d (immutable tools schema)", len((*requests)[3].Tools), len((*requests)[0].Tools))
 		}
 	})
 }

@@ -4,19 +4,19 @@ import (
 	"nook/internal/llm"
 )
 
-// ToolMode is the loop's active tool set. It is NOT Config.Mode, the
-// approval mode: a tool mode says which tools
-// the model is offered, an approval mode says whether write/edit/bash
-// ask first. The two are independent — plan mode still asks, in the
-// modes where anything needs asking at all.
+// ToolMode is the loop's active tool policy. It is NOT Config.Mode, the
+// approval mode: a tool mode says which tools may execute, an approval mode
+// says whether allowed mutating tools ask first. The two are independent —
+// plan mode still applies approval rules to any allowed tool that needs asking.
 type ToolMode string
 
 const (
-	// ToolModeDefault offers every tool: the nine built-ins plus
-	// all plugin tools.
+	// ToolModeDefault allows every offered tool: all built-ins, plugin tools,
+	// and MCP tools.
 	ToolModeDefault ToolMode = "default"
-	// ToolModePlan is read-only exploration: the workspace-writing
-	// tools are removed, so the model can only look and write a plan.
+	// ToolModePlan is read-only exploration: workspace-writing tools are blocked
+	// at execution time while keeping the wire tool schema list immutable for
+	// prompt KV cache stability.
 	ToolModePlan ToolMode = "plan"
 )
 
@@ -26,10 +26,10 @@ func (m ToolMode) Valid() bool {
 	return m == ToolModeDefault || m == ToolModePlan
 }
 
-// planDroppedTools are the built-in tools plan mode removes: the
+// planDroppedTools are the built-in tools plan mode blocks: the
 // ones that write outside a plugin's jailed data dir. A plugin tool
 // can never be one of these names (registration rejects collisions
-// with built-ins), so filtering by name is exact.
+// with built-ins), so matching by name is exact.
 var planDroppedTools = map[string]bool{
 	"write":       true,
 	"edit":        true,
@@ -37,10 +37,24 @@ var planDroppedTools = map[string]bool{
 	"bash":        true,
 }
 
-// ToolsForMode returns the tools offered in mode m, as a new slice
-// (all is never modified). Plan mode drops write/edit/bash; plugin
-// tools are always kept — they run JS only, jailed to their own data
+// ToolAllowedInMode reports whether tool name may execute in mode m.
+// Plan mode blocks workspace-mutating built-ins (write, edit, apply_patch,
+// bash) while allowing read-only built-ins, jailed plugin tools, and MCP tools.
+func ToolAllowedInMode(m ToolMode, name string) bool {
+	if m != ToolModePlan {
+		return true
+	}
+	return !planDroppedTools[name]
+}
+
+// ToolsForMode returns the tools allowed in mode m, as a new slice
+// (all is never modified). Plan mode drops write/edit/apply_patch/bash;
+// plugin tools are always kept — they run JS only, jailed to their own data
 // dir, and the plan plugin needs to write its state there.
+//
+// Callers that want prompt-cache stability across mode switches keep the full
+// tool list on Config.Tools and set Config.ToolMode so disallowed tools are
+// enforced at execution time via ToolAllowedInMode.
 func ToolsForMode(m ToolMode, all []llm.ToolDef) []llm.ToolDef {
 	if m != ToolModePlan {
 		out := make([]llm.ToolDef, len(all))
@@ -49,7 +63,7 @@ func ToolsForMode(m ToolMode, all []llm.ToolDef) []llm.ToolDef {
 	}
 	out := make([]llm.ToolDef, 0, len(all))
 	for _, d := range all {
-		if planDroppedTools[d.Function.Name] {
+		if !ToolAllowedInMode(m, d.Function.Name) {
 			continue
 		}
 		out = append(out, d)

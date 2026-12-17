@@ -57,3 +57,21 @@ func TestReminderFor(t *testing.T) {
 		t.Fatal("unknown mode must have no reminder")
 	}
 }
+
+func TestToolAllowedInMode(t *testing.T) {
+	blocked := []string{"write", "edit", "apply_patch", "bash"}
+	allowed := []string{"read", "grep", "glob", "load_skill", "webfetch", "websearch", "ask_user", "lsp", "memory", "todo_write", "plan_create", "mcp__srv__query"}
+	for _, name := range blocked {
+		if !ToolAllowedInMode(ToolModeDefault, name) {
+			t.Errorf("default mode should allow %s", name)
+		}
+		if ToolAllowedInMode(ToolModePlan, name) {
+			t.Errorf("plan mode should block %s", name)
+		}
+	}
+	for _, name := range allowed {
+		if !ToolAllowedInMode(ToolModeDefault, name) || !ToolAllowedInMode(ToolModePlan, name) {
+			t.Errorf("both modes should allow %s", name)
+		}
+	}
+}

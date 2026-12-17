@@ -492,15 +492,13 @@ func (c *Config) needsCompact(msgs []llm.Message) bool {
 
 type checkpointPreparation struct {
 	guidance *guidanceTurn
-	// The final request is tool-less. Its closing instruction counts
-	// against the prompt budget, but is never saved in the transcript.
+	// The grace call keeps c.Tools immutable for cache stability; its closing
+	// instruction still counts against the prompt budget alongside c.Tools,
+	// without being saved in the transcript.
 	closing *llm.Message
 }
 
 func (p *checkpointPreparation) tools(c *Config) []llm.ToolDef {
-	if p != nil && p.closing != nil {
-		return nil
-	}
 	return c.Tools
 }
 

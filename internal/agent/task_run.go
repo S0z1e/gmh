@@ -416,6 +416,24 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not offered in this turn", obs, fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
 		return toolSkipNext, nil
 	}
+	if !ToolAllowedInMode(t.c.ActiveToolMode(), tc.Function.Name) {
+		inv.ID = ""
+		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
+		recordLastError(&t.c.progress.lastErrors, "plan mode denied: "+tc.Function.Name)
+		obs := fmt.Sprintf("Tool %s is not available in plan mode (read-only). Do not retry this tool call; stay read-only or ask the user to switch to default mode.", tc.Function.Name)
+		startTool(argsJSON)
+		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not allowed in plan mode", obs, fmt.Errorf("tool %s not allowed in plan mode", tc.Function.Name))
+		return toolSkipNext, nil
+	}
+	if tc.Function.Name == tools.DelegateTool && t.c.ActiveToolMode() == ToolModePlan && isWritableDelegateArgs(argsJSON) {
+		inv.ID = ""
+		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
+		recordLastError(&t.c.progress.lastErrors, "plan mode denied: writable delegate")
+		obs := "Writable delegation is not available in plan mode (read-only). Do not retry with writable=true; use read-only delegation or ask the user to switch to default mode."
+		startTool(argsJSON)
+		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "writable delegation not allowed in plan mode", obs, errors.New("writable delegation is not available in read-only mode"))
+		return toolSkipNext, nil
+	}
 	if err := t.c.validateArgs(tc.Function.Name, argsJSON); err != nil {
 		t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
 		return toolSkipNext, nil
@@ -457,6 +475,15 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 	}
 	if err := t.c.validateArgs(tc.Function.Name, argsJSON); err != nil {
 		t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
+		return toolSkipNext, nil
+	}
+	if tc.Function.Name == tools.DelegateTool && t.c.ActiveToolMode() == ToolModePlan && isWritableDelegateArgs(argsJSON) {
+		inv.ID = ""
+		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
+		recordLastError(&t.c.progress.lastErrors, "plan mode denied: writable delegate")
+		obs := "Writable delegation is not available in plan mode (read-only). Do not retry with writable=true; use read-only delegation or ask the user to switch to default mode."
+		startTool(argsJSON)
+		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "writable delegation not allowed in plan mode", obs, errors.New("writable delegation is not available in read-only mode"))
 		return toolSkipNext, nil
 	}
 

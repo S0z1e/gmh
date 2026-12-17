@@ -248,13 +248,13 @@ type App struct {
 	LSP *lsp.Manager
 	// Memory manages persistent cross-session notes for this workspace.
 	Memory *memory.Store
-	// toolMode is the loop's active tool set (agent.ToolModeDefault
+	// toolMode is the loop's active tool policy (agent.ToolModeDefault
 	// or ToolModePlan — NOT Cfg.Mode, the approval mode). Set only
 	// between turns, via SetToolMode; the registry's ModeSetter
 	// points at it, so a plugin command can switch modes.
 	toolMode agent.ToolMode
-	// allTools is the full tool list (built-ins + plugin tools) that
-	// SetToolMode filters per mode. Cfg.Tools is the filtered view.
+	// allTools is the full immutable tool list (built-ins + plugin + MCP tools)
+	// kept stable on Cfg.Tools across mode switches for prompt KV cache stability.
 	allTools []llm.ToolDef
 	// pendingReminder is a reminder for the next turn snapshot set by a mode
 	// switch and persisted by the next runOnce with that snapshot.
@@ -568,6 +568,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		ConfigPath:           p.ConfigPath,
 		Exec:                 executor,
 		Tools:                a.allTools,
+		ToolMode:             agent.ToolModeDefault,
 		System:               system,
 		TraceRequests:        true,
 		Mode:                 rp.mode,
@@ -874,7 +875,7 @@ func (a *App) SetApprovalMode(mode string) error {
 	return nil
 }
 
-// ToolMode returns the loop's active tool set (agent.ToolModeDefault
+// ToolMode returns the loop's active tool policy (agent.ToolModeDefault
 // or ToolModePlan). Cfg.Mode independently selects the approval policy.
 func (a *App) ToolMode() agent.ToolMode {
 	if a.toolMode == "" {
@@ -883,12 +884,12 @@ func (a *App) ToolMode() agent.ToolMode {
 	return a.toolMode
 }
 
-// SetToolMode switches the loop's tool set between turns: the next
-// turn's tools are rebuilt from the full list, and a reminder for its
-// persisted context snapshot is queued so the model is told the tools changed.
+// SetToolMode switches the loop's tool policy between turns while keeping
+// Cfg.Tools immutable on the wire so entering or exiting plan mode does not
+// invalidate the prompt KV cache. A reminder for the next turn's persisted
+// context snapshot is queued so the model is told the mode changed.
 // Switching to the current mode is a no-op (no reminder). An unknown
-// mode is an error. Only ever called between turns — the loop reads
-// Cfg.Tools fresh every step, so no locking is needed.
+// mode is an error.
 func (a *App) SetToolMode(m agent.ToolMode) error {
 	if !m.Valid() {
 		return fmt.Errorf("unknown tool mode %q (want default or plan)", string(m))
@@ -898,19 +899,19 @@ func (a *App) SetToolMode(m agent.ToolMode) error {
 	}
 	a.toolMode = m
 	if a.Cfg != nil {
-		a.Cfg.Tools = agent.ToolsForMode(m, a.allTools)
+		a.Cfg.SetToolMode(m)
 	}
 	a.pendingReminder = agent.ReminderFor(m)
 	return nil
 }
 
-// resetToolMode returns to the default tool set (new or resumed
+// resetToolMode returns to the default tool policy (new or resumed
 // session): the mode is session-only and never persists.
 func (a *App) resetToolMode() {
 	a.toolMode = agent.ToolModeDefault
 	a.pendingReminder = ""
 	if a.Cfg != nil {
-		a.Cfg.Tools = agent.ToolsForMode(agent.ToolModeDefault, a.allTools)
+		a.Cfg.SetToolMode(agent.ToolModeDefault)
 	}
 }
 

@@ -23,13 +23,19 @@ func setupFreshStepRPCApp(t *testing.T, extraCfg string, maxStepsParam int, tool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
-			Tools []json.RawMessage `json:"tools"`
+			Tools    []json.RawMessage `json:"tools"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
 		}
 		_ = json.Unmarshal(body, &req)
 		w.Header().Set("Content-Type", "text/event-stream")
 		n := int(calls.Add(1))
 		var out strings.Builder
-		if len(req.Tools) > 0 && n <= toolSteps {
+		isGrace := len(req.Messages) > 0 && req.Messages[len(req.Messages)-1].Role == "user" &&
+			strings.Contains(req.Messages[len(req.Messages)-1].Content, "Do not call any more tools")
+		if len(req.Tools) > 0 && !isGrace && n <= toolSteps {
 			args := fmt.Sprintf(`{"path":"t.txt","offset":%d}`, n)
 			out.WriteString(sseChunk(map[string]any{"tool_calls": []map[string]any{{
 				"index": 0, "id": fmt.Sprintf("call_%d", n), "type": "function",

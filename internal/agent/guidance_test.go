@@ -549,7 +549,10 @@ func TestGuidanceAnnouncesNestedRemovalAfterRootRefresh(t *testing.T) {
 	}
 }
 
-func TestGuidanceGraceCheckpointUsesToollessRequestBudget(t *testing.T) {
+func TestGuidanceGraceCheckpointAccountsForToolBudget(t *testing.T) {
+	// 1. When ContextLimit fits c.Tools + summary + full unread guidance chunk
+	// (but NOT the uncompacted history + c.Tools), pre-grace compaction runs,
+	// keeps c.Tools intact on the wire, and preserves the complete unread chunk.
 	cfg := guidanceFixture(t)
 	cfg.MaxSteps = 1
 	cfg.ContextLimit = 60000
@@ -557,21 +560,47 @@ func TestGuidanceGraceCheckpointUsesToollessRequestBudget(t *testing.T) {
 	const marker = "last-bytes-of-unread-chunk"
 	putGuidanceFixture(t, cfg.Exec.Root, "AGENTS.md", strings.Repeat("p", guidance.PrefixBytes)+strings.Repeat("b", guidance.PrefixBytes-len(marker))+marker)
 	cursor := guidanceCursorFixture(t, cfg)
+	compacts := 0
 	cfg.CompactHistory = func(_ context.Context, _ []llm.Message) (string, llm.Usage, error) {
+		compacts++
 		return "The model requested a project source continuation.", llm.Usage{}, nil
 	}
 	cfg.OnEvent = func(e Event) {
 		if e.Kind == EventToolEnd && e.ToolCallID == "read" && e.ToolErr == nil {
-			cfg.ContextLimit = 5800
+			cfg.ContextLimit = 18000
 		}
 	}
 	read := guidanceReadCall(t, "read", cursor, guidance.PrefixBytes)
 	_, requests, err := runVerification(t, cfg, budgetSSE("", []llm.ToolCall{read}, nil, true))
-	if err == nil || cfg.LastTerminalReason != TerminalMaxTurns || len(requests) != 2 {
-		t.Fatalf("tool-less grace did not run after compaction: requests=%d reason=%q err=%v", len(requests), cfg.LastTerminalReason, err)
+	if err == nil || cfg.LastTerminalReason != TerminalMaxTurns || len(requests) != 2 || compacts != 1 {
+		t.Fatalf("grace did not run after compaction: requests=%d compacts=%d reason=%q err=%v", len(requests), compacts, cfg.LastTerminalReason, err)
 	}
-	if !strings.Contains(requests[1], marker) || strings.Contains(requests[1], `"tools"`) {
-		t.Fatal("grace did not include the complete unread chunk in its tool-less request")
+	if !strings.Contains(requests[1], marker) || !strings.Contains(requests[1], `"large_schema"`) {
+		t.Fatalf("grace did not preserve both the complete unread chunk (marker=%v) and immutable tools schema (large_schema=%v)",
+			strings.Contains(requests[1], marker), strings.Contains(requests[1], `"large_schema"`))
+	}
+
+	// 2. When ContextLimit is too small to fit c.Tools + checkpoint (5800 tokens
+	// cannot fit the 12 KiB large_schema tool), pre-grace checkpoint accounts for
+	// c.Tools and refuses to send an over-budget grace request.
+	cfg2 := guidanceFixture(t)
+	cfg2.MaxSteps = 1
+	cfg2.ContextLimit = 60000
+	cfg2.Tools = append(cfg2.Tools, llm.Tool("large_schema", strings.Repeat("d", 12000), `{"type":"object"}`))
+	putGuidanceFixture(t, cfg2.Exec.Root, "AGENTS.md", strings.Repeat("p", guidance.PrefixBytes)+strings.Repeat("b", guidance.PrefixBytes-len(marker))+marker)
+	cursor2 := guidanceCursorFixture(t, cfg2)
+	cfg2.CompactHistory = func(_ context.Context, _ []llm.Message) (string, llm.Usage, error) {
+		return "The model requested a project source continuation.", llm.Usage{}, nil
+	}
+	cfg2.OnEvent = func(e Event) {
+		if e.Kind == EventToolEnd && e.ToolCallID == "read" && e.ToolErr == nil {
+			cfg2.ContextLimit = 5800
+		}
+	}
+	read2 := guidanceReadCall(t, "read", cursor2, guidance.PrefixBytes)
+	_, requests2, err2 := runVerification(t, cfg2, budgetSSE("", []llm.ToolCall{read2}, nil, true))
+	if err2 == nil || cfg2.LastTerminalReason != TerminalMaxTurns || len(requests2) != 1 {
+		t.Fatalf("over-budget grace with large_schema should skip grace request: requests=%d reason=%q err=%v", len(requests2), cfg2.LastTerminalReason, err2)
 	}
 }
 

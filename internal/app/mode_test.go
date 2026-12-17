@@ -94,12 +94,19 @@ func TestRunnerPlanModeSwitchesTools(t *testing.T) {
 	if a.ToolMode() != agent.ToolModePlan {
 		t.Fatalf("tool mode after /plan = %q", a.ToolMode())
 	}
-	// Plan mode drops the mutating built-ins but keeps plugin tools.
-	if names()["write"] || names()["edit"] || names()["bash"] {
-		t.Fatalf("plan tools = %v, want no write/edit/bash", names())
+	if a.Cfg.ActiveToolMode() != agent.ToolModePlan {
+		t.Fatalf("cfg tool mode after /plan = %q", a.Cfg.ActiveToolMode())
 	}
-	if !names()["plan_create"] || !names()["read"] {
-		t.Fatalf("plan tools = %v, want plan_create + read", names())
+	// Plan mode keeps the wire tool list immutable for prompt KV cache stability
+	// while enforcing read-only mode at execution time via ToolAllowedInMode.
+	if !names()["write"] || !names()["edit"] || !names()["bash"] || !names()["plan_create"] || !names()["read"] {
+		t.Fatalf("plan mode mutated wire tools = %v, want full immutable list", names())
+	}
+	if agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "write") || agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "edit") || agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "bash") {
+		t.Fatal("plan mode should disallow write/edit/bash at execution time")
+	}
+	if !agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "plan_create") || !agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "read") {
+		t.Fatal("plan mode should keep plan_create and read allowed at execution time")
 	}
 
 	if quit := r.Handle(ctx, "/plan"); quit {
@@ -112,11 +119,14 @@ func TestRunnerPlanModeSwitchesTools(t *testing.T) {
 	if quit := r.Handle(ctx, "/execute"); quit {
 		t.Fatal("/execute should not quit")
 	}
-	if a.ToolMode() != agent.ToolModeDefault {
-		t.Fatalf("tool mode after /execute = %q", a.ToolMode())
+	if a.ToolMode() != agent.ToolModeDefault || a.Cfg.ActiveToolMode() != agent.ToolModeDefault {
+		t.Fatalf("tool mode after /execute = app:%q cfg:%q", a.ToolMode(), a.Cfg.ActiveToolMode())
 	}
 	if !names()["write"] || !names()["bash"] {
-		t.Fatalf("default tools after /execute = %v, want write + bash back", names())
+		t.Fatalf("default tools after /execute = %v, want write + bash", names())
+	}
+	if !agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "write") || !agent.ToolAllowedInMode(a.Cfg.ActiveToolMode(), "bash") {
+		t.Fatal("default mode should re-enable write/bash execution")
 	}
 	if quit := r.Handle(ctx, "/execute"); quit {
 		t.Fatal("/execute again should not quit")

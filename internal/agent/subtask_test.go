@@ -318,26 +318,47 @@ func TestInvestigationPromptMatchesOfferedTools(t *testing.T) {
 	}
 }
 
-func TestInvestigationGracePromptHasNoTools(t *testing.T) {
+func TestInvestigationGracePromptKeepsPrefixImmutable(t *testing.T) {
 	c := subtaskConfig(t)
 	c.MaxSteps = 2
+	c.TraceRequests = true
 	const tail = "continued-guidance-marker"
 	setSubtaskGuidance(t, c, strings.Repeat("g", guidance.PrefixBytes)+tail)
 	cursor := guidanceCursorFixture(t, c)
 	more := guidanceReadCall(t, "continue", cursor, len(tail))
-	_, bodies, err := runVerification(t, c,
+	events, bodies, err := runVerification(t, c,
 		verificationTool(tools.DelegateTool, map[string]string{"task": "inspect", "context": ""}),
 		budgetSSE("", []llm.ToolCall{more}, newInt(15), true), verificationTool("read", map[string]string{"path": "."}),
 		textSSE("finding at the limit"), textSSE("done"))
 	if err != nil || len(bodies) != 5 {
 		t.Fatalf("requests=%d err=%v", len(bodies), err)
 	}
+	prior := decodeSubtaskRequest(t, bodies[2])
 	grace := decodeSubtaskRequest(t, bodies[3])
-	if len(grace.Tools) != 0 || !strings.Contains(grace.Messages[0].Content, "No tools are available") || strings.Contains(grace.Messages[0].Content, "grep") {
-		t.Errorf("unexpected tool-free prompt: %q", grace.Messages[0].Content)
+	if grace.Messages[0].Content != prior.Messages[0].Content {
+		t.Errorf("grace call mutated worker system prompt:\ngot:  %q\nwant: %q", grace.Messages[0].Content, prior.Messages[0].Content)
+	}
+	if len(grace.Tools) != len(prior.Tools) {
+		t.Errorf("grace call changed worker tools count: got %d, want %d", len(grace.Tools), len(prior.Tools))
+	}
+	last := grace.Messages[len(grace.Messages)-1]
+	if last.Role != "user" || !strings.Contains(last.Content, "No tools are available") || !strings.Contains(strings.ToLower(last.Content), "do not call") {
+		t.Errorf("grace closing user message missing no-tools directive: %+v", last)
 	}
 	if !strings.Contains(bodies[3], tail) || strings.Contains(bodies[3], "use read_guidance") {
-		t.Error("tool-free request must retain the guidance the child retrieved without instructing it to fetch more")
+		t.Error("grace request must retain the guidance the child retrieved without instructing it to fetch more")
+	}
+	var childTraces []llm.RequestTrace
+	for _, e := range events {
+		if e.Kind == EventLLMRequest && e.SubtaskID != "" && e.Request != nil {
+			childTraces = append(childTraces, *e.Request)
+		}
+	}
+	if len(childTraces) != 3 {
+		t.Fatalf("got %d worker traces, want 3", len(childTraces))
+	}
+	if childTraces[2].SystemHash != childTraces[1].SystemHash || childTraces[2].ToolsHash != childTraces[1].ToolsHash || childTraces[2].Relation != "append" {
+		t.Fatalf("worker grace trace did not preserve append-only prefix: prev=%+v grace=%+v", childTraces[1], childTraces[2])
 	}
 }
 

@@ -48,7 +48,8 @@ type Config struct {
 	Tools          []llm.ToolDef
 	System         string
 	modeMu         sync.RWMutex
-	Mode           string // see internal/approvalmode
+	Mode           string   // see internal/approvalmode
+	ToolMode       ToolMode // see toolmode.go (default when empty)
 	ContextLimit   int
 	CompactHistory func(context.Context, []llm.Message) (string, llm.Usage, error)
 	OnCompact      func(history []llm.Message, usage llm.Usage, archive string)
@@ -136,6 +137,29 @@ func (c *Config) ApprovalMode() string {
 func (c *Config) SetApprovalMode(mode string) {
 	c.modeMu.Lock()
 	c.Mode = mode
+	c.modeMu.Unlock()
+}
+
+// ActiveToolMode returns the loop's active tool policy safely across goroutines.
+// Empty defaults to ToolModeDefault.
+func (c *Config) ActiveToolMode() ToolMode {
+	if c == nil {
+		return ToolModeDefault
+	}
+	c.modeMu.RLock()
+	m := c.ToolMode
+	c.modeMu.RUnlock()
+	if m == "" {
+		return ToolModeDefault
+	}
+	return m
+}
+
+// SetToolMode updates the loop's active tool policy safely across goroutines
+// without mutating Config.Tools on the wire.
+func (c *Config) SetToolMode(mode ToolMode) {
+	c.modeMu.Lock()
+	c.ToolMode = mode
 	c.modeMu.Unlock()
 }
 
@@ -1037,14 +1061,41 @@ func (c *Config) runTask(ctx context.Context, history []llm.Message, reviewInten
 	return t.finishStepCap(steps)
 }
 
-// graceCall makes the one tool-less final call after the step cap
-// (or a blocked turn). It returns the model's final text, its
-// usage, and the provider or local error. A nil error means the
-// final text was accepted. The call runs under a 60-second timeout.
-// The instruction is the caller's: the cap asks for a best final
-// answer, the blocked turn for a summary of what was verified, what
-// failed and what is left. A model rejection is returned intact so
-// the investigation receipt can classify it.
+// graceClosingInstruction formats the final user message appended for a grace
+// call. Keeping closing instructions in the appended user message (rather than
+// mutating msgs[0] or stripping c.Tools) preserves the live prompt KV cache.
+func graceClosingInstruction(instruction string, isWorker bool) string {
+	text := strings.TrimSpace(instruction)
+	if isWorker {
+		workerNote := "No tools are available for this final response. Answer concisely from the gathered context and return your findings to the parent."
+		if text == "" {
+			text = workerNote
+		} else {
+			text += "\n" + workerNote
+		}
+	}
+	if !strings.Contains(strings.ToLower(text), "do not call") {
+		if text == "" {
+			text = "Do not call any tools; reply with final plain text only."
+		} else {
+			text += "\nDo not call any tools; reply with final plain text only."
+		}
+	} else {
+		text += " Reply with final plain text only."
+	}
+	return text
+}
+
+// graceCall makes the one final wrap-up call after the step cap (or a blocked
+// turn). It keeps msgs[0] and c.Tools immutable to preserve the warm prompt KV
+// cache, instructs the model in the appended user message not to call tools,
+// and never executes any tool calls returned in the response. It returns the
+// model's final text, its usage, and the provider or local error. A nil error
+// means the final text was accepted. The call runs under a 60-second timeout.
+// The instruction is the caller's: the cap asks for a best final answer, the
+// blocked turn for a summary of what was verified, what failed and what is
+// left. A model rejection is returned intact so the investigation receipt can
+// classify it.
 func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction string, guidanceState *guidanceTurn) (string, llm.Usage, error) {
 	if c.persistErr != nil {
 		return "", llm.Usage{}, c.persistErr
@@ -1055,14 +1106,10 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 	defer func() { c.MaxLLMAttempts = prevAttempts }()
 	graceCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	if c.worker != nil {
-		msgs = slices.Clone(msgs)
-		msgs[0].Content = investigationPrompt(nil)
-	}
-	instructionMsg := llm.Message{Role: "user", Content: instruction}
+	instructionMsg := llm.Message{Role: "user", Content: graceClosingInstruction(instruction, c.worker != nil)}
 	graceMsgs := append(msgs[:len(msgs):len(msgs)], instructionMsg)
 	var total llm.Usage
-	if c.ContextLimit > 0 && c.contextTokens(c.promptView(graceMsgs), nil) >= c.contextBudget() {
+	if c.ContextLimit > 0 && c.contextTokens(c.promptView(graceMsgs), c.Tools) >= c.contextBudget() {
 		compacted, u, err := c.compactInLoop(graceCtx, msgs, &checkpointPreparation{guidance: guidanceState, closing: &instructionMsg})
 		c.addObservedUsage(&total, u)
 		c.emit(Event{Kind: EventStepUsage, Usage: u})
@@ -1070,23 +1117,23 @@ func (c *Config) graceCall(ctx context.Context, msgs []llm.Message, instruction 
 			return "", total, err
 		}
 		graceMsgs = append(compacted, instructionMsg)
-		if !c.checkpointContextFits(graceMsgs, nil) {
+		if !c.checkpointContextFits(graceMsgs, c.Tools) {
 			return "", total, errors.New("grace call does not fit the context budget")
 		}
 	}
 	apiMsgs := c.promptView(graceMsgs)
-	result, err := c.streamVisibleStep(graceCtx, apiMsgs, nil)
+	result, err := c.streamVisibleStep(graceCtx, apiMsgs, c.Tools)
 	final, usage, spent := result.assistant, result.usage, result.spent
 	c.addObservedUsage(&total, spent)
 	if usage.PromptTokens > 0 {
 		c.LastPromptTokens = usage.PromptTokens
-		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, nil)
+		c.lastPromptEstimate = estimatePromptTokens(apiMsgs, c.Tools)
 	}
 	c.emit(Event{Kind: EventStepUsage, Usage: spent})
 	if err != nil {
 		return "", total, err
 	}
-	if final.Content == "" || len(final.ToolCalls) > 0 || final.FinishReason == "length" || final.FinishReason == "max_tokens" || final.FinishReason == "incomplete" {
+	if strings.TrimSpace(final.Content) == "" || len(final.ToolCalls) > 0 || final.FinishReason == "length" || final.FinishReason == "max_tokens" || final.FinishReason == "incomplete" {
 		return "", total, errors.New("grace call produced no final answer")
 	}
 	if c.Session != nil {
