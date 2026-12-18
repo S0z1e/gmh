@@ -158,6 +158,7 @@ func suppressRequestTrace(ctx context.Context) {
 		o.trace = RequestTrace{}
 	}
 }
+
 // stripAnthropicArrayCacheControl removes transient top-level cache_control
 // markers from a JSON array of Anthropic objects (tools, system blocks, or
 // message content blocks) and canonically re-encodes the array so moving a
