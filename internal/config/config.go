@@ -257,6 +257,12 @@ type File struct {
 	// EagerTools keeps matching tools (exact name or prefix ending with "*")
 	// registered directly on the wire even when deferredTools is enabled.
 	EagerTools []string `json:"eagerTools,omitempty"`
+	// CoreTools overrides the default eager built-in tool set when deferredTools
+	// is enabled (e.g. ["read", "bash", "load_skill"] for minimal chat roles).
+	CoreTools []string `json:"coreTools,omitempty"`
+	// DisableSkillListing omits the auto-injected skills listing from the system
+	// prompt (useful when a host app injects its own skill list).
+	DisableSkillListing *bool `json:"disableSkillListing,omitempty"`
 }
 
 // GlobalPath returns ~/.nook/config.json.
@@ -398,11 +404,15 @@ func Merge(dst, src *File) {
 	overridePtr(&dst.WebSearch, src.WebSearch)
 	overridePtr(&dst.Plugins, src.Plugins)
 	overridePtr(&dst.DeferredTools, src.DeferredTools)
+	overridePtr(&dst.DisableSkillListing, src.DisableSkillListing)
 	if src.DisabledTools != nil {
 		dst.DisabledTools = append([]string{}, src.DisabledTools...)
 	}
 	if src.EagerTools != nil {
 		dst.EagerTools = append([]string{}, src.EagerTools...)
+	}
+	if src.CoreTools != nil {
+		dst.CoreTools = append([]string{}, src.CoreTools...)
 	}
 
 	if src.BashEnv != nil {

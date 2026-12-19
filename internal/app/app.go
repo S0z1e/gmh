@@ -509,11 +509,16 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 
 	skillList := skills.DiscoverForTrust(absRoot, trusted)
 	a.Skills = skillList
-	system := agent.SystemPrompt + skills.Listing(skillList)
+	system := agent.SystemPrompt
+	if cfg.DisableSkillListing == nil || !*cfg.DisableSkillListing {
+		system += skills.Listing(skillList)
+	}
 	memStore := memory.Open(absRoot)
 	a.Memory = memStore
-	if idx := memStore.PromptIndex(4096); idx != "" {
-		system += "\n\n" + idx
+	if !agent.IsToolDisabled(tools.MemoryTool, cfg.DisabledTools) {
+		if idx := memStore.PromptIndex(4096); idx != "" {
+			system += "\n\n" + idx
+		}
 	}
 
 	disabled := []string{}
@@ -568,7 +573,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 	}
 	var deferredTools []llm.ToolDef
 	if cfg.DeferredTools != nil && *cfg.DeferredTools {
-		a.allTools, deferredTools = agent.PartitionDeferredTools(a.allTools, cfg.EagerTools)
+		a.allTools, deferredTools = agent.PartitionDeferredToolsWithCore(a.allTools, cfg.CoreTools, cfg.EagerTools)
 		system += agent.BuildDeferredDirectory(deferredTools)
 	}
 	timeout, idle := clientTimeouts(rp.model)
@@ -1766,7 +1771,7 @@ func sameMessageSlice(a, b []llm.Message) bool {
 }
 
 func (a *App) turnContext(contrib string) llm.Message {
-	parts := []string{fmt.Sprintf("[harness turn context]\nState at the start of this user task. Tool mode: %s. Earlier snapshots are historical. Later tool results and conversation summaries may update this state.", a.ToolMode())}
+	parts := []string{fmt.Sprintf("[harness turn context]\nTool mode: %s.", a.ToolMode())}
 	if a.pendingReminder != "" {
 		parts = append(parts, a.pendingReminder)
 	}

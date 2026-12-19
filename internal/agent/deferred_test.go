@@ -79,3 +79,18 @@ func TestSearchDeferredToolsAndUnwrapProxy(t *testing.T) {
 		t.Fatalf("expected recursive tool_call to be rejected")
 	}
 }
+
+func TestPartitionDeferredToolsWithCustomCore(t *testing.T) {
+	all := ToolDefs()
+	eager, deferred := PartitionDeferredToolsWithCore(all, []string{"read", "bash"}, nil)
+	// Expect read, bash, tool_search, tool_call = 4 eager tools.
+	if len(eager) != 4 {
+		t.Fatalf("eager count = %d, want 4", len(eager))
+	}
+	if len(deferred) != len(all)-2 {
+		t.Fatalf("deferred count = %d, want %d", len(deferred), len(all)-2)
+	}
+	if !IsToolDisabled("memory", []string{"memory"}) || IsToolDisabled("read", []string{"memory"}) {
+		t.Fatalf("IsToolDisabled mismatch")
+	}
+}

@@ -35,6 +35,16 @@ func MatchToolPattern(name, pattern string) bool {
 	return name == pattern
 }
 
+// IsToolDisabled reports whether name matches any pattern in disabled.
+func IsToolDisabled(name string, disabled []string) bool {
+	for _, pat := range disabled {
+		if MatchToolPattern(name, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // FilterDisabledTools returns a new slice with any tool matching disabled
 // patterns removed.
 func FilterDisabledTools(all []llm.ToolDef, disabled []string) []llm.ToolDef {
@@ -43,14 +53,7 @@ func FilterDisabledTools(all []llm.ToolDef, disabled []string) []llm.ToolDef {
 	}
 	out := make([]llm.ToolDef, 0, len(all))
 	for _, d := range all {
-		skip := false
-		for _, pat := range disabled {
-			if MatchToolPattern(d.Function.Name, pat) {
-				skip = true
-				break
-			}
-		}
-		if !skip {
+		if !IsToolDisabled(d.Function.Name, disabled) {
 			out = append(out, d)
 		}
 	}
@@ -58,15 +61,31 @@ func FilterDisabledTools(all []llm.ToolDef, disabled []string) []llm.ToolDef {
 }
 
 // PartitionDeferredTools splits all into eager (direct wire schema) and
-// deferred (accessed via tool_search + tool_call). If deferred is non-empty,
-// tools.ProxyDefs() are appended to eager.
+// deferred (accessed via tool_search + tool_call) using the default core tool set.
 func PartitionDeferredTools(all []llm.ToolDef, eagerPatterns []string) (eager, deferred []llm.ToolDef) {
+	return PartitionDeferredToolsWithCore(all, nil, eagerPatterns)
+}
+
+// PartitionDeferredToolsWithCore splits all into eager and deferred sets.
+// When coreTools is non-nil, it overrides defaultCoreTools (passing an empty
+// non-nil slice keeps zero built-in core tools eager).
+func PartitionDeferredToolsWithCore(all []llm.ToolDef, coreTools, eagerPatterns []string) (eager, deferred []llm.ToolDef) {
 	for _, d := range all {
 		name := d.Function.Name
 		if name == tools.ToolSearchTool || name == tools.ToolCallTool {
 			continue
 		}
-		isEager := defaultCoreTools[name]
+		isEager := false
+		if coreTools != nil {
+			for _, pat := range coreTools {
+				if MatchToolPattern(name, pat) {
+					isEager = true
+					break
+				}
+			}
+		} else {
+			isEager = defaultCoreTools[name]
+		}
 		if !isEager {
 			for _, pat := range eagerPatterns {
 				if MatchToolPattern(name, pat) {
