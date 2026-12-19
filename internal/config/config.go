@@ -248,6 +248,15 @@ type File struct {
 	Hooks hooks.Config `json:"hooks"`
 	// WebSearch configures the optional websearch tool backend (brave, tavily, searxng).
 	WebSearch *tools.WebSearchConfig `json:"webSearch"`
+	// DisabledTools omits matching tools (exact name or prefix ending with "*")
+	// from wire registration and execution.
+	DisabledTools []string `json:"disabledTools,omitempty"`
+	// DeferredTools moves non-core built-in tools and external MCP tools into a
+	// static deferred registry accessed via tool_search and tool_call.
+	DeferredTools *bool `json:"deferredTools,omitempty"`
+	// EagerTools keeps matching tools (exact name or prefix ending with "*")
+	// registered directly on the wire even when deferredTools is enabled.
+	EagerTools []string `json:"eagerTools,omitempty"`
 }
 
 // GlobalPath returns ~/.nook/config.json.
@@ -388,6 +397,13 @@ func Merge(dst, src *File) {
 	overridePtr(&dst.DisablePromptCache, src.DisablePromptCache)
 	overridePtr(&dst.WebSearch, src.WebSearch)
 	overridePtr(&dst.Plugins, src.Plugins)
+	overridePtr(&dst.DeferredTools, src.DeferredTools)
+	if src.DisabledTools != nil {
+		dst.DisabledTools = append([]string{}, src.DisabledTools...)
+	}
+	if src.EagerTools != nil {
+		dst.EagerTools = append([]string{}, src.EagerTools...)
+	}
 
 	if src.BashEnv != nil {
 		dst.BashEnv = append([]string{}, src.BashEnv...)

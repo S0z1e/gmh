@@ -558,6 +558,19 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 			return d.Function.Name == tools.GuidanceTool || d.Function.Name == tools.GitStatusTool || d.Function.Name == tools.LSPTool
 		})
 	}
+	if cfg.WebSearch == nil && os.Getenv("BRAVE_API_KEY") == "" && os.Getenv("TAVILY_API_KEY") == "" && os.Getenv("SEARXNG_URL") == "" {
+		a.allTools = slices.DeleteFunc(a.allTools, func(d llm.ToolDef) bool {
+			return d.Function.Name == tools.WebSearchTool
+		})
+	}
+	if len(cfg.DisabledTools) > 0 {
+		a.allTools = agent.FilterDisabledTools(a.allTools, cfg.DisabledTools)
+	}
+	var deferredTools []llm.ToolDef
+	if cfg.DeferredTools != nil && *cfg.DeferredTools {
+		a.allTools, deferredTools = agent.PartitionDeferredTools(a.allTools, cfg.EagerTools)
+		system += agent.BuildDeferredDirectory(deferredTools)
+	}
 	timeout, idle := clientTimeouts(rp.model)
 	contextLimit := resolveContextLimit(p.ContextLimit, rp.model, cfg)
 	promptCacheRetention, disablePromptCache := resolvePromptCacheConfig(rp.model, cfg)
@@ -568,6 +581,7 @@ func SetupContext(ctx context.Context, p Params) (*App, error) {
 		ConfigPath:           p.ConfigPath,
 		Exec:                 executor,
 		Tools:                a.allTools,
+		DeferredTools:        deferredTools,
 		ToolMode:             agent.ToolModeDefault,
 		System:               system,
 		TraceRequests:        true,

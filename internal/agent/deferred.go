@@ -1,0 +1,232 @@
+package agent
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+
+	"nook/internal/llm"
+	"nook/internal/tools"
+)
+
+// defaultCoreTools are the high-frequency built-in tools kept directly on the
+// wire when deferred tool loading is enabled.
+var defaultCoreTools = map[string]bool{
+	"read":       true,
+	"write":      true,
+	"edit":       true,
+	"bash":       true,
+	"grep":       true,
+	"glob":       true,
+	"load_skill": true,
+}
+
+// MatchToolPattern reports whether tool name matches pattern (exact match, or
+// prefix match when pattern ends with "*").
+func MatchToolPattern(name, pattern string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if prefix, ok := strings.CutSuffix(pattern, "*"); ok {
+		return strings.HasPrefix(name, prefix)
+	}
+	return name == pattern
+}
+
+// FilterDisabledTools returns a new slice with any tool matching disabled
+// patterns removed.
+func FilterDisabledTools(all []llm.ToolDef, disabled []string) []llm.ToolDef {
+	if len(disabled) == 0 {
+		return all
+	}
+	out := make([]llm.ToolDef, 0, len(all))
+	for _, d := range all {
+		skip := false
+		for _, pat := range disabled {
+			if MatchToolPattern(d.Function.Name, pat) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// PartitionDeferredTools splits all into eager (direct wire schema) and
+// deferred (accessed via tool_search + tool_call). If deferred is non-empty,
+// tools.ProxyDefs() are appended to eager.
+func PartitionDeferredTools(all []llm.ToolDef, eagerPatterns []string) (eager, deferred []llm.ToolDef) {
+	for _, d := range all {
+		name := d.Function.Name
+		if name == tools.ToolSearchTool || name == tools.ToolCallTool {
+			continue
+		}
+		isEager := defaultCoreTools[name]
+		if !isEager {
+			for _, pat := range eagerPatterns {
+				if MatchToolPattern(name, pat) {
+					isEager = true
+					break
+				}
+			}
+		}
+		if isEager {
+			eager = append(eager, d)
+		} else {
+			deferred = append(deferred, d)
+		}
+	}
+	if len(deferred) > 0 {
+		eager = append(eager, tools.ProxyDefs()...)
+	}
+	return eager, deferred
+}
+
+// BuildDeferredDirectory renders a compact one-line-per-tool index for the
+// system prompt so the model knows which deferred tools exist without paying
+// their full JSON schema cost on every turn.
+func BuildDeferredDirectory(deferred []llm.ToolDef) string {
+	if len(deferred) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\nDeferred tools (call tool_search to inspect full JSON schema, then tool_call to invoke):\n")
+	for _, d := range deferred {
+		summary := firstSentence(d.Function.Description, 100)
+		if summary == "" {
+			fmt.Fprintf(&b, "- %s\n", d.Function.Name)
+		} else {
+			fmt.Fprintf(&b, "- %s: %s\n", d.Function.Name, summary)
+		}
+	}
+	return b.String()
+}
+
+func firstSentence(s string, maxChars int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if s == "" {
+		return ""
+	}
+	if idx := strings.Index(s, ". "); idx > 0 && idx < maxChars {
+		return s[:idx+1]
+	}
+	runes := []rune(s)
+	if len(runes) > maxChars {
+		return strings.TrimSpace(string(runes[:maxChars-1])) + "…"
+	}
+	return s
+}
+
+type toolSearchArgs struct {
+	Query string `json:"query"`
+	Limit int    `json:"limit"`
+}
+
+func (c *Config) searchDeferredTools(argsJSON string) (tools.ToolResult, error) {
+	var args toolSearchArgs
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return tools.ToolResult{}, fmt.Errorf("invalid tool_search arguments: %w", err)
+	}
+	query := strings.ToLower(strings.TrimSpace(args.Query))
+	if query == "" {
+		return tools.ToolResult{}, fmt.Errorf("query is required")
+	}
+	limit := args.Limit
+	if limit <= 0 {
+		limit = 5
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	tokens := strings.Fields(query)
+	type scored struct {
+		def   llm.ToolDef
+		score int
+	}
+	var matches []scored
+	for _, d := range c.DeferredTools {
+		nameLower := strings.ToLower(d.Function.Name)
+		descLower := strings.ToLower(d.Function.Description)
+		score := 0
+		if nameLower == query {
+			score += 100
+		} else if strings.Contains(nameLower, query) {
+			score += 50
+		}
+		if strings.Contains(descLower, query) {
+			score += 20
+		}
+		for _, tok := range tokens {
+			if strings.Contains(nameLower, tok) {
+				score += 10
+			}
+			if strings.Contains(descLower, tok) {
+				score += 3
+			}
+		}
+		if score > 0 {
+			matches = append(matches, scored{def: d, score: score})
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b scored) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return strings.Compare(a.def.Function.Name, b.def.Function.Name)
+	})
+	if len(matches) == 0 {
+		return tools.ToolResult{Text: fmt.Sprintf("No deferred tools matched %q.", args.Query)}, nil
+	}
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+
+	type schemaEntry struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+	}
+	out := make([]schemaEntry, 0, len(matches))
+	for _, m := range matches {
+		out = append(out, schemaEntry{
+			Name:        m.def.Function.Name,
+			Description: m.def.Function.Description,
+			Parameters:  m.def.Function.Parameters,
+		})
+	}
+	raw, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return tools.ToolResult{}, err
+	}
+	return tools.ToolResult{Text: string(raw)}, nil
+}
+
+type toolCallProxyArgs struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+func unwrapToolCallProxy(argsJSON string) (string, string, error) {
+	var args toolCallProxyArgs
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", "", fmt.Errorf("invalid tool_call arguments: %w", err)
+	}
+	name := strings.TrimSpace(args.Name)
+	if name == "" {
+		return "", "", fmt.Errorf("tool_call requires non-empty name")
+	}
+	if name == tools.ToolCallTool {
+		return "", "", fmt.Errorf("tool_call cannot invoke itself")
+	}
+	inner := strings.TrimSpace(string(args.Arguments))
+	if inner == "" || inner == "null" {
+		inner = "{}"
+	}
+	return name, inner, nil
+}

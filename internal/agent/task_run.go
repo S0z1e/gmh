@@ -416,6 +416,33 @@ func (t *taskRun) executeToolCall(assistant *llm.Message, assistantIdx, i int, o
 		t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "tool not offered in this turn", obs, fmt.Errorf("tool %s not offered in this turn", tc.Function.Name))
 		return toolSkipNext, nil
 	}
+	if tc.Function.Name == tools.ToolCallTool {
+		if err := t.c.validateArgs(tools.ToolCallTool, argsJSON); err != nil {
+			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
+			return toolSkipNext, nil
+		}
+		targetName, targetArgs, err := unwrapToolCallProxy(argsJSON)
+		if err != nil {
+			t.recordInvalidArgs(*tc, argsJSON, failureguard.InvalidInput, err)
+			return toolSkipNext, nil
+		}
+		if !toolOffered(t.c.DeferredTools, targetName) && !toolOffered(t.c.Tools, targetName) {
+			inv.ID = ""
+			t.c.progressFailure(CanonicalToolKey(targetName, targetArgs), failureguard.PolicyDenied)
+			recordLastError(&t.c.progress.lastErrors, "tool not offered: "+targetName)
+			obs := fmt.Sprintf("Deferred tool %s is not available in this turn. Use tool_search to find available tools.", targetName)
+			startTool(argsJSON)
+			t.msgs = t.c.recordDeniedTool(t.msgs, *tc, inv.ID, tools.AuditSourcePolicy, "deferred tool not offered in this turn", obs, fmt.Errorf("deferred tool %s not offered in this turn", targetName))
+			return toolSkipNext, nil
+		}
+		unwrapped := *tc
+		unwrapped.Function.Name = targetName
+		unwrapped.Function.Arguments = targetArgs
+		tc = &unwrapped
+		argsJSON = targetArgs
+		inv.ToolName = targetName
+		inv.OriginalArguments = targetArgs
+	}
 	if !ToolAllowedInMode(t.c.ActiveToolMode(), tc.Function.Name) {
 		inv.ID = ""
 		t.c.progressFailure(CanonicalToolKey(tc.Function.Name, argsJSON), failureguard.PolicyDenied)
@@ -738,6 +765,8 @@ func (t *taskRun) handleApproval(mode string, tc *llm.ToolCall, inv llm.ToolInvo
 func (t *taskRun) dispatchTool(toolCtx context.Context, tc *llm.ToolCall, argsJSON string, inv llm.ToolInvocation, attempt *verificationAttempt) (toolExecOutcome, bool, error) {
 	var o toolExecOutcome
 	switch tc.Function.Name {
+	case tools.ToolSearchTool:
+		o.res, o.err = t.c.searchDeferredTools(argsJSON)
 	case tools.DelegateTool:
 		o.res, o.background, o.subtaskPersistErr, o.err = t.c.delegate(toolCtx, inv, t.reviewIntent, &t.total)
 	case "ask_user":

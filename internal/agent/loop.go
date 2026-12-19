@@ -46,6 +46,7 @@ type Config struct {
 	ConfigPath     string
 	Exec           *tools.Executor
 	Tools          []llm.ToolDef
+	DeferredTools  []llm.ToolDef
 	System         string
 	modeMu         sync.RWMutex
 	Mode           string   // see internal/approvalmode
@@ -226,6 +227,11 @@ func ToolDefs() []llm.ToolDef { return tools.Defs() }
 
 func (c *Config) validateArgs(name, args string) error {
 	for _, def := range c.Tools {
+		if def.Function.Name == name {
+			return toolargs.Validate(def.Function.Parameters, args)
+		}
+	}
+	for _, def := range c.DeferredTools {
 		if def.Function.Name == name {
 			return toolargs.Validate(def.Function.Parameters, args)
 		}
